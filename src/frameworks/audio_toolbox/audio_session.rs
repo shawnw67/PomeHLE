@@ -10,6 +10,8 @@ use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::carbon_core::OSStatus;
 use crate::frameworks::core_audio_types::{debug_fourcc, fourcc};
 use crate::frameworks::core_foundation::cf_run_loop::{CFRunLoopMode, CFRunLoopRef};
+use crate::frameworks::core_foundation::cf_string::CFStringRef;
+use crate::frameworks::foundation::ns_string;
 use crate::mem::{guest_size_of, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr};
 use crate::Environment;
 
@@ -31,6 +33,7 @@ const kAudioSessionProperty_CurrentHardwareOutputVolume: AudioSessionPropertyID 
 const kAudioSessionProperty_PreferredHardwareIOBufferDuration: AudioSessionPropertyID =
     fourcc(b"iobd");
 const kAudioSessionProperty_PreferredHardwareSampleRate: AudioSessionPropertyID = fourcc(b"hwsr");
+const kAudioSessionProperty_AudioRoute: AudioSessionPropertyID = fourcc(b"rout");
 
 const kAudioSessionCategory_SoloAmbientSound: u32 = fourcc(b"solo");
 const kAudioSessionProperty_CurrentHardwareIOBufferDuration: u32 = fourcc(b"chbd");
@@ -110,7 +113,14 @@ fn AudioSessionGetProperty(
         return kAudioSessionBadPropertySizeError;
     }
 
+    // Copied out so the session can't stay borrowed while the route string is
+    // created below (creating it needs `&mut Environment`).
     let state = &env.framework_state.audio_toolbox.audio_session;
+    let audio_category = state.audio_session_category;
+    let hardware_sample_rate = state.current_hardware_sample_rate;
+    let hardware_output_channels = state.current_hardware_output_number_channels;
+    let hardware_output_volume = state.current_hardware_output_volume;
+    let hardware_io_buffer_duration = state.current_hardware_io_buffer_duration;
     match in_ID {
         kAudioSessionProperty_OtherAudioIsPlaying => {
             let value: u32 = 0;
@@ -122,24 +132,30 @@ fn AudioSessionGetProperty(
             env.mem.write(out_data.cast(), value);
         }
         kAudioSessionProperty_AudioCategory => {
-            let value: u32 = state.audio_session_category;
+            let value: u32 = audio_category;
             env.mem.write(out_data.cast(), value);
         }
         kAudioSessionProperty_CurrentHardwareSampleRate => {
-            let value: f64 = state.current_hardware_sample_rate;
+            let value: f64 = hardware_sample_rate;
             env.mem.write(out_data.cast(), value);
         }
         kAudioSessionProperty_CurrentHardwareOutputNumberChannels => {
-            let value: u32 = state.current_hardware_output_number_channels;
+            let value: u32 = hardware_output_channels;
             env.mem.write(out_data.cast(), value);
         }
         kAudioSessionProperty_CurrentHardwareOutputVolume => {
-            let value: f32 = state.current_hardware_output_volume;
+            let value: f32 = hardware_output_volume;
             env.mem.write(out_data.cast(), value);
         }
         kAudioSessionProperty_CurrentHardwareIOBufferDuration => {
-            let value: f32 = state.current_hardware_io_buffer_duration;
+            let value: f32 = hardware_io_buffer_duration;
             env.mem.write(out_data.cast(), value);
+        }
+        kAudioSessionProperty_AudioRoute => {
+            // The caller owns the returned string and is expected to CFRelease
+            // it (Apple's AudioSession.h documents this).
+            let route: CFStringRef = ns_string::from_rust_string(env, "Speaker".to_string());
+            env.mem.write(out_data.cast(), route);
         }
         _ => unreachable!(),
     }
@@ -257,6 +273,7 @@ fn get_audio_session_property_size(in_ID: AudioSessionPropertyID) -> Option<Gues
         kAudioSessionProperty_CurrentHardwareOutputNumberChannels => guest_size_of::<u32>(),
         kAudioSessionProperty_CurrentHardwareOutputVolume => guest_size_of::<f32>(),
         kAudioSessionProperty_CurrentHardwareIOBufferDuration => guest_size_of::<f32>(),
+        kAudioSessionProperty_AudioRoute => guest_size_of::<CFStringRef>(),
         _ => {
             log!(
                 "Warning: unsupported audio session property {}",

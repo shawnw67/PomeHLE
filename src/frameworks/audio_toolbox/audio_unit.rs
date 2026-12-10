@@ -69,6 +69,7 @@ const kAudioUnitProperty_StreamFormat: AudioUnitPropertyID = 8;
 const kAudioUnitProperty_ElementCount: AudioUnitPropertyID = 11;
 
 const kAudioOutputUnitProperty_EnableIO: AudioUnitPropertyID = 2003;
+const kAudioOutputUnitProperty_SetInputCallback: AudioUnitPropertyID = 2005;
 const kAudioOutputUnitProperty_IsRunning: AudioUnitPropertyID = 2001;
 
 fn apply_mixer_voice(env: &mut Environment, unit: AudioUnit) {
@@ -446,6 +447,48 @@ pub(super) fn AudioUnitSetProperty(
         };
         return AudioUnitSetProperty(env, child, in_id, child_scope, 0, in_data, in_data_size);
     }
+    if in_element == 1 {
+        // RemoteIO's input bus (element 1). This emulator has no microphone
+        // capture, but apps such as N.O.V.A. 3 configure the input side before
+        // they ever touch the output side, so these calls must succeed instead
+        // of failing with paramErr. Nothing is stored: play-back still runs on
+        // bus 0, and no input audio is ever rendered.
+        let is_remote_io_output_unit = audio_components::State::get(&mut env.framework_state)
+            .audio_component_instances
+            .get(&in_unit)
+            .is_some_and(|unit| unit.mixer_buses.is_none() && !unit.passthrough_converter);
+        if is_remote_io_output_unit {
+            match in_id {
+                kAudioOutputUnitProperty_EnableIO
+                    if in_scope == kAudioUnitScope_Input
+                        && in_data_size == guest_size_of::<u32>() =>
+                {
+                    let enabled = env.mem.read(in_data.cast::<u32>());
+                    if enabled > 1 {
+                        return paramErr;
+                    }
+                    log_dbg!("AudioUnitSetProperty({:?}, kAudioOutputUnitProperty_EnableIO, {:?}, {:?}, {:?}, {:?}) -> {:?}", in_unit, in_scope, in_element, enabled, in_data_size, 0);
+                    return 0;
+                }
+                kAudioUnitProperty_StreamFormat
+                    if in_scope == kAudioUnitScope_Output
+                        && in_data_size == guest_size_of::<AudioStreamBasicDescription>() =>
+                {
+                    let stream_format = env.mem.read(in_data.cast::<AudioStreamBasicDescription>());
+                    log_dbg!("AudioUnitSetProperty({:?}, kAudioUnitProperty_StreamFormat, {:?}, {:?}, {:?}, {:?}) -> {:?}", in_unit, in_scope, in_element, stream_format, in_data_size, 0);
+                    return 0;
+                }
+                kAudioOutputUnitProperty_SetInputCallback
+                    if in_data_size == guest_size_of::<AURenderCallbackStruct>() =>
+                {
+                    let callback = env.mem.read(in_data.cast::<AURenderCallbackStruct>());
+                    log_dbg!("AudioUnitSetProperty({:?}, kAudioOutputUnitProperty_SetInputCallback, {:?}, {:?}, {:?}, {:?}) -> {:?}", in_unit, in_scope, in_element, callback, in_data_size, 0);
+                    return 0;
+                }
+                _ => return paramErr,
+            }
+        }
+    }
     if in_element != 0 {
         return paramErr;
     }
@@ -510,6 +553,16 @@ pub(super) fn AudioUnitSetProperty(
             }
             host_object.maximum_frames_per_slice = frames;
             result = 0;
+        }
+        kAudioOutputUnitProperty_SetInputCallback => {
+            if in_data_size != guest_size_of::<AURenderCallbackStruct>() {
+                return paramErr;
+            }
+            // Input rendering is not implemented, so the callback is accepted
+            // but never stored: bus 0's render callback must stay untouched.
+            let callback = env.mem.read(in_data.cast::<AURenderCallbackStruct>());
+            result = 0;
+            log_dbg!("AudioUnitSetProperty({:?}, kAudioOutputUnitProperty_SetInputCallback, {:?}, {:?}, {:?}, {:?}) -> {:?}", in_unit, in_scope, in_element, callback, in_data_size, result);
         }
         kAudioUnitProperty_SetRenderCallback => {
             if !matches!(in_scope, kAudioUnitScope_Global | kAudioUnitScope_Input)

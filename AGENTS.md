@@ -7,6 +7,10 @@ This is **PomeHLE**, an unofficial fork of [touchHLE](https://github.com/touchHL
 - Follow the [multi-agent development protocol](dev-docs/agent-workflow.md).
   The agent answering the user leads the work and independently reviews the
   result. Prefer CodeBuddy for delegated work when available.
+- Assign routine Git work to CodeBuddy CLI when available, including required
+  checks and user-authorized commits and pushes. The lead specifies the files
+  and destination branch, then independently verifies the commit and remote
+  result. Do not push without the user's authorization.
 - Give each worker an explicit task ID, scope and acceptance criteria.
   Record evidence, decisions and pending tasks in the
   [game compatibility log](dev-docs/game-compatibility.md).
@@ -29,8 +33,13 @@ This is **PomeHLE**, an unofficial fork of [touchHLE](https://github.com/touchHL
 - The user authorizes the agent to perform an in-scope device action that
   requires at most two taps in total, such as tapping **Screenshot** in the
   pause menu. Leave actions requiring more than two taps to the user.
-- Always confirm with the user before building an Android APK and installing it onto a real Android device, in case they have additional changes they want to include in the same build.
-- During game adaptation, iterate locally on macOS first (extracting IPAs into a temporary directory outside the repo) until startup crashes and missing-API panics are cleared, then confirm with the user to build an Android APK and test on a real Android phone before committing.
+- For wireless ADB debugging over a phone hotspot, automatically discover the
+  phone's IP on the same Wi-Fi subnet as the Mac (restarting the ADB server if
+  needed after network switches).
+- Test APKs (`org.pomehle.android.hyperhlesync`) may be built and installed
+  directly onto the connected Android device without waiting for confirmation;
+  only ask the user when on-device testing requires more than two taps.
+- During game adaptation, iterate locally on macOS first (extracting IPAs into a temporary directory outside the repo) until startup crashes and missing-API panics are cleared, then build and install the Android test APK onto a real Android phone to verify before committing.
 - Before pushing: run `dev-scripts/lint.sh` and `dev-scripts/format.sh --check`. Formatting of C/Objective-C test code must satisfy clang-format (macOS 23, older on Linux/Windows), so keep both in mind.
 - macOS builds with Homebrew CMake 4.x need `CMAKE_POLICY_VERSION_MINIMUM=3.5` (the bundled openal-soft and libxml2 CMakeLists predate 3.5).
 - After moving or renaming the repository, touch the local crates' build scripts (`find src -name build.rs -exec touch {} \;`). Their cached build-script binaries embed the old `CARGO_MANIFEST_DIR`, so `cc`/`cmake` keep pointing at the previous checkout until they recompile.

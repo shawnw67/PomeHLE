@@ -207,6 +207,44 @@ L3 主菜单，L4 进入实际游戏，L5 核心玩法基本正常，L6 稳定�
 - 华为实测 N.O.V.A. 3 进入战役，用户确认移动和射击操作正常，
   截图显示三维场景。运行日志未发现 panic，仍有一处 `P0001`
   着色器错误。存档及长期稳定性待验证。
+- 2026-12-10（NOVA3-AUDIO-01 / NOVA3-AUDIO-02）：用户反馈当前运行无声。华为扬声器的
+  `STREAM_MUSIC` 实测为 0/15，音量键提高到 1/15；现场 `dumpsys media.audio_flinger`
+  显示 `0 active tracks`。日志定位到两层根因：
+  1. `NOVA3-AUDIO-01`：`./var/.../nova3.app/sounds_hi.gla` 打开失败（已修复
+     `src/libc/posix_io.rs` 只读回退并修正 `log_once!` 编译错误）。
+  2. `NOVA3-AUDIO-02`：反汇编 `nova3` 的 `_InitializeAudioUnit`（`0x66e350..0x66e66a`）
+     证实 Gameloft VOX 引擎初始化 RemoteIO 时先配置输入总线（element 1）的
+     `EnableIO(2003, Input)`、`StreamFormat(8, Output)` 与 `SetInputCallback(2005)`，
+     以及查询 `AudioSessionGetProperty('rout')`。旧实现直接拒绝 `in_element != 0`
+     返回 `paramErr (-50)` 且不支持 `2005`/`'rout'`，导致 VOX 重试 6 次后永久放弃
+     初始化，从未调用 `AudioOutputUnitStart`。
+  - 修复：在 `src/frameworks/audio_toolbox/audio_unit.rs` 接受 RemoteIO 输入总线
+    （element 1）的上述三项属性（不干扰 bus 0 播放状态），在
+    `src/frameworks/audio_toolbox/audio_session.rs` 实现 `kAudioSessionProperty_AudioRoute`
+    （`'rout'`）返回 `"Speaker"`，并在 `src/libc/pthread/thread.rs` 修复退出时
+    `pthread_join(NULL)` 返回 `ESRCH`。
+  - 华为 `SUP-AL90a`（`172.20.10.6:5555`）实机验证（`org.pomehle.android.hyperhlesync`
+    `v1.4.0-15-ga5cbe1fe`，10:52 安装）：零 `-50` / `'rout'` / `sounds_hi.gla` 报错，
+    `AudioUnit` 稳定以 44.1 kHz 渲染入队（`queued=4..5`），`dumpsys media.audio_flinger`
+    确认 `1 active track`（`PLAYING_APP_NAME=[org.pomehle.android.hyperhlesync]`，
+    修复前为 `0 active`），用户确认主菜单有声音。
+- 2026-12-10（NOVA3-ASIMD-01，战斗闪退修复 PASS）：声音恢复后进入战斗界面即闪退。
+  - 根因：在 `src/cpu/dynarmic_wrapper/lib.cpp` 将 `UnpredictableInstruction` /
+    `DecodeError` 映射为 `HaltReasonUndefinedInstruction` 以捕获完整客体现场后，
+    定位崩溃位于 ARM32 NEON 音频 DSP 循环 `PC=0x00684860`（`0xf2908921`
+    `vqdmlal.s16 q4, d0, d17`），紧随其后为 `0x00684884`（`0xf2980408`
+    `vaddhn.i32 d0, q4, q4`）。`vendor/dynarmic` 的 A32 解码器（`asimd.inc`）将
+    `VQDMLAL`/`VQDMLSL`、`VQDMULL`、`VADDHN`/`VRADDHN`、`VSUBHN`/`VRSUBHN`、
+    `VQRSHL` 等 8 类指令注释未实现，落入 `DecodeArm` 后因 `cond=1111` 触发
+    `UnpredictableInstruction` 并中止进程。
+  - 修复：在 `src/cpu/dynarmic_wrapper/lib.cpp` 的 `ExceptionRaised` 中为上述
+    Dynarmic A32 缺失的 8 类 ASIMD 指令实现软件回退（兼容 ARM32 与 Thumb-2 编码，
+    正确维护饱和与 `FPSCR.QC` 标志位，无需修改 `vendor/dynarmic` 子模块），并在
+    `src/cpu.rs` 新增单元测试 `test_unimplemented_asimd_fallback` 覆盖 N.O.V.A. 3
+    的 `vqdmlal.s16` + `vaddhn.i32` 序列（`cargo test --lib` 336/336 通过）。
+  - 华为 `SUP-AL90a`（`172.20.10.6:5555`）实机复测（`org.pomehle.android.hyperhlesync`
+    `libPomeHLE.so` SHA-256 `2b0ec05d...`，11:19 安装）：用户确认进入战斗界面与音频
+    表现完美，无闪退。
 
 ### 2026-12-03 GLES2-SHADER-002
 

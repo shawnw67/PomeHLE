@@ -233,20 +233,28 @@ pub const LOCK_NB: FLockFlag = 4;
 #[allow(dead_code)]
 pub const LOCK_UN: FLockFlag = 8;
 
-/// Modern Combat 4 1.2.1 prefixes its bundle's absolute archive paths with
-/// `./` after changing the working directory to that bundle. On iOS these
-/// archives are read-only; retain normal relative path handling everywhere
-/// else and only retry files known to be present in the expected bundle.
-fn modern_combat_archive_path<'a>(path: &'a str, bundle: &str) -> Option<&'a str> {
+/// Some Gameloft versions prefix absolute archive paths with a dot, turning
+/// them into relative paths. Only retry known read-only bundle assets.
+fn gameloft_archive_path<'a>(
+    path: &'a str,
+    bundle: &str,
+    bundle_id: &str,
+    version: &str,
+) -> Option<(&'a str, u64)> {
     let absolute = path.strip_prefix('.')?;
-    let rest = absolute.trim_start_matches('/');
+    let rest = absolute.strip_prefix('/')?.trim_start_matches('/');
     let bundle = bundle.trim_start_matches('/');
-    let archive = rest.strip_prefix(bundle)?.strip_prefix("/data/")?;
-    matches!(
-        archive,
-        "DATA_1.dat" | "DATA_2.dat" | "DATA_3.dat" | "DATA_4.dat"
-    )
-    .then_some(absolute)
+    let archive = rest.strip_prefix(bundle)?.strip_prefix('/')?;
+    let executable_size = match (bundle_id, version, archive) {
+        (
+            "com.gameloft.ModernCombat4",
+            "1.2.1",
+            "data/DATA_1.dat" | "data/DATA_2.dat" | "data/DATA_3.dat" | "data/DATA_4.dat",
+        ) if path.starts_with(".//var/") => 10_724_608,
+        ("com.gameloft.nova3", "1.0.5", "sounds_hi.gla") => 9_648_976,
+        _ => return None,
+    };
+    Some((absolute, executable_size))
 }
 
 #[cfg(test)]
@@ -255,8 +263,8 @@ fn modern_combat_archive_retry_is_limited_to_expected_paths() {
     let bundle = "/var/mobile/Applications/test/ModernCombat4.app";
     let archive = ".//var/mobile/Applications/test/ModernCombat4.app/data/DATA_4.dat";
     assert_eq!(
-        modern_combat_archive_path(archive, bundle),
-        Some(&archive[1..])
+        gameloft_archive_path(archive, bundle, "com.gameloft.ModernCombat4", "1.2.1"),
+        Some((&archive[1..], 10_724_608))
     );
     for path in [
         "/var/mobile/Applications/test/ModernCombat4.app/data/DATA_4.dat",
@@ -264,7 +272,39 @@ fn modern_combat_archive_retry_is_limited_to_expected_paths() {
         ".//var/mobile/Applications/test/ModernCombat4.app/data/other.dat",
         ".//var/mobile/Applications/test/ModernCombat4.app/data/DATA_4.dat/extra",
     ] {
-        assert_eq!(modern_combat_archive_path(path, bundle), None);
+        assert_eq!(
+            gameloft_archive_path(path, bundle, "com.gameloft.ModernCombat4", "1.2.1"),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nova3_archive_retry_requires_the_matching_bundle() {
+    let bundle = "/var/mobile/Applications/test/nova3.app";
+    let archive = "./var/mobile/Applications/test/nova3.app/sounds_hi.gla";
+    assert_eq!(
+        gameloft_archive_path(archive, bundle, "com.gameloft.nova3", "1.0.5"),
+        Some((&archive[1..], 9_648_976))
+    );
+    assert_eq!(
+        gameloft_archive_path(archive, bundle, "com.gameloft.nova3", "1.0.6"),
+        None
+    );
+    assert_eq!(
+        gameloft_archive_path(archive, bundle, "other", "1.0.5"),
+        None
+    );
+    for path in [
+        "./var/mobile/Applications/other/nova3.app/sounds_hi.gla",
+        "./var/mobile/Applications/test/nova3.app/../sounds_hi.gla",
+        "./var/mobile/Applications/test/nova3.app/sounds_hi_p1.gla",
+    ] {
+        assert_eq!(
+            gameloft_archive_path(path, bundle, "com.gameloft.nova3", "1.0.5"),
+            None
+        );
     }
 }
 
@@ -346,20 +386,38 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
     if flags & O_NOFOLLOW != 0 {
         log!("Ignoring O_NOFOLLOW when opening {:?}", path_string);
     }
-    let open_path = if path_string.starts_with(".//var/")
-        && flags & (O_ACCMODE | O_CREAT | O_TRUNC) == O_RDONLY
-        && env.bundle.bundle_identifier() == "com.gameloft.ModernCombat4"
-        && env.bundle.bundle_version() == "1.2.1"
-        && !env.fs.is_file(GuestPath::new(&path_string))
-        && env.fs.size(&env.bundle.executable_path()).ok() == Some(10_724_608)
+    let mut opened = env
+        .fs
+        .open_with_options(GuestPath::new(&path_string), options);
+    if matches!(
+        opened,
+        Err(FsError::DoesNotExist | FsError::NonexistentParentDir)
+    ) && (path_string.starts_with("./var/") || path_string.starts_with(".//var/"))
+        && flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND) == O_RDONLY
     {
-        modern_combat_archive_path(&path_string, env.bundle.bundle_path().as_str())
-            .filter(|path| env.fs.is_file(GuestPath::new(path)))
-            .unwrap_or(&path_string)
-    } else {
-        &path_string
-    };
-    let res = match env.fs.open_with_options(GuestPath::new(open_path), options) {
+        if let Some((absolute, executable_size)) = gameloft_archive_path(
+            &path_string,
+            env.bundle.bundle_path().as_str(),
+            env.bundle.bundle_identifier(),
+            env.bundle.bundle_version(),
+        ) {
+            if env.fs.size(&env.bundle.executable_path()).ok() == Some(executable_size) {
+                let mut read_only = GuestOpenOptions::new();
+                read_only.read();
+                if let Ok(file) = env
+                    .fs
+                    .open_with_options(GuestPath::new(absolute), read_only)
+                {
+                    log_dbg!(
+                        "Opened Gameloft bundle archive via absolute path: {:?}",
+                        absolute
+                    );
+                    opened = Ok(file);
+                }
+            }
+        }
+    }
+    let res = match opened {
         Ok(file) => {
             let host_object = PosixFileHostObject {
                 file,

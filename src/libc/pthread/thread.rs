@@ -304,7 +304,11 @@ fn pthread_join(env: &mut Environment, thread: pthread_t, retval: MutPtr<MutVoid
     let current_thread = env.current_thread;
     let curr_pthread_t = pthread_self(env);
     // The joinee is the thread that is being waited on.
-    let joinee_thread = State::get(env).threads.get_mut(&thread).unwrap().thread_id;
+    let Some(joinee) = State::get(env).threads.get(&thread) else {
+        log_dbg!("pthread_join({:?}, {:?}) -> ESRCH", thread, retval);
+        return ESRCH;
+    };
+    let joinee_thread = joinee.thread_id;
 
     // FIXME?: Blocking on the main thread is technically allowed, but
     // effectively useless (as the main thread exiting means the whole

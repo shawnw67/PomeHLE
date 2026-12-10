@@ -461,3 +461,100 @@ pub fn dump_mhp2g_write_log() {
         log!("[WRITEHOOK] dumped {} 0x313f read entries", rlog.len());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_d(ctx: &mut CpuContext, d: usize, val: u64) {
+        ctx.extregs[d * 2] = val as u32;
+        ctx.extregs[d * 2 + 1] = (val >> 32) as u32;
+    }
+
+    fn get_d(ctx: &CpuContext, d: usize) -> u64 {
+        (ctx.extregs[d * 2] as u64) | ((ctx.extregs[d * 2 + 1] as u64) << 32)
+    }
+
+    fn run_arm_insns(insns: &[u32], ctx: &mut CpuContext) {
+        let mut mem = Mem::new();
+        let code_ptr = mem.alloc((insns.len() as u32 + 1) * 4);
+        for (i, &word) in insns.iter().enumerate() {
+            mem.write(code_ptr.cast::<u32>() + i as u32, word);
+        }
+        // End with SVC #0x123 to halt cleanly.
+        mem.write(code_ptr.cast::<u32>() + insns.len() as u32, 0xef000123);
+
+        let mut cpu = Cpu::new(None);
+        ctx.regs[Cpu::PC] = code_ptr.to_bits();
+        ctx.cpsr = Cpu::CPSR_USER_MODE;
+        cpu.swap_context(ctx);
+
+        let mut ticks = 1000u64;
+        let state = cpu.run_or_step(&mut mem, Some(&mut ticks));
+        assert!(
+            matches!(state, CpuState::Svc(0x123)),
+            "expected SVC 0x123 halt, got {state:?}"
+        );
+        cpu.swap_context(ctx);
+        assert_eq!(
+            ctx.regs[Cpu::PC],
+            code_ptr.to_bits() + (insns.len() as u32 + 1) * 4
+        );
+    }
+
+    #[test]
+    fn test_unimplemented_asimd_fallback() {
+        // 1. vqdmlal.s16 q4, d0, d17 (0xf2908921) followed by
+        //    vaddhn.i32 d0, q4, q4   (0xf2980408) — exact N.O.V.A. 3 sequence.
+        let mut ctx = CpuContext::default();
+        // d0 = [1000i16, -2000i16, -32768i16, 100i16]
+        let d0: u64 = (1000i16 as u16 as u64)
+            | (((-2000i16) as u16 as u64) << 16)
+            | (((-32768i16) as u16 as u64) << 32)
+            | ((100i16 as u16 as u64) << 48);
+        // d17 = [3i16, 4i16, -32768i16, 200i16]
+        let d17: u64 = (3i16 as u16 as u64)
+            | ((4i16 as u16 as u64) << 16)
+            | (((-32768i16) as u16 as u64) << 32)
+            | ((200i16 as u16 as u64) << 48);
+        set_d(&mut ctx, 0, d0);
+        set_d(&mut ctx, 17, d17);
+        // q4 = (d8, d9) = [0x0001_0000i32, 0x0002_0000i32, 10i32, -50000i32]
+        set_d(
+            &mut ctx,
+            8,
+            (0x0001_0000u32 as u64) | ((0x0002_0000u32 as u64) << 32),
+        );
+        set_d(
+            &mut ctx,
+            9,
+            (10u32 as u64) | (((-50000i32) as u32 as u64) << 32),
+        );
+
+        run_arm_insns(&[0xf2908921, 0xf2980408], &mut ctx);
+
+        // Lane 0: 0x10000 + 2*1000*3 = 0x10000 + 6000 = 0x11770
+        // Lane 1: 0x20000 + 2*(-2000)*4 = 0x20000 - 16000 = 0x1c180
+        // Lane 2: 10 + sat(2*(-32768)*(-32768)) = sat(10 + 0x7fffffff)
+        //         = 0x7fffffff (sets FPSCR.QC)
+        // Lane 3: -50000 + 2*100*200 = -10000 = 0xffffd8f0
+        let d8 = get_d(&ctx, 8);
+        let d9 = get_d(&ctx, 9);
+        assert_eq!(d8 as u32 as i32, 0x10000 + 6000);
+        assert_eq!((d8 >> 32) as u32 as i32, 0x20000 - 16000);
+        assert_eq!(d9 as u32 as i32, i32::MAX);
+        assert_eq!((d9 >> 32) as u32 as i32, -10000);
+        assert_ne!(ctx.fpscr & (1 << 27), 0, "FPSCR.QC should be set");
+
+        // vaddhn.i32 d0, q4, q4 => high 16 bits of (lane + lane):
+        // Lane 0: (0x11770 * 2) >> 16 = 0x0002
+        // Lane 1: (0x1c180 * 2) >> 16 = 0x0003
+        // Lane 2: (0x7fffffff_u32.wrapping_mul(2)) >> 16 = 0xffff
+        // Lane 3: (0xffffd8f0_u32.wrapping_mul(2)) >> 16 = 0xffff
+        let out_d0 = get_d(&ctx, 0);
+        assert_eq!(out_d0 as u16, 0x0002);
+        assert_eq!((out_d0 >> 16) as u16, 0x0003);
+        assert_eq!((out_d0 >> 32) as u16, 0xffff);
+        assert_eq!((out_d0 >> 48) as u16, 0xffff);
+    }
+}
