@@ -5,8 +5,14 @@
  */
 //! `UILocalNotification`.
 
+use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::objc::{id, objc_classes, todo_objc_setter, ClassExports};
+
+pub const CONSTANTS: ConstantExports = &[(
+    "_UILocalNotificationDefaultSoundName",
+    HostConstant::NSString("UILocalNotificationDefaultSoundName"),
+)];
 
 pub const CLASSES: ClassExports = objc_classes! {
 

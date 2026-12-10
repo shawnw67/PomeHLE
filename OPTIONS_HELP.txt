@@ -102,7 +102,8 @@ Device options:
 
     --system-version=...
         Sets the operating system version reported by UIDevice.systemVersion.
-        The default is 2.0. Accepts 1 to 3 dot-separated decimal numbers, each
+        The default is 7.1.2 (or the app's Info.plist MinimumOSVersion when
+        higher). Accepts 1 to 3 dot-separated decimal numbers, each
         from 0 to 65535, for example 7, 7.0 or 7.0.1. This can enable an app's
         version-gated features; it does not add missing operating system APIs.
 

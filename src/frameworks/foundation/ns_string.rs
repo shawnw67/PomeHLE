@@ -2182,19 +2182,53 @@ fn is_match_at_position<F: Fn(u16, u16) -> bool>(
     })
 }
 
-/// Helper function for shared `doubleValue` and `floatValue` implementations.
-fn float_value_common<F: std::str::FromStr + Default>(env: &mut Environment, string: id) -> F {
-    let st = to_rust_string(env, string);
-    let st = st.trim_start();
-    let mut cutoff = st.len();
-    for (i, c) in st.char_indices() {
-        if !c.is_ascii_digit() && c != '.' && c != '+' && c != '-' {
-            cutoff = i;
-            break;
+/// Parses the longest valid decimal floating-point prefix (matching Apple's
+/// `NSString` `floatValue`/`doubleValue` behavior, e.g. `"7.1.2"` -> `7.1`).
+fn parse_float_prefix<F: std::str::FromStr + Default>(st: &str) -> F {
+    let bytes = st.trim_start().as_bytes();
+    let mut i = 0;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+        has_digit = true;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return Default::default();
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut exp_i = i + 1;
+        if matches!(bytes.get(exp_i), Some(b'+' | b'-')) {
+            exp_i += 1;
+        }
+        let exp_digits_start = exp_i;
+        while matches!(bytes.get(exp_i), Some(b'0'..=b'9')) {
+            exp_i += 1;
+        }
+        if exp_i > exp_digits_start {
+            i = exp_i;
         }
     }
     // TODO: handle over/underflow properly
-    st[..cutoff].parse().unwrap_or(Default::default())
+    std::str::from_utf8(&bytes[..i])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default()
+}
+
+/// Helper function for shared `doubleValue` and `floatValue` implementations.
+fn float_value_common<F: std::str::FromStr + Default>(env: &mut Environment, string: id) -> F {
+    let st = to_rust_string(env, string);
+    parse_float_prefix(&st)
 }
 
 /// Helper function for lineRangeForRange: and
@@ -2508,7 +2542,7 @@ fn decimal_prefix_value(s: &str) -> i64 {
 
 #[cfg(test)]
 mod decimal_tests {
-    use super::decimal_prefix_value;
+    use super::{decimal_prefix_value, parse_float_prefix};
 
     #[test]
     fn decimal_prefix_value_matches_long_long_value() {
@@ -2520,5 +2554,17 @@ mod decimal_tests {
         assert_eq!(decimal_prefix_value("-9223372036854775808"), i64::MIN);
         assert_eq!(decimal_prefix_value("99999999999999999999"), i64::MAX);
         assert_eq!(decimal_prefix_value("-99999999999999999999"), i64::MIN);
+    }
+
+    #[test]
+    fn parse_float_prefix_handles_version_strings_and_exponents() {
+        assert_eq!(parse_float_prefix::<f32>("7.1.2"), 7.1f32);
+        assert_eq!(parse_float_prefix::<f32>("  9.3.5"), 9.3f32);
+        assert_eq!(parse_float_prefix::<f64>("-1.5-2"), -1.5f64);
+        assert_eq!(parse_float_prefix::<f64>("12extra"), 12.0f64);
+        assert_eq!(parse_float_prefix::<f64>("1.25e2"), 125.0f64);
+        assert_eq!(parse_float_prefix::<f32>(".5.9"), 0.5f32);
+        assert_eq!(parse_float_prefix::<f32>("."), 0.0f32);
+        assert_eq!(parse_float_prefix::<f32>("abc"), 0.0f32);
     }
 }

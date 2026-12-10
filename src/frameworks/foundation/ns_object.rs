@@ -124,6 +124,86 @@ fn NSCopyObject(
 /// here or the linker will see two definitions for the same symbol.
 pub const FUNCTIONS: FunctionExports = &[export_c_func!(NSCopyObject(_, _, _))];
 
+/// Extract the Objective-C type encoding character of the first explicit
+/// argument (index 2, after `self` `@` and `_cmd` `:`) from a method
+/// signature like
+/// `"v12@0:4c8"`.
+fn kvc_setter_arg_type(sig: &str) -> Option<u8> {
+    let after_colon = sig.split_once(':')?.1;
+    after_colon.bytes().find(|b| !b.is_ascii_digit())
+}
+
+fn invoke_kvc_setter(env: &mut Environment, this: id, class: Class, sel: SEL, value: id) {
+    let arg_type = env
+        .objc
+        .class_get_method_signature(class, sel)
+        .and_then(|&ptr| env.mem.cstr_at_utf8(ptr).ok())
+        .and_then(kvc_setter_arg_type);
+    let is_ns_number = if value != nil {
+        let value_class = msg![env; value class];
+        let ns_number_class = env.objc.get_known_class("NSNumber", &mut env.mem);
+        env.objc.class_is_subclass_of(value_class, ns_number_class)
+    } else {
+        false
+    };
+    if is_ns_number {
+        match arg_type {
+            Some(b'c' | b'B') => {
+                let v: bool = msg![env; value boolValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b'C') => {
+                let v: u8 = msg![env; value unsignedCharValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b's') => {
+                let v: i16 = msg![env; value shortValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b'S') => {
+                let v: u16 = msg![env; value unsignedShortValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b'i' | b'l') => {
+                let v: i32 = msg![env; value intValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b'I' | b'L') => {
+                let v: u32 = msg![env; value unsignedIntValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b'q') => {
+                let v: i64 = msg![env; value longLongValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b'Q') => {
+                let v: u64 = msg![env; value unsignedLongLongValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b'f') => {
+                let v: f32 = msg![env; value floatValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            Some(b'd') => {
+                let v: f64 = msg![env; value doubleValue];
+                () = msg_send(env, (this, sel, v));
+                return;
+            }
+            _ => {}
+        }
+    }
+    () = msg_send(env, (this, sel, value));
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -288,34 +368,31 @@ pub const CLASSES: ClassExports = objc_classes! {
 // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/KeyValueCoding/SearchImplementation.html
 - (())setValue:(id)value
        forKey:(id)key { // NSString*
+    if key == nil {
+        return;
+    }
     let key_string = to_rust_string(env, key); // TODO: avoid copy?
     assert!(key_string.is_ascii()); // TODO: do we have to handle non-ASCII keys?
+    if key_string.is_empty() {
+        return;
+    }
     let camel_case_key_string = format!("{}{}", key_string.as_bytes()[0].to_ascii_uppercase() as char, &key_string[1..]);
 
     let class = msg![env; this class];
-
-    // TODO: If value is nil, the target ivar/method argument type must be
-    // checked. If it's non-object type, invoke setNilValueForKey:
-    assert!(value != nil);
-
-    // TODO: If value is a NSNumber or NSValue, it must be unwrapped
-    let value_class = msg![env; value class];
-    let ns_value_class = env.objc.get_known_class("NSValue", &mut env.mem);
-    assert!(!env.objc.class_is_subclass_of(value_class, ns_value_class));
 
     // Look for the first accessor named set<Key>: or _set<Key>, in that order.
     // If found, invoke it with the input value (or unwrapped value, as needed)
     // and finish.
     if let Some(sel) = env.objc.lookup_selector(&format!("set{camel_case_key_string}:")) {
         if env.objc.class_has_method(class, sel) {
-            () = msg_send(env, (this, sel, value));
+            invoke_kvc_setter(env, this, class, sel, value);
             return;
         }
     }
 
     if let Some(sel) = env.objc.lookup_selector(&format!("_set{camel_case_key_string}:")) {
         if env.objc.class_has_method(class, sel) {
-            () = msg_send(env, (this, sel, value));
+            invoke_kvc_setter(env, this, class, sel, value);
             return;
         }
     }
@@ -453,6 +530,23 @@ forUndefinedKey:(id)key { // NSString*
         }
     } else {
         () = msg![env; this setValue:value forKey:key_path];
+    }
+}
+
+- (())setValuesForKeysWithDictionary:(id)keyed_values { // NSDictionary*
+    if keyed_values == nil {
+        return;
+    }
+    let ns_null: id = msg_class![env; NSNull null];
+    let enumerator: id = msg![env; keyed_values keyEnumerator];
+    loop {
+        let key: id = msg![env; enumerator nextObject];
+        if key == nil {
+            break;
+        }
+        let val: id = msg![env; keyed_values objectForKey:key];
+        let val = if val == ns_null { nil } else { val };
+        () = msg![env; this setValue:val forKey:key];
     }
 }
 

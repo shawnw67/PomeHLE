@@ -298,6 +298,57 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+- (bool)getResourceValue:(MutPtr<id>)value
+                  forKey:(id)key // NSString*
+                   error:(MutPtr<id>)error { // NSError**
+    let key_str = to_rust_string(env, key);
+    let is_file_url: bool = msg![env; this isFileURL];
+    if !is_file_url {
+        if !value.is_null() {
+            env.mem.write(value, nil);
+        }
+        if !error.is_null() {
+            let domain = get_static_str(env, super::ns_error::NSCocoaErrorDomain);
+            let code: super::NSInteger = 260; // NSFileReadNoSuchFileError
+            let failure: id =
+                msg_class![env; NSError errorWithDomain:domain code:code userInfo:nil];
+            env.mem.write(error, failure);
+        }
+        return false;
+    }
+    let path = to_rust_path(env, this);
+    if !env.fs.exists(&path) {
+        if !value.is_null() {
+            env.mem.write(value, nil);
+        }
+        if !error.is_null() {
+            let domain = get_static_str(env, super::ns_error::NSCocoaErrorDomain);
+            let code: super::NSInteger = 260; // NSFileReadNoSuchFileError
+            let failure: id =
+                msg_class![env; NSError errorWithDomain:domain code:code userInfo:nil];
+            env.mem.write(error, failure);
+        }
+        return false;
+    }
+    let res: id = match key_str.as_ref() {
+        "NSURLIsDirectoryKey" => {
+            let is_dir = env.fs.is_dir(&path);
+            msg_class![env; NSNumber numberWithBool:is_dir]
+        }
+        "NSURLIsExcludedFromBackupKey" => {
+            msg_class![env; NSNumber numberWithBool:false]
+        }
+        _ => {
+            log_dbg!("TODO: NSURL getResourceValue:forKey:{:?}", key_str);
+            nil
+        }
+    };
+    if !value.is_null() {
+        env.mem.write(value, res);
+    }
+    true
+}
+
 - (bool)setResourceValue:(id)_value forKey:(id)key error:(MutPtr<id>)error {
     let key = to_rust_string(env, key);
     log_dbg!("Unsupported NSURL resource attribute: {}", key);
@@ -368,6 +419,39 @@ pub const CLASSES: ClassExports = objc_classes! {
     let url = to_rust_string(env, ns_string);
     let scheme = split_url(&url).scheme.map(str::to_string);
     url_component(env, scheme)
+}
+
+- (id)user {
+    let ns_string = match *env.objc.borrow(this) {
+        NSURLHostObject::FileURL { .. } => return nil,
+        NSURLHostObject::OtherURL { ns_string, .. } => ns_string,
+    };
+    let url = to_rust_string(env, ns_string);
+    let user = split_url(&url)
+        .authority
+        .and_then(|auth| auth.split_once('@').map(|(userinfo, _)| userinfo))
+        .map(|userinfo| userinfo.split_once(':').map_or(userinfo, |(u, _)| u))
+        .filter(|u| !u.is_empty())
+        .map(percent_decode);
+    url_component(env, user)
+}
+
+- (id)password {
+    let ns_string = match *env.objc.borrow(this) {
+        NSURLHostObject::FileURL { .. } => return nil,
+        NSURLHostObject::OtherURL { ns_string, .. } => ns_string,
+    };
+    let url = to_rust_string(env, ns_string);
+    let password = split_url(&url)
+        .authority
+        .and_then(|auth| auth.split_once('@').map(|(userinfo, _)| userinfo))
+        .and_then(|userinfo| userinfo.split_once(':').map(|(_, p)| p))
+        .map(percent_decode);
+    url_component(env, password)
+}
+
+- (id)parameterString {
+    nil
 }
 
 - (id)host {

@@ -166,6 +166,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         let bounds: CGRect = msg![env; this bounds];
         () = msg![env; view setFrame:bounds];
         () = msg![env; this addSubview:view];
+        () = msg![env; this insertSubview:view atIndex:0];
     }
 }
 

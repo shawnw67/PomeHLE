@@ -250,10 +250,13 @@ fn malloc_zone_from_ptr(env: &mut Environment, ptr: ConstVoidPtr) -> MutPtr<mall
 }
 
 pub(super) fn allocation_size(env: &mut Environment, ptr: ConstVoidPtr) -> GuestUSize {
+    if ptr.is_null() {
+        return 0;
+    }
     if let Some(zone) = custom_zone_for_ptr(env, ptr) {
         malloc_zone_size(env, zone, ptr)
     } else {
-        env.mem.malloc_size(ptr)
+        env.mem.default_allocation_size(ptr).unwrap_or(0)
     }
 }
 

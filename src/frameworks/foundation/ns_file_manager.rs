@@ -124,8 +124,12 @@ fn NSSearchPathForDirectoriesInDomains(
     domain_mask: NSSearchPathDomainMask,
     expand_tilde: bool,
 ) -> id {
-    // TODO: other cases not implemented
-    assert!(domain_mask == NSUserDomainMask);
+    // TODO: other domains not implemented; return the user-domain path
+    // whenever NSUserDomainMask is included (e.g. NSAllDomainsMask).
+    if (domain_mask & NSUserDomainMask) == 0 {
+        let empty = ns_array::from_vec(env, Vec::new());
+        return autorelease(env, empty);
+    }
     assert!(expand_tilde);
 
     let dir = match directory {
@@ -222,6 +226,7 @@ pub struct State {
 
 struct NSDirectoryEnumeratorHostObject {
     iterator: std::vec::IntoIter<GuestPathBuf>,
+    returns_urls: bool,
 }
 impl HostObject for NSDirectoryEnumeratorHostObject {}
 
@@ -588,6 +593,54 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
     let host_object = Box::new(NSDirectoryEnumeratorHostObject {
         iterator: paths.into_iter(),
+        returns_urls: false,
+    });
+    let class = env.objc.get_known_class("NSDirectoryEnumerator", &mut env.mem);
+    let enumerator = env.objc.alloc_object(class, host_object, &mut env.mem);
+    autorelease(env, enumerator)
+}
+
+- (id)enumeratorAtURL:(id)url // NSURL*
+includingPropertiesForKeys:(id)_keys // NSArray*
+              options:(NSUInteger)mask
+         errorHandler:(id)_handler { // block
+    if url == nil {
+        return nil;
+    }
+    let dir_path: id = msg![env; url path];
+    if dir_path == nil {
+        return nil;
+    }
+    let dir_str = ns_string::to_rust_string(env, dir_path).into_owned();
+    let base = GuestPath::new(&dir_str);
+    // NSDirectoryEnumerationSkipsSubdirectoryDescendants = 1 << 0
+    // NSDirectoryEnumerationSkipsHiddenFiles = 1 << 2
+    let skip_descendants = (mask & 1) != 0;
+    let skip_hidden = (mask & 4) != 0;
+    let rel_paths: Vec<GuestPathBuf> = if skip_descendants {
+        let Ok(iter) = env.fs.enumerate(base) else {
+            return nil;
+        };
+        iter.map(|s| GuestPathBuf::from(s.to_string())).collect()
+    } else {
+        let Ok(paths) = env.fs.enumerate_recursive(base) else {
+            return nil;
+        };
+        paths
+    };
+    let full_paths: Vec<GuestPathBuf> = rel_paths
+        .into_iter()
+        .filter(|rel| {
+            !skip_hidden
+                || !rel
+                    .file_name()
+                    .is_some_and(|name| name.starts_with('.'))
+        })
+        .map(|rel| base.join(rel.as_str()))
+        .collect();
+    let host_object = Box::new(NSDirectoryEnumeratorHostObject {
+        iterator: full_paths.into_iter(),
+        returns_urls: true,
     });
     let class = env.objc.get_known_class("NSDirectoryEnumerator", &mut env.mem);
     let enumerator = env.objc.alloc_object(class, host_object, &mut env.mem);
@@ -689,9 +742,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)contentsAtPath:(id)path { // NSString *
+    if path == nil {
+        return nil;
+    }
+    let path_str = ns_string::to_rust_string(env, path);
+    if path_str.is_empty() {
+        return nil;
+    }
     // TODO: return nil if path is directory
-    // TODO: handle non-absolute paths?
-    assert!(msg![env; path isAbsolutePath]);
     msg_class![env; NSData dataWithContentsOfFile:path]
 }
 
@@ -845,7 +903,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)nextObject {
     let host_obj = env.objc.borrow_mut::<NSDirectoryEnumeratorHostObject>(this);
-    host_obj.iterator.next().map_or(nil, |s| ns_string::from_rust_string(env, String::from(s)))
+    let returns_urls = host_obj.returns_urls;
+    let Some(s) = host_obj.iterator.next() else {
+        return nil;
+    };
+    let ns_path = ns_string::from_rust_string(env, String::from(s));
+    let ns_path = autorelease(env, ns_path);
+    if returns_urls {
+        msg_class![env; NSURL fileURLWithPath:ns_path]
+    } else {
+        ns_path
+    }
 }
 
 @end

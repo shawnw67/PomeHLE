@@ -64,8 +64,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setFrameInterval:(NSInteger)frameInterval {
     log_dbg!("[(CADisplayLink*){:?} setFrameInterval:{}]", this, frameInterval);
-    assert!(frameInterval >= 1);
-    let interval = frameInterval as f64 / 60.0;
+    let interval = frameInterval.max(1) as f64 / 60.0;
     let ns_timer = env.objc.borrow::<CADisplayLinkHostObject>(this).ns_timer;
     set_time_interval(env, ns_timer, interval);
 }

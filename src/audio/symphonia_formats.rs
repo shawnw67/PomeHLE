@@ -36,6 +36,75 @@ pub struct SymphoniaDecodedToPcm {
     pub channels: u32,
 }
 
+/// Demuxed AAC packets, as `(sample_rate, channels, frames_per_packet,
+/// packet_bytes, packet_offsets, magic_cookie)`.
+pub type M4aAacPackets = (f64, u32, u32, Vec<u8>, Vec<usize>, Vec<u8>);
+
+/// Demuxes an MP4/M4A AAC stream into raw AAC access units without decoding
+/// to PCM. See [`M4aAacPackets`] for the meaning of each field.
+pub fn extract_m4a_aac_packets(bytes: &[u8]) -> Option<M4aAacPackets> {
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let mut probed = symphonia::default::get_probe()
+        .probe(
+            &Default::default(),
+            mss,
+            Default::default(),
+            Default::default(),
+        )
+        .ok()?;
+
+    let track = probed.tracks().iter().find(|t| {
+        t.codec_params
+            .as_ref()
+            .and_then(|p| p.audio())
+            .is_some_and(|a| a.codec == CODEC_ID_AAC)
+    })?;
+    let track_id = track.id;
+    let audio_params = track.codec_params.as_ref()?.audio()?;
+    let sample_rate = f64::from(audio_params.sample_rate?);
+    let channels = audio_params.channels.as_ref()?.count() as u32;
+    let frames_per_packet = audio_params
+        .max_frames_per_packet
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1024);
+    let magic_cookie = audio_params
+        .extra_data
+        .as_ref()
+        .map(|d| d.to_vec())
+        .unwrap_or_default();
+
+    let mut packet_bytes = Vec::new();
+    let mut packet_offsets = vec![0usize];
+    loop {
+        let packet = match probed.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(symphonia::core::errors::Error::IoError(_)) => break,
+            Err(_) => return None,
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        packet_bytes.extend_from_slice(&packet.data);
+        packet_offsets.push(packet_bytes.len());
+    }
+    if packet_offsets.len() <= 1 {
+        return None;
+    }
+    Some((
+        sample_rate,
+        channels,
+        frames_per_packet,
+        packet_bytes,
+        packet_offsets,
+        magic_cookie,
+    ))
+}
+
 pub fn decode_symphonia_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPcm, ()> {
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 

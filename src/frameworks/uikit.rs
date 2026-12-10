@@ -26,6 +26,55 @@ const CONSTANTS: ConstantExports = &[
         "_UIScrollViewDecelerationRateNormal",
         HostConstant::Custom(|env| env.mem.alloc_and_write(0.998f32).cast_void().cast_const()),
     ),
+    // `UIAccessibilityTraits` (`uint64_t`)
+    (
+        "_UIAccessibilityTraitNone",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(0u64).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitButton",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 0).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitLink",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 1).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitImage",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 2).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitSelected",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 3).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitPlaysSound",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 4).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitKeyboardKey",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 5).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitStaticText",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 6).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitSummaryElement",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 7).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitNotEnabled",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 8).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitUpdatesFrequently",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 9).cast_void().cast_const()),
+    ),
+    (
+        "_UIAccessibilityTraitAllowsDirectInteraction",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1u64 << 13).cast_void().cast_const()),
+    ),
     (
         "_UITextViewTextDidChangeNotification",
         HostConstant::NSString("UITextViewTextDidChangeNotification"),
@@ -160,6 +209,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         CONSTANTS,
         ui_application::CONSTANTS,
         ui_device::CONSTANTS,
+        ui_local_notification::CONSTANTS,
         ui_screen::CONSTANTS,
         ui_view::ui_control::ui_text_field::CONSTANTS,
         ui_view::ui_window::CONSTANTS,

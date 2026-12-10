@@ -85,7 +85,7 @@ enum SysCtlNamePath {
 // Clippy complains about the type.
 // Below values corresponds to the original iPhone.
 // Reference https://www.mail-archive.com/misc@openbsd.org/msg80988.html
-static SYSCTL_VALUES: [(SysCtlNamePath, &str, SysInfoType); 37] = [
+static SYSCTL_VALUES: [(SysCtlNamePath, &str, SysInfoType); 41] = [
     // Generic CPU, I/O
     (SysCtlNamePath::Length2(CTL_HW, HW_MACHINE), "hw.machine", SysInfoType::String(b"iPhone1,1")),
     (SysCtlNamePath::Length2(CTL_HW, HW_MODEL), "hw.model", SysInfoType::String(b"M68AP")),
@@ -96,7 +96,11 @@ static SYSCTL_VALUES: [(SysCtlNamePath, &str, SysInfoType); 37] = [
     (SysCtlNamePath::Length2(CTL_HW, HW_MACHINE_ARCH), "hw.machine_arch", SysInfoType::String(b"arm")),
     (SysCtlNamePath::Length2(CTL_HW, HW_VECTORUNIT), "hw.vectorunit", SysInfoType::Int32(1)),
     (SysCtlNamePath::Undefined, "hw.physicalcpu", SysInfoType::Int32(GUEST_PROCESSOR_COUNT)),
+    (SysCtlNamePath::Undefined, "hw.physicalcpu_max", SysInfoType::Int32(GUEST_PROCESSOR_COUNT)),
     (SysCtlNamePath::Undefined, "hw.logicalcpu", SysInfoType::Int32(GUEST_PROCESSOR_COUNT)),
+    (SysCtlNamePath::Undefined, "hw.logicalcpu_max", SysInfoType::Int32(GUEST_PROCESSOR_COUNT)),
+    (SysCtlNamePath::Undefined, "hw.activecpu", SysInfoType::Int32(GUEST_PROCESSOR_COUNT)),
+    (SysCtlNamePath::Undefined, "sysctl.proc_native", SysInfoType::Int32(1)),
     (SysCtlNamePath::Undefined, "hw.cputype", SysInfoType::Int32(12)),
     (SysCtlNamePath::Undefined, "hw.cpusubtype", SysInfoType::Int32(6)),
     (SysCtlNamePath::Length2(CTL_HW, HW_CPU_FREQ), "hw.cpufrequency", SysInfoType::Int64(412000000)),
@@ -419,15 +423,18 @@ fn sysctlbyname(
         newp,
         newlen
     );
+    let Some((name_str, val)) = STRING_MAP.get_key_value(name_str) else {
+        log!(
+            "TODO: sysctlbyname({:?}) unknown parameter, returning -1 (ENOENT)",
+            name_str
+        );
+        set_errno(env, ENOENT);
+        return -1;
+    };
+    let val = val.clone();
     sysctl_generic(
         env,
-        |env| {
-            let name_str = env.mem.cstr_at_utf8(name).unwrap();
-            let Some((name_str, val)) = STRING_MAP.get_key_value(name_str) else {
-                unimplemented!("Unknown sysctlbyname parameter {name_str}!")
-            };
-            (name_str, val.clone())
-        },
+        |_| (name_str, val.clone()),
         oldp,
         oldlenp,
         newp,

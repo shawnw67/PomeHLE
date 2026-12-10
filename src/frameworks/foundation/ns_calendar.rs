@@ -16,11 +16,63 @@ use crate::objc::{
 };
 
 pub const NSGregorianCalendar: &str = "gregorian";
+pub const NSBuddhistCalendar: &str = "buddhist";
+pub const NSChineseCalendar: &str = "chinese";
+pub const NSHebrewCalendar: &str = "hebrew";
+pub const NSIslamicCalendar: &str = "islamic";
+pub const NSIslamicCivilCalendar: &str = "islamic-civil";
+pub const NSJapaneseCalendar: &str = "japanese";
+pub const NSRepublicOfChinaCalendar: &str = "roc";
+pub const NSPersianCalendar: &str = "persian";
+pub const NSIndianCalendar: &str = "indian";
+pub const NSISO8601Calendar: &str = "iso8601";
 
-pub const CONSTANTS: ConstantExports = &[(
-    "_NSGregorianCalendar",
-    HostConstant::NSString(NSGregorianCalendar),
-)];
+pub const CONSTANTS: ConstantExports = &[
+    (
+        "_NSGregorianCalendar",
+        HostConstant::NSString(NSGregorianCalendar),
+    ),
+    (
+        "_NSBuddhistCalendar",
+        HostConstant::NSString(NSBuddhistCalendar),
+    ),
+    (
+        "_NSChineseCalendar",
+        HostConstant::NSString(NSChineseCalendar),
+    ),
+    (
+        "_NSHebrewCalendar",
+        HostConstant::NSString(NSHebrewCalendar),
+    ),
+    (
+        "_NSIslamicCalendar",
+        HostConstant::NSString(NSIslamicCalendar),
+    ),
+    (
+        "_NSIslamicCivilCalendar",
+        HostConstant::NSString(NSIslamicCivilCalendar),
+    ),
+    (
+        "_NSJapaneseCalendar",
+        HostConstant::NSString(NSJapaneseCalendar),
+    ),
+    (
+        "_NSRepublicOfChinaCalendar",
+        HostConstant::NSString(NSRepublicOfChinaCalendar),
+    ),
+    (
+        "_NSPersianCalendar",
+        HostConstant::NSString(NSPersianCalendar),
+    ),
+    (
+        "_NSIndianCalendar",
+        HostConstant::NSString(NSIndianCalendar),
+    ),
+    (
+        "_NSISO8601Calendar",
+        HostConstant::NSString(NSISO8601Calendar),
+    ),
+];
 
 type NSCalendarUnit = NSUInteger;
 const NSEraCalendarUnit: NSCalendarUnit = 1 << 1;

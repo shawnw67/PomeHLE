@@ -9,11 +9,11 @@ use super::ns_array;
 use super::ns_dictionary::DictionaryHostObject;
 use super::ns_enumerator::{fast_enumeration_helper, NSFastEnumerationState};
 use super::NSUInteger;
-use crate::abi::DotDotDot;
+use crate::abi::{CallFromHost, DotDotDot};
 use crate::environment::Environment;
 use crate::mem::{ConstPtr, MutPtr};
 use crate::objc::{
-    autorelease, id, msg, msg_class, nil, objc_classes, retain, ClassExports, HostObject,
+    autorelease, id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject,
     NSZonePtr, SEL,
 };
 
@@ -108,6 +108,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())makeObjectsPerformSelector:(SEL)selector {
     let snapshot: id = msg![env; this allObjects];
     msg![env; snapshot makeObjectsPerformSelector:selector]
+}
+
+- (())enumerateObjectsUsingBlock:(id)block {
+    () = msg![env; this enumerateObjectsWithOptions:0u32 usingBlock:block];
+}
+
+- (())enumerateObjectsWithOptions:(NSUInteger)_options usingBlock:(id)block {
+    if block == nil {
+        return;
+    }
+    retain(env, this);
+    let snapshot: id = msg![env; this allObjects];
+    let count: NSUInteger = msg![env; snapshot count];
+    let invoke = crate::libc::dispatch::block_invoke_function(env, block.cast_const().cast());
+    let stop: MutPtr<bool> = env.mem.alloc_and_write(false);
+    for i in 0..count {
+        let object: id = msg![env; snapshot objectAtIndex:i];
+        let () = invoke.call_from_host(env, (block, object, stop));
+        if env.mem.read(stop) {
+            break;
+        }
+    }
+    env.mem.free(stop.cast());
+    release(env, this);
 }
 
 @end
@@ -385,6 +409,36 @@ pub const CLASSES: ClassExports = objc_classes! {
             break;
         }
         () = msg![env; this addObject:next];
+    }
+}
+
+- (())minusSet:(id)other { // NSSet *
+    if other == nil {
+        return;
+    }
+    let enumerator: id = msg![env; other objectEnumerator];
+    loop {
+        let next: id = msg![env; enumerator nextObject];
+        if next == nil {
+            break;
+        }
+        () = msg![env; this removeObject:next];
+    }
+}
+
+- (())intersectSet:(id)other { // NSSet *
+    if other == nil {
+        () = msg![env; this removeAllObjects];
+        return;
+    }
+    let all: id = msg![env; this allObjects];
+    let count: NSUInteger = msg![env; all count];
+    for i in 0..count {
+        let obj: id = msg![env; all objectAtIndex:i];
+        let contains: bool = msg![env; other containsObject:obj];
+        if !contains {
+            () = msg![env; this removeObject:obj];
+        }
     }
 }
 

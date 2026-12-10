@@ -453,6 +453,13 @@ fn mktime(env: &mut Environment, tm: MutPtr<tm>) -> time_t {
     res
 }
 
+fn timegm(env: &mut Environment, tm: MutPtr<tm>) -> time_t {
+    let tm_value = env.mem.read(tm);
+    let res = calendar_date_to_timestamp(tm_value);
+    log_dbg!("timegm({:?}) => {}", tm_value, res);
+    res
+}
+
 // sys/time.h (POSIX)
 
 #[allow(non_camel_case_types)]
@@ -998,6 +1005,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(gmtime_r(_, _)),
     export_c_func!(gmtime(_)),
     export_c_func!(mktime(_)),
+    export_c_func!(timegm(_)),
     export_c_func!(localtime_r(_, _)),
     export_c_func!(localtime(_)),
     export_c_func!(gettimeofday(_, _)),

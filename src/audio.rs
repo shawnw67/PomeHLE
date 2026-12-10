@@ -161,14 +161,52 @@ impl AudioFile {
         // which is appropriate for the file. This is worked around here by
         // using temporary readers for checking if the file is the supported
         // format, then recreating the reader if that works.
-        if hound::WavReader::new(Cursor::new(&bytes)).is_ok() {
-            let reader = hound::WavReader::new(Cursor::new(bytes)).unwrap();
-            Ok(AudioFile(AudioFileInner::Wave(reader), user_data))
+        if let Ok(spec) = hound::WavReader::new(Cursor::new(&bytes)).map(|r| r.spec()) {
+            let mut reader = hound::WavReader::new(Cursor::new(bytes)).unwrap();
+            if matches!(spec.bits_per_sample, 8 | 16)
+                && spec.sample_format == hound::SampleFormat::Int
+            {
+                return Ok(AudioFile(AudioFileInner::Wave(reader), user_data));
+            }
+            // Convert 24-bit/32-bit int and 32-bit float WAVs to 16-bit PCM.
+            let pcm_bytes: Option<Vec<u8>> = match (spec.sample_format, spec.bits_per_sample) {
+                (hound::SampleFormat::Int, 24) => reader
+                    .samples::<i32>()
+                    .map(|s| s.ok().map(|v| ((v >> 8) as i16).to_le_bytes()))
+                    .collect::<Option<Vec<[u8; 2]>>>()
+                    .map(|v| v.into_flattened()),
+                (hound::SampleFormat::Int, 32) => reader
+                    .samples::<i32>()
+                    .map(|s| s.ok().map(|v| ((v >> 16) as i16).to_le_bytes()))
+                    .collect::<Option<Vec<[u8; 2]>>>()
+                    .map(|v| v.into_flattened()),
+                (hound::SampleFormat::Float, 32) => reader
+                    .samples::<f32>()
+                    .map(|s| {
+                        s.ok()
+                            .map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+                    })
+                    .collect::<Option<Vec<[u8; 2]>>>()
+                    .map(|v| v.into_flattened()),
+                _ => None,
+            };
+            if let Some(pcm_bytes) = pcm_bytes {
+                return Ok(AudioFile(
+                    AudioFileInner::Symphonia(symphonia_formats::SymphoniaDecodedToPcm {
+                        bytes: pcm_bytes,
+                        sample_rate: spec.sample_rate,
+                        channels: u32::from(spec.channels),
+                    }),
+                    user_data,
+                ));
+            }
+            return Err(AudioFileOpenError::FileDecodeError);
+        }
         // TODO: Real MP3/MP4/Non-linear PCM container handling. Currently we
         // are immediately decoding the entire file to PCM and acting as if
         // it's a PCM file, simply because because this is easier. Full MP3
         // support would require a lot of changes in Audio Toolbox.
-        } else if bytes.starts_with(b"caff") {
+        if bytes.starts_with(b"caff") {
             match Self::read_aac_packets_from_vec(bytes) {
                 Ok(file) => Ok(file),
                 Err(bytes) => {
@@ -180,6 +218,26 @@ impl AudioFile {
                     }
                 }
             }
+        } else if let Some((
+            sample_rate,
+            channels_per_frame,
+            frames_per_packet,
+            packet_bytes,
+            packet_offsets,
+            magic_cookie,
+        )) = symphonia_formats::extract_m4a_aac_packets(&bytes)
+        {
+            Ok(AudioFile(
+                AudioFileInner::CompressedAac(CompressedPackets {
+                    sample_rate,
+                    channels_per_frame,
+                    frames_per_packet,
+                    packet_bytes,
+                    packet_offsets,
+                    magic_cookie,
+                }),
+                user_data,
+            ))
         } else if let Ok(pcm) = symphonia_formats::decode_symphonia_to_pcm(Cursor::new(bytes)) {
             Ok(AudioFile(AudioFileInner::Symphonia(pcm), user_data))
         } else {

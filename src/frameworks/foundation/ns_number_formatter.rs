@@ -10,7 +10,8 @@
 
 use super::{ns_string, NSInteger};
 use crate::objc::{
-    autorelease, id, msg, nil, objc_classes, release, retain, ClassExports, HostObject, NSZonePtr,
+    autorelease, id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject,
+    NSZonePtr,
 };
 
 type NSNumberFormatterStyle = NSInteger;
@@ -67,6 +68,56 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setFormatterBehavior:(NSInteger)_behavior {
     // Only the "10.4+" behavior exists on iPhone OS (see NSDateFormatter).
+}
+
+- (id)numberFromString:(id)string { // NSString*
+    if string == nil {
+        return nil;
+    }
+    let raw = ns_string::to_rust_string(env, string);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return nil;
+    }
+    let (style, uses_grouping_separator, grouping_separator, decimal_separator) = {
+        let host = env.objc.borrow::<NSNumberFormatterHostObject>(this);
+        (
+            host.style,
+            host.uses_grouping_separator,
+            host.grouping_separator,
+            host.decimal_separator,
+        )
+    };
+    let grouping_sep = if grouping_separator != nil {
+        Some(ns_string::to_rust_string(env, grouping_separator).into_owned())
+    } else if uses_grouping_separator || style == NSNumberFormatterDecimalStyle {
+        Some(",".to_string())
+    } else {
+        None
+    };
+    let decimal_sep = if decimal_separator != nil {
+        Some(ns_string::to_rust_string(env, decimal_separator).into_owned())
+    } else {
+        None
+    };
+    let mut normalized = trimmed.to_string();
+    if let Some(sep) = grouping_sep.filter(|s| !s.is_empty()) {
+        normalized = normalized.replace(&sep, "");
+    }
+    if let Some(sep) = decimal_sep.filter(|s| !s.is_empty() && s != ".") {
+        normalized = normalized.replace(&sep, ".");
+    }
+    if let Ok(int_val) = normalized.parse::<i64>() {
+        msg_class![env; NSNumber numberWithLongLong:int_val]
+    } else if let Ok(float_val) = normalized.parse::<f64>() {
+        if float_val.is_finite() {
+            msg_class![env; NSNumber numberWithDouble:float_val]
+        } else {
+            nil
+        }
+    } else {
+        nil
+    }
 }
 
 - (NSNumberFormatterStyle)numberStyle {

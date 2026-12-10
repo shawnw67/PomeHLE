@@ -1,10 +1,18 @@
 //! Things from `NSObjCRuntime.h`.
 
 use super::ns_string;
-use crate::dyld::{export_c_func, FunctionExports};
+use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::objc::protocol_getName;
 use crate::objc::{id, nil, Class, SEL};
 use crate::Environment;
+
+pub const CONSTANTS: ConstantExports = &[(
+    "_NSFoundationVersionNumber",
+    HostConstant::Custom(|env| {
+        // NSFoundationVersionNumber_iPhoneOS_4_0 = 751.32
+        env.mem.alloc_and_write(751.32f64).cast().cast_const()
+    }),
+)];
 
 fn NSStringFromSelector(env: &mut Environment, selector: SEL) -> id {
     // TODO: caching?
@@ -13,6 +21,9 @@ fn NSStringFromSelector(env: &mut Environment, selector: SEL) -> id {
 }
 
 fn NSSelectorFromString(env: &mut Environment, string: id) -> SEL {
+    if string == nil {
+        return SEL::from_bits(0);
+    }
     // TODO: avoid copy?
     let string = ns_string::to_rust_string(env, string);
 

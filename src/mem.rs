@@ -706,6 +706,7 @@ impl Mem {
     }
 
     /// Get size of allocation at `ptr` in the default heap.
+    #[allow(dead_code)]
     pub fn malloc_size(&mut self, ptr: ConstVoidPtr) -> GuestUSize {
         self.malloc_size_in_heap(None, ptr)
     }

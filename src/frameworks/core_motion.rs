@@ -61,6 +61,15 @@ const CLASSES: ClassExports = objc_classes! {
 - (())startGyroUpdates {
     env.objc.borrow_mut::<CMMotionManagerHostObject>(this).gyro_active = true;
 }
+- (())startGyroUpdatesToQueue:(id)queue withHandler:(id)handler {
+    log!(
+        "TODO: [(CMMotionManager *){:?} startGyroUpdatesToQueue:{:?} withHandler:{:?}]",
+        this,
+        queue,
+        handler
+    );
+    env.objc.borrow_mut::<CMMotionManagerHostObject>(this).gyro_active = true;
+}
 - (())stopGyroUpdates {
     env.objc.borrow_mut::<CMMotionManagerHostObject>(this).gyro_active = false;
 }
@@ -88,6 +97,15 @@ const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<CMMotionManagerHostObject>(this).device_motion_update_interval = interval;
 }
 - (())startDeviceMotionUpdates {
+    env.objc.borrow_mut::<CMMotionManagerHostObject>(this).device_motion_active = true;
+}
+- (())startDeviceMotionUpdatesToQueue:(id)queue withHandler:(id)handler {
+    log!(
+        "TODO: [(CMMotionManager *){:?} startDeviceMotionUpdatesToQueue:{:?} withHandler:{:?}]",
+        this,
+        queue,
+        handler
+    );
     env.objc.borrow_mut::<CMMotionManagerHostObject>(this).device_motion_active = true;
 }
 - (())stopDeviceMotionUpdates {
@@ -118,6 +136,15 @@ const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<CMMotionManagerHostObject>(this).accelerometer_update_interval = interval;
 }
 - (())startAccelerometerUpdates {
+    env.objc.borrow_mut::<CMMotionManagerHostObject>(this).accelerometer_active = true;
+}
+- (())startAccelerometerUpdatesToQueue:(id)queue withHandler:(id)handler {
+    log!(
+        "TODO: [(CMMotionManager *){:?} startAccelerometerUpdatesToQueue:{:?} withHandler:{:?}]",
+        this,
+        queue,
+        handler
+    );
     env.objc.borrow_mut::<CMMotionManagerHostObject>(this).accelerometer_active = true;
 }
 - (())stopAccelerometerUpdates {

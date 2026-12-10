@@ -193,6 +193,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("[UIView setAnimationBeginsFromCurrentState:{}]", from_current_state);
 }
 
++ (())setAnimationsEnabled:(bool)enabled {
+    log_dbg!("TODO: [UIView setAnimationsEnabled:{}]", enabled);
+}
+
++ (bool)areAnimationsEnabled {
+    true
+}
+
 + (())setAnimationCurve:(UIViewAnimationCurve)curve {
     log_dbg!("[UIView setAnimationCurve:{:?}]", curve);
     let timing_function: id = match curve {
@@ -484,6 +492,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setAccessibilityLabel:(id)_label { // NSString*
     // There's no accessibility support.
+}
+- (id)accessibilityLabel {
+    nil
+}
+- (())setIsAccessibilityElement:(bool)_is_element {
+    // There's no accessibility support.
+}
+- (bool)isAccessibilityElement {
+    false
+}
+- (())setAccessibilityTraits:(u64)_traits {
+    // There's no accessibility support.
+}
+- (u64)accessibilityTraits {
+    0
 }
 
 - (())setUserInteractionEnabled:(bool)enabled {

@@ -128,10 +128,22 @@ impl Bundle {
     }
 
     pub fn display_name(&self) -> &str {
-        if let Some(display_name) = self.plist.get("CFBundleDisplayName") {
-            display_name.as_string().unwrap()
+        if let Some(display_name) = self
+            .plist
+            .get("CFBundleDisplayName")
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+        {
+            display_name
+        } else if let Some(bundle_name) = self
+            .plist
+            .get("CFBundleName")
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+        {
+            bundle_name
         } else {
-            ""
+            self.bundle_name()
         }
     }
 

@@ -1169,25 +1169,18 @@ pub(super) fn class_getProperty(
     cls: Class,
     name: ConstPtr<u8>,
 ) -> objc_property_t {
-    if cls == nil {
+    if cls == nil || name.is_null() {
         return Ptr::null();
     }
     let c_name = env.mem.cstr_at_utf8(name).unwrap();
     let class_name_string = env.objc.get_class_name(cls).to_owned();
-    if class_name_string == "UIScreen" && c_name == "scale" {
-        // Even if [UIScreen scale] is implemented, we're not yet having a
-        // proper support for `objc_property_t`, so we prefer to return a NULL
-        // here (e.g. property is not declared).
-        // Some games (such as Mirror's Edge) check for those to conditionally
-        // apply some parameters depending on the iOS version without actually
-        // using the property.
-        // We also prefer to not define this as a game-specific hack, because
-        // some other EA games may rely on the same logic.
-        // TODO: support `objc_property_t` properly
-        log!("TODO: class_getProperty(UIScreen, scale) -> NULL");
-        return Ptr::null();
-    }
-    todo!()
+    // TODO: support `objc_property_t` properly
+    log!(
+        "TODO: class_getProperty({}, {}) -> NULL",
+        class_name_string,
+        c_name
+    );
+    Ptr::null()
 }
 
 pub(super) fn class_replaceMethod(

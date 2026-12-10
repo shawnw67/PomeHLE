@@ -163,6 +163,84 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<NSURLRequestHostObject>(this).should_handle_cookies
 }
 
+- (id)copyWithZone:(NSZonePtr)_zone {
+    let class = env.objc.get_known_class("NSURLRequest", &mut env.mem);
+    let copy: id = msg![env; class alloc];
+    let (url, cache_policy, timeout_interval, should_handle_cookies, http_method, http_body, http_header_fields) = {
+        let host = env.objc.borrow::<NSURLRequestHostObject>(this);
+        (
+            host.url,
+            host.cache_policy,
+            host.timeout_interval,
+            host.should_handle_cookies,
+            host.http_method,
+            host.http_body,
+            host.http_header_fields,
+        )
+    };
+    let url_copy: id = if url != nil { msg![env; url copy] } else { nil };
+    let method_copy: id = if http_method != nil { msg![env; http_method copy] } else { nil };
+    let body_copy: id = if http_body != nil { msg![env; http_body copy] } else { nil };
+    let headers_copy: id = if http_header_fields != nil {
+        msg![env; http_header_fields mutableCopy]
+    } else {
+        msg_class![env; NSMutableDictionary new]
+    };
+    let (old_method, old_headers) = {
+        let dst = env.objc.borrow_mut::<NSURLRequestHostObject>(copy);
+        dst.url = url_copy;
+        dst.cache_policy = cache_policy;
+        dst.timeout_interval = timeout_interval;
+        dst.should_handle_cookies = should_handle_cookies;
+        let old_method = std::mem::replace(&mut dst.http_method, method_copy);
+        dst.http_body = body_copy;
+        let old_headers = std::mem::replace(&mut dst.http_header_fields, headers_copy);
+        (old_method, old_headers)
+    };
+    release(env, old_method);
+    release(env, old_headers);
+    copy
+}
+
+- (id)mutableCopyWithZone:(NSZonePtr)_zone {
+    let class = env.objc.get_known_class("NSMutableURLRequest", &mut env.mem);
+    let copy: id = msg![env; class alloc];
+    let (url, cache_policy, timeout_interval, should_handle_cookies, http_method, http_body, http_header_fields) = {
+        let host = env.objc.borrow::<NSURLRequestHostObject>(this);
+        (
+            host.url,
+            host.cache_policy,
+            host.timeout_interval,
+            host.should_handle_cookies,
+            host.http_method,
+            host.http_body,
+            host.http_header_fields,
+        )
+    };
+    let url_copy: id = if url != nil { msg![env; url copy] } else { nil };
+    let method_copy: id = if http_method != nil { msg![env; http_method copy] } else { nil };
+    let body_copy: id = if http_body != nil { msg![env; http_body copy] } else { nil };
+    let headers_copy: id = if http_header_fields != nil {
+        msg![env; http_header_fields mutableCopy]
+    } else {
+        msg_class![env; NSMutableDictionary new]
+    };
+    let (old_method, old_headers) = {
+        let dst = env.objc.borrow_mut::<NSURLRequestHostObject>(copy);
+        dst.url = url_copy;
+        dst.cache_policy = cache_policy;
+        dst.timeout_interval = timeout_interval;
+        dst.should_handle_cookies = should_handle_cookies;
+        let old_method = std::mem::replace(&mut dst.http_method, method_copy);
+        dst.http_body = body_copy;
+        let old_headers = std::mem::replace(&mut dst.http_header_fields, headers_copy);
+        (old_method, old_headers)
+    };
+    release(env, old_method);
+    release(env, old_headers);
+    copy
+}
+
 - (())dealloc {
     log_dbg!("[(NSURLRequest*){:?} dealloc]", this);
     let &NSURLRequestHostObject {
@@ -220,6 +298,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     let old_url = std::mem::replace(&mut host_obj.url, url_copy);
     release(env, old_url);
     // No need to retain url_copy as we made a copy
+}
+
+- (())setAllHTTPHeaderFields:(id)header_fields { // NSDictionary *
+    let new_fields: id = if header_fields == nil {
+        msg_class![env; NSMutableDictionary new]
+    } else {
+        msg![env; header_fields mutableCopy]
+    };
+    let host_obj = env.objc.borrow_mut::<NSURLRequestHostObject>(this);
+    let old_fields = std::mem::replace(&mut host_obj.http_header_fields, new_fields);
+    release(env, old_fields);
 }
 
 - (())setValue:(id)value // NSString *

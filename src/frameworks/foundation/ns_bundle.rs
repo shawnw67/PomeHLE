@@ -565,6 +565,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     dict
 }
 
+- (id)localizedInfoDictionary {
+    // TODO: load InfoPlist.strings for the active localization if present
+    msg![env; this infoDictionary]
+}
+
 - (id)objectForInfoDictionaryKey:(id)key {
     let info_dict = msg![env; this infoDictionary];
     // TODO: return the localized value of a key when one is available

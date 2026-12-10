@@ -8,12 +8,14 @@ use crate::abi::DotDotDot;
 use crate::dyld::FunctionExports;
 use crate::environment::Environment;
 use crate::export_c_func;
-use crate::libc::errno::{set_errno, EINVAL, ENOTSUP};
+use crate::libc::errno::{set_errno, EINVAL, ENOMEM, ENOTSUP};
 use crate::libc::posix_io;
-use crate::libc::posix_io::{off_t, FileDescriptor, SEEK_SET};
+use crate::libc::posix_io::{off_t, FileDescriptor, SEEK_CUR, SEEK_SET};
 use crate::mem::VMAllocError;
-use crate::mem::{ConstPtr, GuestUSize, MutVoidPtr, PAGE_SIZE, PAGE_SIZE_ALIGN_MASK};
+use crate::mem::{ConstPtr, GuestUSize, MutVoidPtr, Ptr, PAGE_SIZE, PAGE_SIZE_ALIGN_MASK};
 use std::collections::HashMap;
+
+const MAP_FAILED: MutVoidPtr = Ptr::from_bits(u32::MAX);
 
 #[allow(dead_code)]
 const MAP_FILE: i32 = 0x0000;
@@ -50,17 +52,34 @@ fn mmap(
         offset
     );
 
-    assert_eq!(offset, 0);
-    let ptr = if addr.is_null() {
-        env.mem.vm_alloc(None, len).unwrap()
+    if offset < 0 || (offset as u64) & u64::from(PAGE_SIZE_ALIGN_MASK) != 0 {
+        set_errno(env, EINVAL);
+        return MAP_FAILED;
+    }
+    let alloc_result = if addr.is_null() {
+        env.mem.vm_alloc(None, len)
     } else {
         match env.mem.vm_alloc(Some(addr.to_bits()), len) {
-            Err(VMAllocError::AddressUnavailable) if flags & MAP_FIXED == 0 => {
-                let ptr = env.mem.vm_alloc(None, len).unwrap();
-                log!("Warning: mmap could not allocate at hint {addr:?}, allocated at {ptr:?}",);
-                ptr
+            Err(VMAllocError::AddressUnavailable | VMAllocError::NoSpace)
+                if flags & MAP_FIXED == 0 =>
+            {
+                let res = env.mem.vm_alloc(None, len);
+                if let Ok(ptr) = res {
+                    log!("Warning: mmap could not allocate at hint {addr:?}, allocated at {ptr:?}");
+                }
+                res
             }
-            result => result.unwrap(),
+            result => result,
+        }
+    };
+    let ptr = match alloc_result {
+        Ok(ptr) => ptr,
+        Err(err) => {
+            log!(
+                "Warning: mmap({addr:?}, {len:#x}, flags={flags:#x}) failed ({err:?}), returning MAP_FAILED"
+            );
+            set_errno(env, ENOMEM);
+            return MAP_FAILED;
         }
     };
 
@@ -69,11 +88,26 @@ fn mmap(
     if (flags & MAP_ANON) != 0 {
         assert_eq!(fd, -1);
     } else {
+        let saved_offset = posix_io::lseek(env, fd, 0, SEEK_CUR);
         let new_offset = posix_io::lseek(env, fd, offset, SEEK_SET);
         assert_eq!(new_offset, offset);
 
-        let read = posix_io::read(env, fd, ptr, len);
-        assert_eq!(read as u32, len);
+        let mut total_read = 0u32;
+        while total_read < len {
+            let n = posix_io::read(
+                env,
+                fd,
+                MutVoidPtr::from_bits(ptr.to_bits() + total_read),
+                len - total_read,
+            );
+            if n <= 0 {
+                break;
+            }
+            total_read += n as u32;
+        }
+        if saved_offset >= 0 {
+            let _ = posix_io::lseek(env, fd, saved_offset, SEEK_SET);
+        }
     };
 
     assert!(!env.libc_state.mman.mmap_allocations.contains_key(&ptr));

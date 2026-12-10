@@ -111,6 +111,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
+    let block = env.objc.borrow::<BlockObserverHostObject>(this).block;
+    if block != nil {
+        crate::libc::dispatch::_Block_release(env, block.cast_void());
+    }
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
@@ -201,6 +205,11 @@ pub const CLASSES: ClassExports = objc_classes! {
                   object:(id)object
                    queue:(id)_queue
               usingBlock:(id)block {
+    let block = if block != nil {
+        crate::libc::dispatch::_Block_copy(env, block.cast_void().cast_const()).cast()
+    } else {
+        nil
+    };
     let token_class = env
         .objc
         .get_known_class("_PomeHLE_NSNotificationBlockObserver", &mut env.mem);

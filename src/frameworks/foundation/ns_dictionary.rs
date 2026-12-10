@@ -26,7 +26,7 @@ use crate::fs::GuestPath;
 use crate::mem::{ConstPtr, MutPtr, Ptr, SafeRead};
 use crate::objc::{
     autorelease, id, msg, msg_class, nil, objc_classes, release, retain, Class, ClassExports,
-    HostObject, NSZonePtr,
+    HostObject, NSZonePtr, SEL,
 };
 use crate::{impl_HostObject_with_superclass, Environment};
 use std::collections::hash_map::Entry;
@@ -551,10 +551,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 
 + (id)allocWithZone:(NSZonePtr)zone {
-    // NSDictionary might be subclassed by something which needs allocWithZone:
-    // to have the normal behaviour. Unimplemented: call superclass alloc then.
-    assert!(this == env.objc.get_known_class("NSDictionary", &mut env.mem));
-    msg_class![env; _PomeHLE_NSDictionary allocWithZone:zone]
+    if this == env.objc.get_known_class("NSDictionary", &mut env.mem) {
+        msg_class![env; _PomeHLE_NSDictionary allocWithZone:zone]
+    } else {
+        env.objc.alloc_object(this, Box::new(crate::objc::TrivialHostObject), &mut env.mem)
+    }
 }
 
 + (id)dictionary {
@@ -674,10 +675,47 @@ pub const CLASSES: ClassExports = objc_classes! {
 // TODO
 
 - (id)valueForKey:(id)key { // NSString*
+    if key == nil {
+        return nil;
+    }
     let key_str = to_rust_string(env, key);
     // TODO: strip '@' and call super
     assert!(!key_str.starts_with('@'));
     msg![env; this objectForKey:key]
+}
+
+- (id)keysSortedByValueUsingSelector:(SEL)comparator {
+    let keys: id = msg![env; this allKeys];
+    let count: NSUInteger = msg![env; keys count];
+    let mut pairs: Vec<(id, id)> = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let key: id = msg![env; keys objectAtIndex:i];
+        let val: id = msg![env; this objectForKey:key];
+        pairs.push((key, val));
+    }
+    // Insertion sort so we can call ObjC comparator with &mut Environment.
+    for i in 1..pairs.len() {
+        let mut j = i;
+        while j > 0 {
+            let ord: super::NSComparisonResult =
+                crate::objc::msg_send(env, (pairs[j - 1].1, comparator, pairs[j].1));
+            if ord == super::NSOrderedDescending {
+                pairs.swap(j - 1, j);
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let sorted_keys: Vec<id> = pairs
+        .into_iter()
+        .map(|(k, _)| {
+            retain(env, k);
+            k
+        })
+        .collect();
+    let arr = ns_array::from_vec(env, sorted_keys);
+    autorelease(env, arr)
 }
 
 - (NSUInteger)hash {
@@ -797,10 +835,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 
 + (id)allocWithZone:(NSZonePtr)zone {
-    // NSDictionary might be subclassed by something which needs allocWithZone:
-    // to have the normal behaviour. Unimplemented: call superclass alloc then.
-    assert!(this == env.objc.get_known_class("NSMutableDictionary", &mut env.mem));
-    msg_class![env; _PomeHLE_NSMutableDictionary allocWithZone:zone]
+    if this == env.objc.get_known_class("NSMutableDictionary", &mut env.mem) {
+        msg_class![env; _PomeHLE_NSMutableDictionary allocWithZone:zone]
+    } else {
+        env.objc.alloc_object(this, Box::new(crate::objc::TrivialHostObject), &mut env.mem)
+    }
 }
 
 + (id)dictionaryWithCapacity:(NSUInteger)capacity {
@@ -847,6 +886,40 @@ pub const CLASSES: ClassExports = objc_classes! {
         () = msg![env; this removeObjectForKey:key];
     } else {
         () = msg![env; this setObject:object forKey:key];
+    }
+}
+
+- (())setDictionary:(id)other { // NSDictionary *
+    () = msg![env; this removeAllObjects];
+    () = msg![env; this addEntriesFromDictionary:other];
+}
+
+- (())addEntriesFromDictionary:(id)other { // NSDictionary *
+    if other == nil {
+        return;
+    }
+    let is_internal = env
+        .objc
+        .get_host_object(other)
+        .is_some_and(|obj| obj.as_any().is::<DictionaryHostObject>());
+    if is_internal {
+        let host_obj: DictionaryHostObject = std::mem::take(env.objc.borrow_mut(other));
+        for (k, v) in host_obj.map.values().flatten() {
+            () = msg![env; this setObject:(*v) forKey:(*k)];
+        }
+        *env.objc.borrow_mut(other) = host_obj;
+    } else {
+        let enumerator: id = msg![env; other keyEnumerator];
+        loop {
+            let key: id = msg![env; enumerator nextObject];
+            if key == nil {
+                break;
+            }
+            let val: id = msg![env; other objectForKey:key];
+            if val != nil {
+                () = msg![env; this setObject:val forKey:key];
+            }
+        }
     }
 }
 
@@ -1079,40 +1152,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())removeAllObjects {
     let mut old_host_obj: DictionaryHostObject = std::mem::take(env.objc.borrow_mut(this));
     old_host_obj.release(env);
-}
-
-- (())setDictionary:(id)other { // NSDictionary *
-    () = msg![env; this removeAllObjects];
-    () = msg![env; this addEntriesFromDictionary:other];
-}
-
-- (())addEntriesFromDictionary:(id)other { // NSDictionary *
-    if other == nil {
-        return;
-    }
-    let is_internal = env
-        .objc
-        .get_host_object(other)
-        .is_some_and(|obj| obj.as_any().is::<DictionaryHostObject>() || obj.as_any().is::<CFDictionaryHostObject>());
-    if is_internal {
-        let host_obj: DictionaryHostObject = std::mem::take(env.objc.borrow_mut(other));
-        for (k, v) in host_obj.map.values().flatten() {
-            () = msg![env; this setObject:(*v) forKey:(*k)];
-        }
-        *env.objc.borrow_mut(other) = host_obj;
-    } else {
-        let enumerator: id = msg![env; other keyEnumerator];
-        loop {
-            let key: id = msg![env; enumerator nextObject];
-            if key == nil {
-                break;
-            }
-            let val: id = msg![env; other objectForKey:key];
-            if val != nil {
-                () = msg![env; this setObject:val forKey:key];
-            }
-        }
-    }
 }
 
 - (id)description {

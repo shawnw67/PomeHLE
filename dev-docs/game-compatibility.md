@@ -246,6 +246,269 @@ L3 主菜单，L4 进入实际游戏，L5 核心玩法基本正常，L6 稳定�
     `libPomeHLE.so` SHA-256 `2b0ec05d...`，11:19 安装）：用户确认进入战斗界面与音频
     表现完美，无闪退。
 
+## 新增游戏适配批次 B02（2026-12-10）
+
+6 款新增 IPA 全部为未加密切片（`cryptid=0`），按 `AGENTS.md` 先在 macOS 本地清零全部启动崩溃，再编译安装 `org.pomehle.android.hyperhlesync`（`v1.4.0-16-g75042b02`，`libPomeHLE.so` SHA-256 `e4656825...`）并部署 6 个 `.app` 到华为 `SUP-AL90a`（`172.20.10.6:5555`）。
+
+| 游戏（.app） | Bundle ID | 版本 | 切片 | macOS 验证 | 真机状态 |
+| --- | --- | --- | --- | --- | --- |
+| Warlords（`CTW.app`） | `com.touchdimensions.CTW` | 2.11 | ARMv7 | 10s 无 panic | 已部署，待真机实测 |
+| Death Rally（`Death Rally.app`） | `com.remedy.deathrally` | 4.0.2 | ARMv7 | 10s 无 panic（修复 24/32-bit WAV 断言） | 已部署，待真机实测 |
+| Texas Hold'em（`HoldEm.app`） | `com.apple.Holdem` | 1.1 | ARMv6 | 10s 无 panic，已 `glDrawArrays`（修复 `fopen` 复用地址残留 `file_streams`） | 已部署，待真机实测 |
+| Fieldrunners（`Fieldrunners.app`） | `com.subatomicstudios.Fieldrunners` | 1.8.180368 | ARMv7(+ARM64) | 10s 无 panic，已 `glDrawArrays`（修复 `NSSelectorFromString(nil)`、`NSDictionary -valueForKey:nil`） | 已部署，待真机实测 |
+| Fieldrunners 2（`Fieldrunners2.app`） | `fieldrunners2.iphone` | 1.9.180445 | ARMv7 | 15s 无 panic，已 `glDrawArrays` + `glDrawElements` + 32 kHz 音频 | 已部署，待真机实测 |
+| 百鬼大战绘卷（`HyakkiTaisenEmaki.app`） | `com.sega.Mononoke` | 1.5.10 | ARMv7 | 20s 无 panic，Unity 4.5.3f3 加载完成并已 `glDrawElements` | 已部署，待真机实测 |
+
+本批次通用修复清单（均已通过 `format.sh --check`、`lint.sh`、`cargo test --lib` 336/336）：
+- `src/audio.rs`：非 8/16-bit 整型 WAV 回退给 Symphonia 解码（Death Rally）。
+- `src/libc/stdio.rs`：`fopen` / `tmpfile` 遇到复用地址的残留 `file_streams` 条目时告警并覆盖（Texas Hold'em）。
+- `src/frameworks/foundation/ns_objc_runtime.rs` + `src/frameworks/foundation.rs`：`NSSelectorFromString(nil)` 返回空 `SEL`；导出 `_NSFoundationVersionNumber`（`751.32`）。
+- `src/frameworks/foundation/ns_dictionary.rs`：`-valueForKey:nil` 返回 `nil`；`NSDictionary`/`NSMutableDictionary` 的 `+allocWithZone:` 支持客体子类分配；将 `setDictionary:` 与 `addEntriesFromDictionary:` 上移至 `NSMutableDictionary`。
+- `src/frameworks/foundation/ns_file_manager.rs`：`NSSearchPathForDirectoriesInDomains` 支持包含 `NSUserDomainMask` 的组合掩码（如 `NSAllDomainsMask`）；`-contentsAtPath:` 支持相对路径/空路径。
+- `src/frameworks/foundation/ns_calendar.rs` + `src/frameworks/uikit/ui_local_notification.rs` + `src/frameworks/uikit.rs` + `src/frameworks/uikit/ui_view.rs`：导出全部 11 个 `NSCalendar` 标识常量、`_UILocalNotificationDefaultSoundName`、`UIAccessibilityTrait*` 64 位常量，补充 `UIView` 无障碍及 `setAnimationsEnabled:` / `areAnimationsEnabled` 桩方法。
+- `src/frameworks/foundation/ns_character_set.rs`：实现 `-[NSCharacterSet isSupersetOfSet:]`（支持正/反集合全部 4 种组合）。
+- `src/frameworks/foundation/ns_time_zone.rs`：实现 `+[NSTimeZone timeZoneForSecondsFromGMT:]` 及 `-secondsFromGMTForDate:`。
+- `src/frameworks/foundation/ns_bundle.rs`：实现 `-[NSBundle localizedInfoDictionary]`。
+- `src/frameworks/foundation/ns_url.rs` + `src/frameworks/foundation/ns_url_request.rs`：实现 `NSURL -user`/`-password`/`-parameterString`/`-getResourceValue:forKey:error:` 及 `NSMutableURLRequest -setAllHTTPHeaderFields:`。
+- `src/frameworks/foundation/ns_property_list_serialization.rs`：支持序列化与反序列化早于 2001 年的 `NSDate`（负时间间隔）。
+- `src/frameworks/foundation/ns_notification_center.rs`：`addObserverForName:object:queue:usingBlock:` 调用 `_Block_copy` 并在 `dealloc` 中 `_Block_release`，修复栈 block 触发后跳入野地址崩溃。
+- `src/libc/mach_o.rs`：`_NSGetExecutablePath` 缓冲区不足时写回所需长度并返回 `-1`。
+- `src/libc/pthread/cond.rs`：`pthread_cond_init` 容忍非空 `attr`。
+- `src/libc/sysctl.rs`：补齐 `hw.physicalcpu_max`、`hw.logicalcpu_max`、`hw.activecpu`、`sysctl.proc_native`，未知 `sysctlbyname` 返回 `-1 (ENOENT)`。
+- `src/libc/malloc.rs` + `src/mem.rs`：`malloc_size` 对空指针及非默认堆指针返回 `0`。
+- `src/frameworks/core_motion.rs`：补充 `startAccelerometerUpdatesToQueue:withHandler:` 等队列回调方法。
+
+### 真机复测 r2（BATCH02-ANDROID-FIX2，2026-12-10）
+
+本轮修复重新编译后（`libPomeHLE.so` SHA-256 `b15d440e...`，APK `8b8ba4b3...`）对
+4 个曾崩溃的游戏做零点击快捷方式启动复测（`am start -a
+org.pomehle.android.action.PLAY`，Warlords/Death Rally/Fieldrunners 2 取 10 s、
+百鬼取 15 s 后复制 `PomeHLE_log.txt`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic | 已越过 `-[NSTimeZone localizedName:locale:]`，停在 `_PomeHLE_NSMutableDictionary does not respond to selector "keysSortedByValueUsingSelector:"`；无 draw |
+| Death Rally | 未修复（同一 panic） | `src/mem.rs:368` 空页访问 0x0，PC/LR/栈帧与 r1 完全一致（`0x2c4d6` = `ldr r5,[r3],#12`，r3=0）；WAV 解码告警已消失，崩溃点不变；无 draw |
+| Fieldrunners 2 | PASS | 无 panic，已 `glDrawArrays` + `glDrawElements`，32 kHz 音频正常 |
+| 百鬼大战绘卷 | 无 panic，自行退出 | 已 `glDrawElements`；随后 6 次 `mmap(0x303f6000, 0x40000/0x41000, flags=0x1002)` 返回 `NoSpace` → `MAP_FAILED`，最后 `App called exit()` |
+
+### 真机复测 r3（BATCH02-ANDROID-FIX3，2026-12-10）
+
+`libPomeHLE.so` SHA-256 `adeba8ae...`（与 APK 内 `lib/arm64-v8a/libPomeHLE.so` 一致，
+APK `083a8eab...`）零点击快捷方式启动复测 3 个剩余游戏（12 s，百鬼 18 s）：
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic | 已越过 `keysSortedByValueUsingSelector:` 与 `NSTimeZone localizedName:locale:`，停在 `UIPasteboard`（0x36474480）不响应 `"setPersistent:"`（`src/objc/messages.rs:244`）；无 draw |
+| Death Rally | PASS | 原 `src/mem.rs:368` 空页 panic 消失；已 `glClearColor`/`glClear` + `glDrawElements`，进入 Prologue 场景并上传 2048x2048 PVRTC；仅一次 `glGetError 0x500` 告警，无 panic/退出 |
+| 百鬼大战绘卷 | PASS | 无 panic/退出；Unity `Load Scene:100_TitleScene`，已 `glDrawElements`；r2 的 `mmap` `NoSpace` 改为在其它地址成功分配（3 次 hint 落空但均分配成功）；AudioQueue 初始化中 |
+
+本轮构建前修复的两处编译/lint 阻塞：`ns_dictionary.rs` 导入 `crate::objc::SEL`；
+`symphonia_formats.rs` 的 6 元组返回类型改为 `M4aAacPackets` 类型别名以过
+`clippy::type_complexity`。
+
+### 真机复测 r4（BATCH02-ANDROID-FIX4，2026-12-10）
+
+构建产物：`libPomeHLE.so` SHA-256 `8cf10bf9...`（与 APK 内
+`lib/arm64-v8a/libPomeHLE.so` 及 `jniLibs` 副本三方一致），APK `a168eaad...`。
+`format.sh --check`、`lint.sh`、`cargo test --lib` 336/336 全部通过（修复了
+`ui_pasteboard.rs` 未使用的 `msg_class` 导入）。Warlords 以零点击快捷方式启动，
+取 15 s 日志（产物定稿后复测两次，结果一致）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `UIPasteboard setPersistent:`，停在 `NSDate`（0x36473c80）不响应 `"encodeWithCoder:"`（`src/objc/messages.rs:244`）；15 s 内 0 次 draw。`NSDate` 只有 `initWithCoder:`，缺少 `encodeWithCoder:`（NSKeyedArchiver 保存路径会调用），下一轮补齐 |
+
+Fieldrunners 1 macOS 诊断（`--print-fps --trace-gl-errors`，8 s，r7 日志）：
+启动后 4–5 s 内连续 3 次 `glDrawArrays`（均为 `mode=0x5` 全屏 quad，count=4，
+启动/加载画面），之后 8 s 内不再有 draw；0 条 `FPS:`（present 未持续）、
+0 条 GL error；进程保持 ~99% CPU 且 `sample` 显示主线程约 93% 的采样落在
+dynarmic JIT（客体代码自旋），不是阻塞在系统调用。结论：Fieldrunners 1 目前
+只画出 3 帧启动画面便停在客体自旋，不连续渲染，且无 GL 错误。
+
+### 真机复测 r5（BATCH02-ANDROID-FIX5，2026-12-10）
+
+构建产物：先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建。`libPomeHLE.so` SHA-256 `f0bba41e…45c28`（`target/
+aarch64-linux-android/release`、`jniLibs` 副本、APK 内 `lib/arm64-v8a` 三方
+一致），APK SHA-256 `d3ffd853…ae32`。`format.sh --check`、`lint.sh`、
+`cargo test --lib` 336/336 全部通过。Warlords 以零点击快捷方式启动，取 15 s
+日志（`/tmp/pomehle-android-logs/warlords-r6.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `NSDate encodeWithCoder:`，停在 `NSFileManager`（0x36474020）不响应 `"enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:"`（`src/objc/messages.rs:244`）；15 s 内 0 次 draw，下一轮补齐 |
+
+### 真机复测 r8（WARLORDS-ANDROID-VERIFY，2026-12-10）
+
+构建产物：先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建。`libPomeHLE.so` SHA-256 `a89a5672…b6d8a`（`target/
+aarch64-linux-android/release`、`jniLibs` 副本、APK 内 `lib/arm64-v8a` 三方
+一致），APK SHA-256 `4f0de8ac…82ab`。`format.sh`、`format.sh --check`、
+`lint.sh` 全部通过，`cargo test --lib` 336 通过 / 1 跳过。Warlords 以零点击
+快捷方式启动，取 15 s 日志（`/tmp/pomehle-android-logs/warlords-r8.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `NSFileManager enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:`，停在 `NSNumberFormatter`（0x36937780）不响应 `"numberFromString:"`（`src/objc/messages.rs:244`）；15 s 内 0 次 draw。`ns_number_formatter.rs` 只有格式化方向，缺少解析方向的 `numberFromString:`，下一轮补齐 |
+
+### 真机复测 r9（WARLORDS-ANDROID-VERIFY-2，2026-12-10）
+
+构建前 `ns_number_formatter.rs` 的新 `numberFromString:` 存在借用冲突（`env` 被
+`objc.borrow` 占用时又传给 `ns_string::to_rust_string`），`lint.sh` 的 clippy 直接
+编译失败；改为先按既有 `stringFromNumber:` 的做法复制出 `style`/分隔符再调用，
+并通过全部检查。构建产物：先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与
+`merged_jni_libs`/`merged_native_libs`/`stripped_native_libs` 中间产物，再
+`assembleRelease --offline` 构建。`libPomeHLE.so` SHA-256 `845d736c…2458`
+（`target/aarch64-linux-android/release`、`jniLibs` 副本、APK 内
+`lib/arm64-v8a` 三方一致），APK SHA-256 `15879b05…cd01`。`format.sh`、
+`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 / 1 跳过。
+Warlords 以零点击快捷方式启动，取 15 s 日志
+（`/tmp/pomehle-android-logs/warlords-r9.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `NSNumberFormatter numberFromString:`，停在 `class_getProperty` 的 `todo!()`（`src/objc/classes.rs:1190`）；15 s 内 0 次 draw。该函数目前仅特判 `UIScreen scale` 返回 NULL，其余属性查询会 panic，下一轮补齐 |
+
+### 真机复测 r10（WARLORDS-ANDROID-VERIFY-3，2026-12-10）
+
+先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/`merged_native_libs`/
+`stripped_native_libs` 中间产物，再 `assembleRelease --offline` 构建。`libPomeHLE.so`
+SHA-256 `5225c253…4e3b`（`target/aarch64-linux-android/release` 与 APK 内
+`lib/arm64-v8a` 一致），APK SHA-256 `bc245040…4a81`。`format.sh`、
+`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 / 1 跳过。
+无线调试需重启 adb server 才能连上 172.20.10.6:5555（端口一度不监听）。
+Warlords 以零点击快捷方式启动，取 15 s 日志
+（`/tmp/pomehle-android-logs/warlords-r10.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `class_getProperty`（现在记录 `TODO: ... -> NULL`），停在 `UAConfig`（0x36937790）不响应 `"setValuesForKeysWithDictionary:"`（`src/objc/messages.rs:244`）；15 s 内 0 次 draw，崩溃发生在 Urban Airship 初始化阶段、首帧之前。`src/` 内没有任何 KVC 字典赋值实现，需新增 `NSObject setValuesForKeysWithDictionary:`（按字典键逐个走 `setValue:forKey:`），下一轮补齐 |
+
+### 真机复测 r11（WARLORDS-ANDROID-VERIFY-4，2026-12-10）
+
+`lint.sh` 首次运行因 `ns_object.rs` 一行 81 列注释失败，折行后 `format.sh`、
+`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 / 1 跳过。
+先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建。`libPomeHLE.so` SHA-256 `790cca17…751f`（`target/
+aarch64-linux-android/release`、`jniLibs` 副本、APK 内 `lib/arm64-v8a` 三方
+一致），APK SHA-256 `29158a3f…0063`。Warlords 以零点击快捷方式启动，取 15 s
+日志（`/tmp/pomehle-android-logs/warlords-r11.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `UAConfig setValuesForKeysWithDictionary:`（Airship 打印 App Key/Secret 无效告警后继续），完成第二次 EAGL 上下文创建与 16x16 纹理上传，停在 `src/libc/sys/mman.rs:55` 的 `assert_eq!(offset, 0)`（left=90112 / 0x16000）；15 s 内 0 次 draw。需支持文件映射的非零 offset，下一轮补齐 |
+
+### 真机复测 r12（WARLORDS-ANDROID-VERIFY-5，2026-12-10）
+
+`format.sh`、`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 /
+1 跳过。先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建（Rust 侧 40.16 s 重新编译）。`libPomeHLE.so` SHA-256
+`ccc05408…f045a6`（`target/aarch64-linux-android/release`、`jniLibs` 副本、APK
+内 `lib/arm64-v8a` 三方一致），APK SHA-256 `c6dcbc99…c0413ef7`。本次无线调试
+已在线，无需重启 adb server。Warlords 以零点击快捷方式启动，取 15 s 日志
+（`/tmp/pomehle-android-logs/warlords-r12.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `mman` 非零 offset（多次 heap grow 后完成 64x64 PVRTC 纹理上传，`glViewport`/`glScissor`/`glClear` 均生效），停在 `src/frameworks/core_foundation/cf_url.rs:189` 的 `assert_eq!(style, kCFURLPOSIXPathStyle)`（left=2 / right=0，即收到 `kCFURLWindowsPathStyle`）；15 s 内 0 次 draw，崩溃发生在首帧绘制前。需让 `CFURLCreateWithFileSystemPath` 容忍非 POSIX 路径风格（按 Windows 风格转换或直接按路径字符串建 URL），下一轮补齐 |
+
+### 真机复测 r13（WARLORDS-ANDROID-VERIFY-6，2026-12-10）
+
+`format.sh`、`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 /
+1 跳过。先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建。`libPomeHLE.so` SHA-256
+`f8328dc1ee4f1283c25b97ac7eb43b5372c60bcb40d43be5cdea4a9833adf4c7`
+（`target/aarch64-linux-android/release`、`jniLibs` 副本、APK 内
+`lib/arm64-v8a` 三方一致），APK SHA-256
+`37b9a679924763cf8006e2341f40e000b451e30e72d4361990d6c0caf26e2842`。本次无线调试
+已在线，无需重启 adb server。Warlords 以零点击快捷方式启动，取 15 s 日志
+（`/tmp/pomehle-android-logs/warlords-r13.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `CFURLCreateWithFileSystemPath` 非 POSIX 风格（不再断言，按 POSIX 处理），完成 `glViewport`/`glScissor`/`glClearColor`/`glClear`（0x4100）并多次 heap grow、读取 `playersettings.txt` 后，停在 `src/frameworks/core_animation/ca_display_link.rs:67` 的 `assert!(frameInterval >= 1)`（客体传入 0）；15 s 内 0 次 draw，崩溃仍在首帧绘制前。需让 `setFrameInterval:` 把 0 钳制为 1（或忽略 0），下一轮补齐 |
+
+### 真机复测 r14（WARLORDS-ANDROID-VERIFY-7，2026-12-10）
+
+`format.sh`、`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 /
+1 跳过。先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建。`libPomeHLE.so` SHA-256
+`056d1d09b7dff0418a57e7ade0ce3f8692eff1ccead12df293b2bcd841cd6534`
+（`target/aarch64-linux-android/release`、`jniLibs` 副本、APK 内
+`lib/arm64-v8a` 三方一致），APK SHA-256
+`c0b1a1ebe56aae281c54cddf065950ad510457e4a1e827b80700de204ab55da9`。本次无线
+调试已在线，无需重启 adb server。Warlords 以零点击快捷方式启动，取 15 s 日志
+（`/tmp/pomehle-android-logs/warlords-r14.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `CADisplayLink setFrameInterval:`（0 钳制为 1），完成 `glViewport`/`glScissor`/`glClearColor`/`glClear` 后首次提交 `glDrawArrays(mode=0x4, count=6)`，随后进入 Airship/`NSURLConnection` 网络初始化，停在 `NSMutableURLRequest`（0x318999d0）不响应 `"copyWithZone:"`（`src/objc/messages.rs:244`）；需为 `NSURLRequest`/`NSMutableURLRequest` 实现 `copyWithZone:`（NSCopying），下一轮补齐 |
+
+### 真机复测 r15（WARLORDS-ANDROID-VERIFY-8，2026-12-10）
+
+`format.sh`、`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 /
+1 跳过。先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建。`libPomeHLE.so` SHA-256
+`1dbea89a661e479d6491a64743269414ac2d703b295137ef53d2099ef1a3f6f0`
+（`target/aarch64-linux-android/release`、`jniLibs` 副本、APK 内
+`lib/arm64-v8a` 三方一致），APK SHA-256
+`33678d305bdf86f15019622de4d94474c4e8169a9b24805039adeab50c18c286`。本次无线
+调试已在线，无需重启 adb server。Warlords 以零点击快捷方式启动，取 15 s 日志
+（`/tmp/pomehle-android-logs/warlords-r15.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `NSMutableURLRequest copyWithZone:`，Airship/`NSURLConnection` 初始化后首次提交 `glDrawArrays(mode=0x4, first=0, count=6)`，随后停在 `_PomeHLE_NSMutableSet`（0x3189e660）不响应 `"minusSet:"`（`src/objc/messages.rs:244`）；15 s 内进程存活（pid 5928）。`ns_set.rs` 只有 `unionSet:`，缺少 `minusSet:`（`intersectSet:` 同类），下一轮补齐 |
+
+### 真机复测 r16（WARLORDS-ANDROID-VERIFY-9，2026-12-10）
+
+`format.sh`、`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 /
+1 跳过。先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建。`libPomeHLE.so` SHA-256
+`05423a589b49ca24f0c129796d67b65f1ba232547f7c90958789b27a062f2521`
+（`target/aarch64-linux-android/release`、`merged_native_libs`、APK 内
+`lib/arm64-v8a` 三方一致），APK SHA-256
+`f6b928b03180f496b2516bee34598fa04c051ef26cf0406dc4e8072f58279126`。本次无线
+调试已在线，无需重启 adb server。Warlords 以零点击快捷方式启动，取 15 s 日志
+（`/tmp/pomehle-android-logs/warlords-r16.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | 新 panic（FAIL） | 已越过 `NSMutableSet minusSet:`/`intersectSet:`，Airship/`NSURLConnection` 初始化后首次提交 `glDrawArrays(mode=0x4, first=0, count=6)`，随后停在 `_PomeHLE_NSMutableSet`（0x369352d0）不响应 `"enumerateObjectsUsingBlock:"`（`src/objc/messages.rs:244`）；15 s 内进程存活。`ns_set.rs` 已有 `minusSet:`/`intersectSet:`，缺少 block 枚举 `enumerateObjectsUsingBlock:`，下一轮补齐 |
+
+### 真机复测 r17（WARLORDS-ANDROID-VERIFY-10，2026-12-10）
+
+`format.sh`、`format.sh --check`、`lint.sh` 全部通过，`cargo test --lib` 336 通过 /
+1 跳过。先清理 `jniLibs/arm64-v8a/libPomeHLE.so` 与 `merged_jni_libs`/
+`merged_native_libs`/`stripped_native_libs` 中间产物，再 `assembleRelease
+--offline` 构建。`libPomeHLE.so` SHA-256
+`f4b639345764de21dd7022819e145cf6bd765fcd8f20539ef1a60dcefb2a28fd`
+（`target/aarch64-linux-android/release`、`jniLibs` 副本、APK 内
+`lib/arm64-v8a` 三方一致），APK SHA-256
+`504ed7aafa2051f509d65ac4670f7e44862b12ab5a96a55b3dad1a508b6ff01b`。本次无线
+调试已在线，无需重启 adb server。Warlords 以零点击快捷方式启动，取 15 s 日志
+（`/tmp/pomehle-android-logs/warlords-r17.log`）。
+
+| 游戏 | 结果 | 证据 |
+| --- | --- | --- |
+| Warlords | PASS | 已越过 `NSMutableSet enumerateObjectsUsingBlock:`（新增 `enumerateObjectsWithOptions:usingBlock:`），Airship/`NSURLConnection` 初始化后提交 `glDrawArrays(mode=0x4, first=0, count=6)`；15 s 内无 panic/退出（pid 5933 存活），日志停在正常加载阶段（探测 `fontsx20.gorilla`、多次 heap grow、读取 `playersettings.txt`、`SCNetworkReachability` 测试域名），末行为 `objc_getProperty` atomic TODO 提示 |
+
+### 真机复测 r18（WARLORDS-RETINA-SCALE-001，2026-12-10）
+
+- 现象：用户真机反馈 Warlords 进入主菜单后只有 2× 放大画面、点击右下角只能点出半个设置弹窗（`Mo...` / `Sound`），看不到底部的 `New Game` / `Load` 按钮。
+- 根因定位：反汇编 `CTW` 中的 `Ogre::EAGLWindow`（`0x75ed64..0x75edb0` 与 `0x75f8a2..0x75f8c4`）确认 Ogre 1.7.4 仅在 `[[[UIDevice currentDevice] systemVersion] floatValue] >= 4.0` 时才置 `mIsContentScalingSupported = true` 并调用 `[mView setContentScaleFactor:2.0]`。PomeHLE 默认 `systemVersion` 为 `"2.0"`，导致 `CAEAGLLayer` 保持 1×（`320×568` renderbuffer），而游戏按 `ogre_iphone5.cfg`（`Content Scaling Factor=2.0`）以 `glViewport(0, 0, 640, 1136)` 渲染，画面被裁切为左上角 1/4（视觉 2× 放大）。
+- 修复：先实测全局默认 `"9.3.5"` 发现两处关键问题：（1）`NSString -floatValue`（`src/frameworks/foundation/ns_string.rs`）未在第二个小数点处截断，导致 `"7.1.2"`/`"9.3.5"` 解析返回 `0.0`；（2）iOS 8+ 改变了 `UIScreen.bounds` 横竖屏语义，Warlords（`DTPlatformVersion = 8.1`）在 `systemVersion >= 8.0` 时发生 90° 旋转拉伸。最终修复 `ns_string.rs` 的 `parse_float_prefix`（正确解析 `"7.1.2"` -> `7.1` 及科学计数法前缀），将 `Options::default().system_version` 全局默认值设为 `"7.1.2"`，并在 `src/lib.rs` 中当 App `Info.plist` 的 `MinimumOSVersion` 高于全局默认时自动上报对应版本（仍允许配置文件与 `--system-version=` 覆盖；同步更新 `OPTIONS_HELP.txt` 与单测）。
+- 真机验证：华为 SUP-AL90a（`172.20.10.6:5555`）实测截屏确认完整 Retina 主菜单正常显示（Autumn Dynasty Warlords 标题、`New Game`、`Load`、右下角按钮及右上角 `2.11` 完整清晰，无裁切、无 panic）。
+
 ### 2026-12-03 GLES2-SHADER-002
 
 - 复核 GLES2-SHADER-001 留下的风险：条件分支内声明 precision、后面

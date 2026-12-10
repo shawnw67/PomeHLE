@@ -186,7 +186,12 @@ fn CFURLCreateWithFileSystemPath(
     is_directory: bool,
 ) -> CFURLRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
-    assert_eq!(style, kCFURLPOSIXPathStyle);
+    if style != kCFURLPOSIXPathStyle {
+        log_dbg!(
+            "CFURLCreateWithFileSystemPath: non-POSIX path style {}, treating as POSIX",
+            style
+        );
+    }
     let url: id = msg_class![env; NSURL alloc];
     msg![env; url initFileURLWithPath:file_path isDirectory:is_directory]
 }

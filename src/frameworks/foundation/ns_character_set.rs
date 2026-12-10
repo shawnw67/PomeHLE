@@ -7,7 +7,7 @@
 
 use super::{ns_string, unichar, NSRange, NSUInteger};
 use crate::objc::{
-    autorelease, id, msg, msg_class, objc_classes, retain, ClassExports, HostObject, NSZonePtr,
+    autorelease, id, msg, msg_class, nil, objc_classes, retain, ClassExports, HostObject, NSZonePtr,
 };
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -145,6 +145,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<CharacterSetHostObject>(new).set = set;
 
     autorelease(env, new)
+}
+
+- (bool)isSupersetOfSet:(id)other { // NSCharacterSet*
+    if other == nil {
+        return false;
+    }
+    let a = env.objc.borrow::<CharacterSetHostObject>(this);
+    let b = env.objc.borrow::<CharacterSetHostObject>(other);
+    match (a.inverted, b.inverted) {
+        (false, false) => a.set.is_superset(&b.set),
+        (true, true) => a.set.is_subset(&b.set),
+        (true, false) => a.set.is_disjoint(&b.set),
+        (false, true) => (0..=unichar::MAX).all(|c| a.set.contains(&c) || b.set.contains(&c)),
+    }
 }
 
 @end

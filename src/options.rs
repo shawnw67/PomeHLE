@@ -212,7 +212,7 @@ impl Default for Options {
             device_screen_size: None,
             device_screen_scale: None,
             touch_map_size: None,
-            system_version: "2.0".to_string(),
+            system_version: "7.1.2".to_string(),
             retina: false,
             subpixel_offset: None,
             initial_orientation: DeviceOrientation::Portrait,
@@ -350,14 +350,7 @@ impl Options {
             };
             self.touch_map_size = Some((dimension(width)?, dimension(height)?));
         } else if let Some(value) = arg.strip_prefix("--system-version=") {
-            let parts: Vec<_> = value.split('.').collect();
-            if !(1..=3).contains(&parts.len())
-                || parts.iter().any(|part| {
-                    part.is_empty()
-                        || !part.bytes().all(|byte| byte.is_ascii_digit())
-                        || part.parse::<u16>().is_err()
-                })
-            {
+            if parse_system_version_components(value).is_none() {
                 return Err(
                     "--system-version requires 1 to 3 dot-separated u16 numbers".to_string()
                 );
@@ -681,6 +674,46 @@ impl Options {
         };
         Ok(true)
     }
+
+    /// Raise the default `system_version` to the app's `MinimumOSVersion` when
+    /// it is strictly higher. Call before applying option files / CLI overrides
+    /// so explicit `--system-version=` settings always take precedence.
+    pub fn apply_minimum_os_version(&mut self, minimum_os_version: Option<&str>) {
+        let Some(min_str) = minimum_os_version.map(str::trim) else {
+            return;
+        };
+        if let (Some(current), Some(min_ver)) = (
+            parse_system_version_components(&self.system_version),
+            parse_system_version_components(min_str),
+        ) {
+            if min_ver > current {
+                self.system_version = min_str.to_string();
+            }
+        }
+    }
+}
+
+fn parse_system_version_components(value: &str) -> Option<(u16, u16, u16)> {
+    let mut parts = value.split('.');
+    let parse_part = |part: &str| -> Option<u16> {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u16>().ok()
+    };
+    let major = parse_part(parts.next()?)?;
+    let minor = match parts.next() {
+        Some(part) => parse_part(part)?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(part) => parse_part(part)?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
 }
 
 /// Try to get app-specific options from a file.
@@ -903,7 +936,7 @@ mod system_version_tests {
     #[test]
     fn accepts_one_to_three_u16_components() {
         let mut options = Options::default();
-        assert_eq!(options.system_version, "2.0");
+        assert_eq!(options.system_version, "7.1.2");
         for version in ["7", "7.0", "7.0.1", "0", "65535.65535.65535", "07.00"] {
             assert!(options
                 .parse_argument(&format!("--system-version={version}"))
@@ -928,6 +961,32 @@ mod system_version_tests {
             );
             assert_eq!(options.system_version, "7.0");
         }
+    }
+
+    #[test]
+    fn raises_default_when_minimum_os_version_is_higher() {
+        let mut options = Options::default();
+        options.apply_minimum_os_version(None);
+        assert_eq!(options.system_version, "7.1.2");
+
+        options.apply_minimum_os_version(Some("6.0"));
+        assert_eq!(options.system_version, "7.1.2");
+
+        options.apply_minimum_os_version(Some("7.1.2"));
+        assert_eq!(options.system_version, "7.1.2");
+
+        options.apply_minimum_os_version(Some("invalid"));
+        assert_eq!(options.system_version, "7.1.2");
+
+        options.apply_minimum_os_version(Some("8.0"));
+        assert_eq!(options.system_version, "8.0");
+
+        options.apply_minimum_os_version(Some("10.3.3"));
+        assert_eq!(options.system_version, "10.3.3");
+
+        // Explicit --system-version= applied afterward still overrides it.
+        options.parse_argument("--system-version=7.0").unwrap();
+        assert_eq!(options.system_version, "7.0");
     }
 }
 

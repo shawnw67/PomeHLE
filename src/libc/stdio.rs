@@ -156,7 +156,12 @@ fn fopen(env: &mut Environment, filename: ConstPtr<u8>, mode: ConstPtr<u8>) -> M
         -1 => Ptr::null(),
         fd => {
             let res = env.mem.alloc_and_write(FILE { fd });
-            assert!(!State::get_mut(env).file_streams.contains_key(&res));
+            if State::get_mut(env).file_streams.contains_key(&res) {
+                log!(
+                    "Warning: fopen() reused guest address {:?} with stale file_streams entry; overwriting.",
+                    res
+                );
+            }
             State::get_mut(env).file_streams.insert(
                 res,
                 FILEHostObject {
@@ -646,7 +651,12 @@ fn tmpfile(env: &mut Environment) -> MutPtr<FILE> {
         }
         fd => {
             let res = env.mem.alloc_and_write(FILE { fd });
-            assert!(!State::get_mut(env).file_streams.contains_key(&res));
+            if State::get_mut(env).file_streams.contains_key(&res) {
+                log!(
+                    "Warning: fopen() reused guest address {:?} with stale file_streams entry; overwriting.",
+                    res
+                );
+            }
             State::get_mut(env).file_streams.insert(
                 res,
                 FILEHostObject {

@@ -17,6 +17,7 @@ pub struct State {
 struct NSTimeZoneHostObject {
     // NSString*
     time_zone: id,
+    seconds_from_gmt: NSInteger,
 }
 impl HostObject for NSTimeZoneHostObject {}
 
@@ -29,8 +30,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(NSTimeZoneHostObject {
         time_zone: nil,
+        seconds_from_gmt: 0,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
+}
+
++ (id)timeZoneForSecondsFromGMT:(NSInteger)seconds {
+    let gmt_tz_name: id = ns_string::get_static_str(env, "GMT");
+    let new: id = msg![env; this alloc];
+    let new: id = msg![env; new initWithName:gmt_tz_name];
+    env.objc.borrow_mut::<NSTimeZoneHostObject>(new).seconds_from_gmt = seconds;
+    autorelease(env, new)
 }
 
 + (id)timeZoneWithName:(id)tz_name {
@@ -89,14 +99,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<NSTimeZoneHostObject>(this).time_zone
 }
 
+- (id)localizedName:(NSInteger)_style locale:(id)_locale {
+    // TODO: format localized timezone name per style/locale
+    msg![env; this name]
+}
+
 - (id)abbreviation {
     // TODO: support zone abbreviations
     ns_string::get_static_str(env, "GMT")
 }
 
 - (NSInteger)secondsFromGMT {
-    // TODO: respect timezone
-    0
+    env.objc.borrow::<NSTimeZoneHostObject>(this).seconds_from_gmt
+}
+
+- (NSInteger)secondsFromGMTForDate:(id)_date { // NSDate *
+    env.objc.borrow::<NSTimeZoneHostObject>(this).seconds_from_gmt
 }
 
 // NSCopying implementation
