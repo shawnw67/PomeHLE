@@ -96,7 +96,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     // These aren't redundant, the setters fetch the real defaults.
     () = msg![env; this setFont:nil];
     () = msg![env; this setTextColor:nil];
-    () = msg![env; this setBackgroundColor:nil];
+    if crate::frameworks::foundation::ns_run_loop::creating_bioshock_movie_subtitle(env) {
+        // The iOS port leaves this label's background unset. Preserve the
+        // video underneath it and use a Retina backing store for the text.
+        let clear: id = msg_class![env; UIColor clearColor];
+        () = msg![env; this setBackgroundColor:clear];
+        () = msg![env; this setContentScaleFactor:(2.0 as CGFloat)];
+    } else {
+        () = msg![env; this setBackgroundColor:nil];
+    }
     // Built-in views don't have user-controlled opaqueness.
     () = msg_super![env; this setOpaque:false];
     this

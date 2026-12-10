@@ -4504,6 +4504,15 @@ int test_swscanf() {
   matched = swscanf(L"str_01", L"str_%2d", &a);
   if (!(matched == 1 && a == 1))
     return -2;
+  if (!setlocale(LC_CTYPE, "en_US.UTF-8"))
+    return -3;
+  int day, hour, minute, second;
+  matched = swscanf(L"12/10/2026 08:23:32", L"%d/%d/%d %02d:%02d:%02d", &a,
+                    &day, &b, &hour, &minute, &second);
+  setlocale(LC_CTYPE, "C");
+  if (!(matched == 6 && a == 12 && day == 10 && b == 2026 && hour == 8 &&
+        minute == 23 && second == 32))
+    return -4;
   return 0;
 }
 

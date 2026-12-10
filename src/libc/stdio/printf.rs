@@ -1352,10 +1352,6 @@ fn swscanf(
     // TODO: handle errno properly
     set_errno(env, 0);
 
-    // TODO: support other locales
-    let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
-
     let w_string = env.mem.wcstr_at(ws);
     let w_format = env.mem.wcstr_at(format);
     log_dbg!(
@@ -1365,8 +1361,10 @@ fn swscanf(
         format,
         w_format
     );
-    // TODO: refactor code to parametrise sscanf_common()
-    // for normal and wide strings instead
+    // Wide input is already decoded as Unicode. The byte scanner supports
+    // ASCII formats (e.g. numeric dates) under either C or UTF-8 LC_CTYPE.
+    // TODO: Scan wide characters directly so field widths and %n count
+    // characters rather than UTF-8 bytes, and honor locale-specific rules.
     let c_string = env.mem.alloc_and_write_cstr(w_string.as_bytes());
     let c_format = env.mem.alloc_and_write_cstr(w_format.as_bytes());
     let res = sscanf(env, c_string.cast_const(), c_format.cast_const(), args);

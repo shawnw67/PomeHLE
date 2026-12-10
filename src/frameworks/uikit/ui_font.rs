@@ -457,14 +457,15 @@ pub fn draw_font_glyph(
     clip_x: Option<Range<f32>>,
     clip_y: Option<Range<f32>>,
 ) {
+    let raster_scale = raster_glyph.pixels_per_point();
     let mut glyph_rect = {
         let (x, y) = raster_glyph.origin();
         let (width, height) = raster_glyph.dimensions();
         CGRect {
             origin: CGPoint { x, y },
             size: CGSize {
-                width: width as f32,
-                height: height as f32,
+                width: width as f32 / raster_scale,
+                height: height as f32 / raster_scale,
             },
         }
     };
@@ -494,12 +495,25 @@ pub fn draw_font_glyph(
     for ((x, y), (tex_x, tex_y)) in drawer.iter_transformed_pixels(glyph_rect) {
         // TODO: bilinear sampling
         let coverage = raster_glyph.pixel_at((
-            (tex_x * glyph_rect.size.width - 0.5).round() as i32,
-            (tex_y * glyph_rect.size.height - 0.5).round() as i32,
+            (tex_x * glyph_rect.size.width * raster_scale - 0.5).round() as i32,
+            (tex_y * glyph_rect.size.height * raster_scale - 0.5).round() as i32,
         ));
         let (r, g, b, a) = fill_color;
         let (r, g, b, a) = (r * coverage, g * coverage, b * coverage, a * coverage);
         drawer.put_pixel((x, y), (r, g, b, a), /* blend: */ true);
+    }
+}
+
+fn text_raster_scale(
+    env: &mut Environment,
+    context: crate::frameworks::core_graphics::cg_context::CGContextRef,
+) -> f32 {
+    let ctm = crate::frameworks::core_graphics::cg_context::CGContextGetCTM(env, context);
+    let scale = ctm.a.hypot(ctm.b).max(ctm.c.hypot(ctm.d));
+    if scale.is_finite() {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
     }
 }
 
@@ -512,6 +526,7 @@ pub fn draw_at_point(
     width_and_line_break_mode: Option<(CGFloat, UILineBreakMode)>,
 ) -> CGSize {
     let context = UIGraphicsGetCurrentContext(env);
+    let raster_scale = text_raster_scale(env, context);
 
     let host_object = env.objc.borrow::<UIFontHostObject>(font);
 
@@ -531,7 +546,7 @@ pub fn draw_at_point(
     let fill_color = drawer.rgb_fill_color();
 
     font.draw(
-        host_object.size,
+        (host_object.size, raster_scale),
         text,
         (point.x, point.y),
         width_and_line_break_mode,
@@ -560,6 +575,7 @@ pub fn draw_in_rect(
     alignment: UITextAlignment,
 ) -> CGSize {
     let context = UIGraphicsGetCurrentContext(env);
+    let raster_scale = text_raster_scale(env, context);
 
     let text_size = size_with_font(env, font, text, Some((rect.size, line_break_mode)));
 
@@ -582,7 +598,7 @@ pub fn draw_in_rect(
     };
 
     font.draw(
-        host_object.size,
+        (host_object.size, raster_scale),
         text,
         (rect.origin.x + origin_x_offset, rect.origin.y),
         Some((rect.size.width, convert_line_break_mode(line_break_mode))),

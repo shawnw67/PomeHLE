@@ -389,14 +389,18 @@ fn prepare_render_params(env: &mut Environment) -> (RenderParams, crate::options
     env.framework_state.core_animation.composition.layer_nearest = layer_nearest;
     env.framework_state.core_animation.composition.layer_scale2x =
         filter_mode == crate::options::FilterMode::Hq;
-    let fb_width = screen_bounds.size.width as u32 * scale_hack * upscale;
+    // Keep the Retina subtitle detail even when the final filter would
+    // ordinarily composite at one pixel per point.
+    let composition_scale = (scale_hack * upscale).max(
+        crate::frameworks::media_player::minimum_composition_scale(env),
+    );
+    let fb_width = screen_bounds.size.width as u32 * composition_scale;
     let fb_height = env
         .options
         .p2g_wide_width
         .filter(|_| env.options.p2g_wide_screen)
         .unwrap_or(screen_bounds.size.height as u32)
-        * scale_hack
-        * upscale;
+        * composition_scale;
     let present_frame_args = (
         env.window().viewport(),
         env.window().rotation_matrix(),
@@ -1152,7 +1156,7 @@ unsafe fn composite_layer_recursive(
                 texture,
                 &pixels,
                 (width, height),
-                true,
+                host_obj.contents_scale <= 1.0,
             );
         }
     }

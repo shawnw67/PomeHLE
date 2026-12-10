@@ -45,6 +45,7 @@ pub struct RasterGlyph<'a> {
     origin: (f32, f32),
     dimensions: (i32, i32),
     pixels: &'a [f32],
+    pixels_per_point: f32,
 }
 impl RasterGlyph<'_> {
     /// Get the x and y co-ordinates the glyph should be drawn at.
@@ -54,6 +55,9 @@ impl RasterGlyph<'_> {
     /// Get the dimensions, in pixels, of the glyph.
     pub fn dimensions(&self) -> (i32, i32) {
         self.dimensions
+    }
+    pub fn pixels_per_point(&self) -> f32 {
+        self.pixels_per_point
     }
     /// Get the coverage at the given co-ordinates within the glyph.
     pub fn pixel_at(&self, coords: (i32, i32)) -> f32 {
@@ -156,6 +160,7 @@ impl Font {
                 origin: (x_offset as f32, y_offset as f32),
                 dimensions: (glyph_bitmap_bounds.0 as _, glyph_bitmap_bounds.1 as _),
                 pixels: &glyph_bitmap,
+                pixels_per_point: 1.0,
             };
 
             draw_glyph(raster_glyph);
@@ -537,10 +542,10 @@ impl Font {
 
     /// Draw text. Calls the provided callback for each glyph that is to be
     /// drawn. Assumes y starts at the top-left corner and points downwards.
-    /// Used by UIKit for font rendering.
+    /// UIKit supplies the font size in points and the raster pixels per point.
     pub fn draw<F: FnMut(RasterGlyph)>(
         &self,
-        font_size: f32,
+        (font_size, raster_scale): (f32, f32),
         text: &str,
         origin: (f32, f32),
         wrap: Option<(f32, WrapMode)>,
@@ -560,8 +565,6 @@ impl Font {
         // a temporary bitmap for the glyph, and then the caller of this
         // function can provide a "draw glyph" callback that can do whatever it
         // wants with this bitmap.
-        // TODO: Do we need to increase the font size when scale transforms are
-        //       used, to avoid blurry text?
         let mut glyph_bitmap: Vec<f32> = Vec::new();
 
         for (line_width, line_text) in lines {
@@ -572,10 +575,10 @@ impl Font {
             };
             for glyph in self.font.layout(
                 line_text,
-                self.scale(font_size),
+                self.scale(font_size * raster_scale),
                 Point {
-                    x: origin.0 + line_x_offset,
-                    y: baseline,
+                    x: (origin.0 + line_x_offset) * raster_scale,
+                    y: baseline * raster_scale,
                 },
             ) {
                 let Some(glyph_bounds) = glyph.pixel_bounding_box() else {
@@ -586,7 +589,7 @@ impl Font {
                 // It's not mandatory since the caller can do it, but it would
                 // be more efficient.
                 if let Some((wrap_width, _)) = wrap {
-                    if glyph_bounds.min.x as f32 > origin.0 + wrap_width {
+                    if glyph_bounds.min.x as f32 > (origin.0 + wrap_width) * raster_scale {
                         // Avoid wasting effort on glyphs that are entirely
                         // clipped. Partial clipping is the responsibility of
                         // the draw_glyph implementation.
@@ -606,9 +609,13 @@ impl Font {
                 });
 
                 let raster_glyph = RasterGlyph {
-                    origin: (glyph_bounds.min.x as f32, glyph_bounds.min.y as f32),
+                    origin: (
+                        glyph_bounds.min.x as f32 / raster_scale,
+                        glyph_bounds.min.y as f32 / raster_scale,
+                    ),
                     dimensions: (glyph_bitmap_bounds.0 as i32, glyph_bitmap_bounds.1 as i32),
                     pixels: &glyph_bitmap,
+                    pixels_per_point: raster_scale,
                 };
 
                 draw_glyph(raster_glyph);
@@ -766,6 +773,7 @@ impl Font {
                 origin: (x_offset as f32, y_offset as f32),
                 dimensions: (glyph_bitmap_bounds.0 as _, glyph_bitmap_bounds.1 as _),
                 pixels: &glyph_bitmap,
+                pixels_per_point: 1.0,
             };
 
             draw_glyph(raster_glyph);

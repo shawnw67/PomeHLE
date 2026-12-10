@@ -18,7 +18,8 @@ use crate::frameworks::core_graphics::cg_bitmap_context::{
 use crate::frameworks::core_graphics::cg_color::{CGColorHostObject, CGColorRef};
 use crate::frameworks::core_graphics::cg_color_space::CGColorSpaceCreateDeviceRGB;
 use crate::frameworks::core_graphics::cg_context::{
-    CGContextClearRect, CGContextRef, CGContextRelease, CGContextTranslateCTM,
+    CGContextClearRect, CGContextRef, CGContextRelease, CGContextRestoreGState,
+    CGContextSaveGState, CGContextScaleCTM, CGContextTranslateCTM,
 };
 use crate::frameworks::core_graphics::cg_image::{
     kCGImageAlphaPremultipliedFirst, kCGImageByteOrder32Little,
@@ -50,8 +51,7 @@ pub(super) struct CALayerHostObject {
     pub(super) opacity: f32,
     pub(super) background_color: Option<CGColorHostObject>,
     pub(super) corner_radius: CGFloat,
-    /// Pixels per point of the layer's backing store. Only used for the size
-    /// of a CAEAGLLayer's renderbuffer so far.
+    /// Pixels per point of the layer's backing store or drawable.
     pub(super) contents_scale: CGFloat,
     pub(super) needs_display: bool,
     pub(super) needs_display_on_bounds_change: bool,
@@ -387,7 +387,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<CALayerHostObject>(this).contents_scale
 }
 - (())setContentsScale:(CGFloat)scale {
-    env.objc.borrow_mut::<CALayerHostObject>(this).contents_scale = scale;
+    let layer = env.objc.borrow_mut::<CALayerHostObject>(this);
+    if scale.is_finite() && scale > 0.0 && scale != layer.contents_scale {
+        layer.contents_scale = scale;
+        layer.needs_display = true;
+    }
 }
 - (())setOpaque:(bool)opaque {
     env.objc.borrow_mut::<CALayerHostObject>(this).opaque = opaque;
@@ -486,14 +490,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         cg_context,
         ref mut gles_texture_is_up_to_date,
         bounds: CGRect { origin, size },
+        contents_scale,
         ..
     } = env.objc.borrow_mut(this);
 
     *gles_texture_is_up_to_date = false;
 
     // TODO: more correctly handle non-integer sizes?
-    let int_width = size.width.round() as GuestUSize;
-    let int_height = size.height.round() as GuestUSize;
+    let scale = contents_scale.clamp(0.5, 4.0);
+    let int_width = (size.width * scale).round() as GuestUSize;
+    let int_height = (size.height * scale).round() as GuestUSize;
 
     let need_new_context = cg_context.is_none_or(|existing|
             CGBitmapContextGetWidth(env, existing) != int_width ||
@@ -527,6 +533,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         cg_context.unwrap()
     };
 
+    if scale != 1.0 {
+        CGContextSaveGState(env, cg_context);
+        CGContextScaleCTM(env, cg_context, scale, scale);
+    }
     CGContextTranslateCTM(env, cg_context, -origin.x, -origin.y);
     // UIView clears the context itself if clearsContextBeforeDrawing is set
     // (see its drawLayer:inContext:), so don't do it twice, and respect that
@@ -536,7 +546,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         CGContextClearRect(env, cg_context, CGRect { origin, size });
     }
     () = msg![env; delegate drawLayer:this inContext:cg_context];
-    CGContextTranslateCTM(env, cg_context, origin.x, origin.y);
+    if scale == 1.0 {
+        CGContextTranslateCTM(env, cg_context, origin.x, origin.y);
+    } else {
+        CGContextRestoreGState(env, cg_context);
+    }
 }
 
 // CGImageRef*

@@ -79,6 +79,10 @@ impl State {
     fn get(env: &mut Environment) -> &mut Self {
         &mut env.framework_state.media_player.movie_player
     }
+
+    pub(super) fn has_playback(&self) -> bool {
+        self.playback.is_some()
+    }
 }
 
 type MPMovieScalingMode = NSInteger;

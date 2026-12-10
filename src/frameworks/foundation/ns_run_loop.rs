@@ -47,6 +47,14 @@ pub const CONSTANTS: ConstantExports = &[
 #[derive(Default)]
 pub struct ThreadLocalState {
     run_loop: id,
+    creating_bioshock_movie_subtitle: bool,
+}
+
+pub(crate) fn creating_bioshock_movie_subtitle(env: &mut Environment) -> bool {
+    env.get_tl_framework_state()
+        .foundation
+        .ns_run_loop
+        .creating_bioshock_movie_subtitle
 }
 
 struct NSRunLoopHostObject {
@@ -540,6 +548,7 @@ pub fn run_run_loop(
             env, run_loop,
         );
 
+        let mut drained_main_queue = false;
         loop {
             let now = env.game_now();
             let selector_objects = &mut env
@@ -564,7 +573,29 @@ pub fn run_run_loop(
                     } = selector_objects.remove(index).unwrap();
                     log_dbg!("Running object selector request {target:?} {:?} {argument:?} on run loop {run_loop:?}", selector.as_str(env.mem.as_mut()));
 
-                    if selector.as_str(&env.mem).ends_with(':') {
+                    // BioShock queues the movie view through dispatch_async,
+                    // then adds its subtitle as a sibling via this selector.
+                    // If both arrive on the same run-loop pass, attach the
+                    // movie first so it cannot cover the subtitle label.
+                    let is_bioshock_movie_subtitle = is_main_run_loop
+                        && env.bundle.bundle_identifier() == "com.2k.bioshock"
+                        && selector.as_str(&env.mem) == "playEndingMovieSubtitle:";
+                    if is_bioshock_movie_subtitle && !drained_main_queue {
+                        crate::libc::dispatch::drain_main_queue(env);
+                        drained_main_queue = true;
+                        log!("BioShock: running movie subtitle callback after main dispatch");
+                    }
+
+                    if is_bioshock_movie_subtitle {
+                        let state = &mut env.get_tl_framework_state().foundation.ns_run_loop;
+                        let previous =
+                            std::mem::replace(&mut state.creating_bioshock_movie_subtitle, true);
+                        () = msg_send(env, (target, selector, argument));
+                        env.get_tl_framework_state()
+                            .foundation
+                            .ns_run_loop
+                            .creating_bioshock_movie_subtitle = previous;
+                    } else if selector.as_str(&env.mem).ends_with(':') {
                         () = msg_send(env, (target, selector, argument));
                     } else {
                         () = msg_send(env, (target, selector));
@@ -587,7 +618,9 @@ pub fn run_run_loop(
         }
 
         if is_main_run_loop {
-            crate::libc::dispatch::drain_main_queue(env);
+            if !drained_main_queue {
+                crate::libc::dispatch::drain_main_queue(env);
+            }
             media_player::handle_players(env);
             crate::frameworks::avfoundation::handle_players(env);
             crate::frameworks::openal::handle_notifications(env);

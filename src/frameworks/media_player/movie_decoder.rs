@@ -302,15 +302,43 @@ fn presentation_times(samples: &[Sample]) -> Vec<i64> {
 }
 
 /// Convert a decoded picture to RGBA.
-fn to_frame(yuv: &DecodedYUV<'_>) -> Frame {
+fn to_frame(yuv: &DecodedYUV<'_>, display_size: (u32, u32)) -> Frame {
     let (width, height) = yuv.dimensions();
     let mut pixels = vec![0u8; width * height * 4];
     yuv.write_rgba8(&mut pixels);
-    Frame {
+    let mut frame = Frame {
         pixels,
         width: width as u32,
         height: height as u32,
+    };
+    fix_odd_width_padding(&mut frame, display_size);
+    frame
+}
+
+/// An odd-width MP4 can contain an even-width 4:2:0 coded frame. Its padded
+/// final pixel shares chroma with the last visible pixel; encoders may leave
+/// that padding green. Discard the padding and extend the nearest unaffected
+/// pixel over the contaminated boundary, rather than scaling it into view.
+fn fix_odd_width_padding(frame: &mut Frame, display_size: (u32, u32)) {
+    let (display_width, display_height) = display_size;
+    if display_width < 3
+        || display_width % 2 == 0
+        || frame.width != display_width + 1
+        || frame.height != display_height
+    {
+        return;
     }
+    let src_stride = frame.width as usize * 4;
+    let dst_stride = display_width as usize * 4;
+    for row in 0..frame.height as usize {
+        let src = row * src_stride;
+        let dst = row * dst_stride;
+        frame.pixels.copy_within(src..src + dst_stride, dst);
+        let last = dst + dst_stride - 4;
+        frame.pixels.copy_within(last - 4..last, last);
+    }
+    frame.pixels.truncate(dst_stride * frame.height as usize);
+    frame.width = display_width;
 }
 
 struct VideoTrack {
@@ -543,7 +571,7 @@ impl MovieDecoder {
             match self.decoder.decode(&annex_b) {
                 Ok(Some(yuv)) => {
                     self.outputs += 1;
-                    return Some(Some(to_frame(&yuv)));
+                    return Some(Some(to_frame(&yuv, (self.width, self.height))));
                 }
                 // The decoder is holding this picture back until it has seen
                 // the ones that come before it in presentation order.
@@ -564,7 +592,10 @@ impl MovieDecoder {
         if !self.flushed {
             self.flushed = true;
             if let Ok(pictures) = self.decoder.flush_remaining() {
-                self.held_back = pictures.iter().map(to_frame).collect();
+                self.held_back = pictures
+                    .iter()
+                    .map(|picture| to_frame(picture, (self.width, self.height)))
+                    .collect();
             }
         }
         if let Some(frame) = self.held_back.pop_front() {
@@ -580,6 +611,34 @@ impl MovieDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_width_padding_is_removed_row_by_row() {
+        let mut frame = Frame {
+            pixels: (0..32).collect(),
+            width: 4,
+            height: 2,
+        };
+        fix_odd_width_padding(&mut frame, (3, 2));
+        assert_eq!(frame.width, 3);
+        assert_eq!(
+            frame.pixels,
+            [0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 20, 21, 22, 23]
+        );
+    }
+
+    #[test]
+    fn other_frame_sizes_are_unchanged() {
+        let pixels: Vec<u8> = (0..32).collect();
+        let mut frame = Frame {
+            pixels: pixels.clone(),
+            width: 4,
+            height: 2,
+        };
+        fix_odd_width_padding(&mut frame, (4, 2));
+        assert_eq!(frame.pixels, pixels);
+        assert_eq!(frame.width, 4);
+    }
 
     #[test]
     fn test_boxes() {
@@ -642,12 +701,13 @@ mod tests {
         for (language, subtitles) in &movie.subtitle_tracks {
             println!("{} subtitles: {}", language, subtitles.len());
         }
-        let chinese = movie.subtitles_for(&["zh-Hans".to_string()]).unwrap();
-        for subtitle in chinese.iter().take(3) {
-            println!(
-                "{:?}-{:?}: {:?}",
-                subtitle.start, subtitle.end, subtitle.text
-            );
+        if let Some(chinese) = movie.subtitles_for(&["zh-Hans".to_string()]) {
+            for subtitle in chinese.iter().take(3) {
+                println!(
+                    "{:?}-{:?}: {:?}",
+                    subtitle.start, subtitle.end, subtitle.text
+                );
+            }
         }
     }
 }

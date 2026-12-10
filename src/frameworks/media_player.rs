@@ -77,3 +77,14 @@ pub struct State {
 pub fn handle_players(env: &mut crate::Environment) {
     movie_player::handle_players(env);
 }
+
+/// BioShock draws movie subtitles in its UIKit overlay at Retina density.
+pub(crate) fn minimum_composition_scale(env: &crate::Environment) -> u32 {
+    if env.bundle.bundle_identifier() == "com.2k.bioshock"
+        && env.framework_state.media_player.movie_player.has_playback()
+    {
+        2
+    } else {
+        1
+    }
+}

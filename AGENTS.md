@@ -23,6 +23,12 @@ This is **PomeHLE**, an unofficial fork of [touchHLE](https://github.com/touchHL
 
 ## Building and testing
 
+- When the user has paused a game, obtain the gameplay image using
+  **Screenshot** in PomeHLE's pause menu. Keep the game paused and use the
+  saved game frame instead of taking a screenshot of the device screen.
+- The user authorizes the agent to perform an in-scope device action that
+  requires at most two taps in total, such as tapping **Screenshot** in the
+  pause menu. Leave actions requiring more than two taps to the user.
 - Always confirm with the user before building an Android APK and installing it onto a real Android device, in case they have additional changes they want to include in the same build.
 - During game adaptation, iterate locally on macOS first (extracting IPAs into a temporary directory outside the repo) until startup crashes and missing-API panics are cleared, then confirm with the user to build an Android APK and test on a real Android phone before committing.
 - Before pushing: run `dev-scripts/lint.sh` and `dev-scripts/format.sh --check`. Formatting of C/Objective-C test code must satisfy clang-format (macOS 23, older on Linux/Windows), so keep both in mind.

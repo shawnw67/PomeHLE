@@ -1011,7 +1011,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                     // never draws (BioShock never touches its last one). Clear
                     // the storage once so those areas are black like on device.
                     unsafe {
-                        clear_renderbuffer_storage(gles.as_mut(), renderbuffer as u32, width, height)
+                        clear_renderbuffer_storage(gles.as_mut(), renderbuffer as u32)
                     };
                     Some(renderbuffer as u32)
                 }
@@ -1323,14 +1323,10 @@ unsafe fn get_floats<const N: usize>(gles: &mut dyn GLES, pname: GLenum) -> [GLf
 }
 /// Clear freshly allocated renderbuffer storage, so it reads as black rather
 /// than as whatever the driver left in the memory it was handed.
-unsafe fn clear_renderbuffer_storage(
-    gles: &mut dyn GLES,
-    renderbuffer: GLuint,
-    width: u32,
-    height: u32,
-) {
+unsafe fn clear_renderbuffer_storage(gles: &mut dyn GLES, renderbuffer: GLuint) {
     let mut old_framebuffer: GLint = 0;
     gles.GetIntegerv(gles11::FRAMEBUFFER_BINDING_OES, &mut old_framebuffer);
+    let old_read_framebuffer = get_read_framebuffer_binding(gles);
     let mut framebuffer: GLuint = 0;
     gles.GenFramebuffersOES(1, &mut framebuffer);
     gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
@@ -1342,12 +1338,28 @@ unsafe fn clear_renderbuffer_storage(
     );
     if gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES) == gles11::FRAMEBUFFER_COMPLETE_OES {
         let old_clear = get_floats::<4>(gles, gles11::COLOR_CLEAR_VALUE);
+        let mut old_color_mask = [0; 4];
+        gles.GetBooleanv(gles11::COLOR_WRITEMASK, old_color_mask.as_mut_ptr());
+        let scissor_was_on = gles.IsEnabled(gles11::SCISSOR_TEST) != 0;
+        gles.Disable(gles11::SCISSOR_TEST);
+        gles.ColorMask(gles11::TRUE, gles11::TRUE, gles11::TRUE, gles11::TRUE);
         gles.ClearColor(0.0, 0.0, 0.0, 1.0);
-        gles.Viewport(0, 0, width as GLsizei, height as GLsizei);
         gles.Clear(gles11::COLOR_BUFFER_BIT);
         gles.ClearColor(old_clear[0], old_clear[1], old_clear[2], old_clear[3]);
+        gles.ColorMask(
+            old_color_mask[0],
+            old_color_mask[1],
+            old_color_mask[2],
+            old_color_mask[3],
+        );
+        if scissor_was_on {
+            gles.Enable(gles11::SCISSOR_TEST);
+        }
     }
     gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, old_framebuffer as GLuint);
+    if let Some(read_framebuffer) = old_read_framebuffer {
+        gles.BindFramebufferOES(GL_READ_FRAMEBUFFER, read_framebuffer);
+    }
     gles.DeleteFramebuffersOES(1, &framebuffer);
 }
 
