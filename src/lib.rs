@@ -47,6 +47,7 @@ mod fs;
 mod gdb;
 mod gles;
 mod image;
+pub mod ios_version;
 pub mod lan;
 mod libc;
 mod licenses;
@@ -327,8 +328,6 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         return Ok(());
     }
 
-    options.apply_minimum_os_version(minimum_os_version);
-
     // Apply options from files
     fn apply_options<F: std::io::Read, P: std::fmt::Display>(
         file: F,
@@ -381,6 +380,35 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         let parse_result = options.parse_argument(&option_arg);
         assert!(parse_result == Ok(true));
     }
+
+    let plist_versions = ios_version::AppPlistVersions {
+        minimum_os_version,
+        dt_platform_version: bundle.dt_platform_version(),
+        dt_sdk_name: bundle.dt_sdk_name(),
+    };
+    echo!(
+        "App Info.plist version fields: DTPlatformVersion={}, DTSDKName={}, MinimumOSVersion={}",
+        plist_versions.dt_platform_version.unwrap_or("(none)"),
+        plist_versions.dt_sdk_name.unwrap_or("(none)"),
+        plist_versions.minimum_os_version.unwrap_or("(none)"),
+    );
+    options.resolve_effective_ios_version(plist_versions)?;
+    let eff = &options.effective_ios_version;
+    if let Some(notice) = &eff.fallback_notice {
+        echo!("Warning: {}", notice);
+    }
+    echo!(
+        "Effective iOS version: {} (profile {}, Darwin {}, Build {}, CF {:.2}, NSFoundation {:.2}, libc++={})",
+        eff.version_string,
+        eff.profile.canonical,
+        eff.profile.darwin_release,
+        eff.profile.build_number,
+        eff.profile.cf_version_number,
+        eff.profile.foundation_version_number,
+        eff.profile.has_libcxx,
+    );
+    echo!("iOS version selection reason: {}", eff.reason);
+    echo!();
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Environment::new(bundle, fs, options.clone(), app_args.unwrap_or_default())

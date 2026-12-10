@@ -325,6 +325,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; this bundleURL]
 }
 
+- (id)appStoreReceiptURL {
+    // Introduced in iOS 7.0. Returns the expected StoreKit receipt path inside
+    // the app sandbox (`<sandbox>/StoreKit/receipt`).
+    if !env.options.effective_ios_version.is_at_least(7, 0) {
+        return nil;
+    }
+    let home = env.fs.home_directory().as_str().to_string();
+    let receipt_path = format!("{}/StoreKit/receipt", home.trim_end_matches('/'));
+    let path_str = from_rust_string(env, receipt_path);
+    let url: id = msg_class![env; NSURL alloc];
+    let url: id = msg![env; url initFileURLWithPath:path_str];
+    release(env, path_str);
+    autorelease(env, url)
+}
+
 - (id)privateFrameworksURL { bundle_child_url(env, this, "Frameworks", true) }
 - (id)sharedFrameworksURL { bundle_child_url(env, this, "SharedFrameworks", true) }
 - (id)sharedSupportURL { bundle_child_url(env, this, "SharedSupport", true) }

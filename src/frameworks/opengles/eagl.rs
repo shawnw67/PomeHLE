@@ -1568,10 +1568,17 @@ unsafe fn present_renderbuffer_inner(
         env.window.as_ref().unwrap().filter_mode() == crate::options::FilterMode::Pixel;
     // The layer may be rotated by quarter turns to cover the screen (see
     // find_fullscreen_eagl_layer_with_overlays), in addition to the rotation
-    // for the device orientation.
-    let rotation_matrix = env.window.as_mut().unwrap().rotation_matrix().multiply(
-        &crate::matrix::Matrix::z_rotation((quarter_turns as f32) * std::f32::consts::FRAC_PI_2),
-    );
+    // for the device orientation. On iOS 8.0+, UIWindow is already in the
+    // interface orientation (UIScreen.bounds is orientation-dependent), so no
+    // extra device-orientation rotation is applied on top.
+    let base_rotation = if env.options.effective_ios_version.is_at_least(8, 0) {
+        crate::matrix::Matrix::identity()
+    } else {
+        env.window.as_mut().unwrap().rotation_matrix()
+    };
+    let rotation_matrix = base_rotation.multiply(&crate::matrix::Matrix::z_rotation(
+        (quarter_turns as f32) * std::f32::consts::FRAC_PI_2,
+    ));
     // If more is drawn on top afterwards, that draws the cursor instead, so
     // it's on top and not drawn twice.
     let virtual_cursor_visible_at = if swap {
@@ -2133,6 +2140,21 @@ unsafe fn present_renderbuffer_es2(
                 gles2::RGBA,
                 gles2::UNSIGNED_BYTE,
                 std::ptr::null(),
+            );
+            // Zero the new storage: pixels the copy leaves undefined (a read
+            // region reaching past the guest's framebuffer) would otherwise
+            // show the driver's fill pattern, e.g. a green edge column.
+            let zeros = vec![0u8; (width as usize) * (height as usize) * 4];
+            gles.TexSubImage2D(
+                gles2::TEXTURE_2D,
+                0,
+                0,
+                0,
+                width,
+                height,
+                gles2::RGBA,
+                gles2::UNSIGNED_BYTE,
+                zeros.as_ptr().cast(),
             );
             PRESENT_TEXTURE_SIZE.with(|cell| cell.set(Some((width, height))));
         }

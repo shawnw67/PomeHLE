@@ -509,6 +509,130 @@ aarch64-linux-android/release`、`jniLibs` 副本、APK 内 `lib/arm64-v8a` 三�
 - 修复：先实测全局默认 `"9.3.5"` 发现两处关键问题：（1）`NSString -floatValue`（`src/frameworks/foundation/ns_string.rs`）未在第二个小数点处截断，导致 `"7.1.2"`/`"9.3.5"` 解析返回 `0.0`；（2）iOS 8+ 改变了 `UIScreen.bounds` 横竖屏语义，Warlords（`DTPlatformVersion = 8.1`）在 `systemVersion >= 8.0` 时发生 90° 旋转拉伸。最终修复 `ns_string.rs` 的 `parse_float_prefix`（正确解析 `"7.1.2"` -> `7.1` 及科学计数法前缀），将 `Options::default().system_version` 全局默认值设为 `"7.1.2"`，并在 `src/lib.rs` 中当 App `Info.plist` 的 `MinimumOSVersion` 高于全局默认时自动上报对应版本（仍允许配置文件与 `--system-version=` 覆盖；同步更新 `OPTIONS_HELP.txt` 与单测）。
 - 真机验证：华为 SUP-AL90a（`172.20.10.6:5555`）实测截屏确认完整 Retina 主菜单正常显示（Autumn Dynasty Warlords 标题、`New Game`、`Load`、右下角按钮及右上角 `2.11` 完整清晰，无裁切、无 panic）。
 
+### 真机复测 r19（HYAKKI-BLUE-SCREEN-001，2026-12-10）
+
+- 现象：百鬼大战绘卷（`com.sega.Mononoke` v1.5.10，Unity 4.5.3f3）片头结束后进入 `010_Logo` / `100_TitleScene` / `110_Intro` / `120_NameEntry` 均以 30 FPS 正常运行但全屏恒定纯蓝 `(127, 127, 255, 255)`。
+- 根因定位：
+  1. 提取帧缓冲与纹理转储证实该纯蓝色正是 Unity 内置 4×4 `bumpTexture`（`texture=1`）。
+  2. `--trace-fbo` 与反汇编 `HyakkiTaisenEmaki`（`DisplayConnection recreateSurface:`、`UnityView onUpdateSurfaceSize:`、`PresentSurfaceGLES`、`UnityBlitToSystemFB`）确认：Unity 用 `CGAffineTransformMakeRotation(±M_PI_2)` 将 `UnityView` 旋转横屏时，`f32::cos(FRAC_PI_2) = -4.37e-8` 经 `CALayer setFrame:` 矩阵求逆引入极小浮点误差，导致 `UnityView onUpdateSurfaceSize:` 截断（`vcvt.u32.f32`）得到 `targetH = 639`，而 `DisplayConnection` 取整（`roundf`）得到 `systemH = 640`。
+  3. 仅差 1 像素（`639 != 640`）触发了 Unity 4.5.3f3 的离屏 `targetFB`（`1136×639`）+ `UnityBlitToSystemFB` 路径；该路径把原始 GL 纹理 ID（`13`）直接写入 `LowerResBlitTexture->m_TexID`，在 `GfxDeviceGLES20::SetTexture` 中命中 `g_TextureIDMap[13] = 1`（`bumpTexture`），每帧把纯蓝法线贴图铺满全屏。
+- 修复：在 `src/frameworks/core_graphics/cg_affine_transform.rs` 的 `CGAffineTransform::make_rotation` 中对直角整数倍（`±FRAC_PI_2`、`±PI` 等）吸附为精确的 `0.0`/`±1.0` 并新增单元测试，消除 1 像素截断误差，使 Unity 直接渲染至系统 FBO（macOS 验证 `1136×639` 离屏纹理彻底消失）。
+- 真机验证：华为 SUP-AL90a（`172.20.10.6:5555`，`hyperhlesync` 测试包，`libPomeHLE.so` SHA-256 `86d949a9…2434cfc` 三方一致）实测截屏确认蓝屏彻底消除，完整清晰渲染「百鬼大戦絵巻（源平大戦絵巻2）」Retina 标题画面（`画面をタップしてスタート`、`©SEGA`、卷轴美术与文字均正常，无 panic）。
+- 后续实测：用户点击标题画面进入后续场景时，Mono Boehm GC 重映射堆块调用 `mprotect(0x31f2a000, 217088, PROT_READ|PROT_WRITE)`，因 `src/libc/sys/mman.rs` 的 `mprotect` 桩固定返回 `-1`（`ENOTSUP`）导致 GC 主动调用 `abort()` 崩溃。已改为校验页对齐与 `prot` 位后以 no-op 返回 `0`。
+- 后续实测 2：用户完成新手卡组选择（`StarterSelect.OnYes()` -> `PlayerData.saveData()`）时，Mono `System.IO.File.Delete(".../Documents/hsdata.dat__")` 抛出 `UnauthorizedAccessException` 并触发未捕获异常退出。根因：`src/libc/posix_io/stat.rs` 的 `fstat_inner` 仅设置 `S_IFREG` / `S_IFDIR` 而未填充权限位（`0o000`），Mono 见 `st_mode & S_IWUSR == 0` 便将所有文件判为只读拒绝删除。已为 `ResourceFile` 补齐 `0o444`、普通文件补齐 `0o644`、目录补齐 `0o755`，并补全 `src/libc/unistd.rs` `unlink()` 的 `errno` 映射。
+- 最终真机确认（`192.168.1.38:5555`，`libPomeHLE.so` SHA-256 `3c212c4e…2eae0d3a`）：用户实测反馈「完美 一切正常」（标题、剧情、命名、选卡组存档及后续游玩均正常，无蓝屏/无崩溃）。
+
+### 真机复测 r20（DEATHRALLY-MSAA-RESOLVE-001，2026-12-10）
+
+- 现象：Death Rally（`com.remedy.deathrally` v4.0.2，OpenGL ES 1.1）在安卓真机进入序章沙漠五车画面后「卡住不动」，点击无反应。
+- 根因定位：
+  1. 实机 `--print-fps` 证实游戏主循环实际以 **60.00 FPS** 持续运行且未卡死，但 `screencap` 跨 2 秒 MD5 完全一致。
+  2. 反汇编 `EAGLView swapBuffers`（`0x2a985`）与 `AppDelegate draw`（`0x22940`）确认：首帧后游戏启用 MSAA（`prepareMSAA`），将后续所有帧绘制到 `msaaFrameBuffer`，并在每帧结束调用 `glBindFramebufferOES(GL_READ_FRAMEBUFFER_APPLE, msaaFrameBuffer)`、`glBindFramebufferOES(GL_DRAW_FRAMEBUFFER_APPLE, _framebuffer)` 与 `glResolveMultisampleFramebufferAPPLE()`，再对 `_renderbuffer` 调用 `presentRenderbuffer:`。
+  3. 安卓原生 ES 1.1 后端（`src/gles/gles1_native.rs`）未追踪 `GL_READ_FRAMEBUFFER_APPLE` / `GL_DRAW_FRAMEBUFFER_APPLE` 且 `ResolveMultisampleFramebufferAPPLE` 回退为 no-op，导致 `msaaFrameBuffer` 中的后续帧从未拷贝到 `_renderbuffer`，画面永远停在启用 MSAA 前的首帧。
+  4. 另查明 `GameViewController loadView`（`0x22591`）调用 `0x216a8` 判断 `systemVersion >= "7.0"`：在默认 `7.1.2` 下不再交换 `UIScreen.bounds` 宽高，创建了竖屏 `640×1136` 的 `EAGLView`，导致菜单旋转 90° 且上下裁切。
+- 修复：
+  1. 在 `src/gles/gles1_native.rs` 实现 `GL_APPLE_framebuffer_multisample` 兼容：追踪 `GL_READ_FRAMEBUFFER_APPLE` / `GL_DRAW_FRAMEBUFFER_APPLE` 绑定并支持 `GL_READ_FRAMEBUFFER_BINDING_APPLE` / `GL_MAX_SAMPLES_APPLE` 查询；在 `ResolveMultisampleFramebufferAPPLE` 中将单采样降级的 `read_framebuffer` 通过临时纹理与全屏四边形安全 blit 至 `draw_framebuffer`（完整保存/恢复所有 ES 1.1 状态）。
+  2. 在 `PomeHLE_default_options.txt` 为 `com.remedy.deathrally` 添加 `--system-version=6.1.3`，使其走横屏 `1136×640` 2× Retina 路径。
+- 真机验证：华为 SUP-AL90a（`192.168.1.38:5555`，`hyperhlesync` 测试包）实测日志确认 `First glViewport(0, 0, 1136, 640)`、60.00 FPS 稳定运行、无 `ResolveMultisampleFramebufferAPPLE` 告警，截屏确认完整横屏 2× Retina 菜单清晰渲染无裁切，待用户实机操控确认完整游玩体验。
+
+### 架构重构与真机回归 r21（IOS-VERSION-UNIFIED-001，2026-12-10）
+
+- 目标：将 iOS 兼容逻辑改为统一按「有效 iOS 版本」驱动，移除 `PomeHLE_default_options.txt` 中为单个游戏伪报版本的特判（移除了 `com.ea.realracing3.bv` 的 `--system-version=4.3` 和 `com.remedy.deathrally` 的 `--system-version=6.1.3`），且不在 iOS ≥ 7.0 启用 RR3 旧的竖屏 EAGL 跳过自动旋转逻辑。
+- 实现：
+  - 新增 `src/ios_version.rs`：定义 `IosVersion`、`IosVersionProfile`（iOS 2.0–7.1.2）、`CompatUpperBound`（仅接受明确可信上限，如 `--max-ios-version=`，不将 `MinimumOSVersion` 或 SDK 版本当上限）及 `resolve_effective_ios_version()`；冲突或超出已实现范围时明确报错，不伪报版本继续运行。
+  - 单一真源统一接入：`UIDevice -systemVersion`、`_kCFCoreFoundationVersionNumber`、`_NSFoundationVersionNumber`、`NSProcessInfo -operatingSystemVersionString`、`sysctl`（`kern.osrelease`/`kern.osversion`/`kern.version`）、`uname`、`WatchConnectivity` 及 `libc++.1.dylib`（iOS ≥ 5.0 门控）全部读取 `effective_ios_version`。
+  - 启动日志统一输出最终有效版本、选择理由及每个系统库实际加载路径（如 `Loaded system dylib "/usr/lib/libz.1.dylib" from "PomeHLE_dylibs/libz.1.dylib" (effective iOS 7.1.2)`）。
+  - `src/frameworks/uikit/ui_view/ui_window.rs`：`should_skip_legacy_portrait_eagl_autorotation()` 仅允许在有效版本 `< 7.0` 生效；`>= 7.0` 走正常 iOS 7+ 自动旋转并调用 `layoutSubviews`。
+  - `src/frameworks/foundation/ns_bundle.rs`：补齐 iOS 7.0+ API `-[NSBundle appStoreReceiptURL]`（`< 7.0` 返回 `nil`，`>= 7.0` 返回 `<sandbox>/StoreKit/receipt` URL）。
+- 自动化测试结果：
+  - `dev-scripts/format.sh --check`、`dev-scripts/lint.sh` 全部通过（exit 0）。
+  - `cargo test --lib`：**348 通过、0 失败、1 跳过**，覆盖：无上限保持全局默认 `7.1.2`、可信上限低于默认时正确降级至最高已实现版本（如 `6.5 -> 6.1.3`）、`MinimumOSVersion` 与上限/最高实现版本/显式覆盖冲突时明确报错、`iOS 6.1.3` 与 `7.0` 分支边界（`ui_window` 自动旋转门控与系统 profile 切换）及 `libc++` iOS 5.0 边界。
+- 真机对照结果（华为 SUP-AL90a `192.168.1.38:5555`，`libPomeHLE.so` SHA-256 `9f25cf22…0b06b9d` 三方一致）：
+  - **Real Racing 3**（`com.ea.realracing3.bv` v4.0.5，`MinimumOSVersion=6.1`，无 `--system-version` 特判）：有效版本 `7.1.2`（理由：`global default 7.1.2 (no compatibility upper bound)`），实测加载 6 个共享系统库（`libz`、`libxml2`、`libsqlite3`、`libc++`、`libstdc++`、`libgcc_s`），未触发旧 `Skipping landscape autorotation`，`First glViewport(0, 0, 1136, 640)`，无 panic，正常渲染完整横屏 2× Retina 加载页与动态菊花。
+  - **Warlords**（`com.touchdimensions.CTW` v2.11，`MinimumOSVersion=4.3`）：有效版本 `7.1.2`，实测加载 `libsqlite3`/`libstdc++`/`libgcc_s`，无 panic，正常渲染完整横屏 2× Retina 主菜单（`New Game`/`Load`/`2.11`）。
+  - **Death Rally**（`com.remedy.deathrally` v4.0.2，`MinimumOSVersion=4.3`，`DTSDKName=iphoneos8.1`）：有效版本 `7.1.2`，实测加载 `libsqlite3`/`libz`/`libstdc++`/`libgcc_s`，60.00 FPS 且画面已不再卡死、方向已转正，但因该版本 `GameViewController -loadView` 在 `systemVersion >= 7.0` 时假设 `UIScreen.bounds` 已为横屏（实际为 iOS 8 SDK 行为），仍按 `640×1136` 排布导致横向拉伸。
+- 待验证的历史真机行为点：
+  1. `ui_window.rs` 中 `< 7.0` 下的 `has_preallocated_portrait_eagl` 跳过逻辑尚未在 iOS 6.x 真机上逐一核实是否为所有 iOS 6.x 通用行为，当前仅收窄至 `< 7.0` 而不扩大。
+  2. Death Rally 4.0.2（以 iOS 8.1 SDK 构建但在代码里写 `>= 7.0`）在真实 iOS 7.1.2 设备上的实际表现待核实；若需无特判运行，需待 PomeHLE 实现 iOS 8+ 方向相关的 `UIScreen.bounds` 或为该应用提供经证实的兼容上限（`--max-ios-version=6.1.3`）。
+
+### Info.plist 自动版本选择与 RR3 6.x/7.x 纹理过滤矩阵验证 r22（IOS-VERSION-PLIST-AUTO-001，2026-12-10）
+
+- 实现：
+  - `src/bundle.rs` 新增 `dt_platform_version()`、`dt_sdk_name()`；`src/ios_version.rs` 新增 `parse_iphoneos_sdk_name()` 与 `AppPlistVersions`，在加载系统库之前按 `用户显式覆盖 -> 合法 DTPlatformVersion -> DTSDKName(iphoneosX.Y) -> 全局默认` 自动选择 `system_version`（不因全局默认更低而截断，仍保留 `MinimumOSVersion` 校验；超出最高已实现配置 `7.1.2` 时明确记录 `Warning: Auto-selected ... falling back to 7.1.2` 并回退，不静默伪报）。
+  - `src/lib.rs` 启动日志完整输出原始 `DTPlatformVersion`/`DTSDKName`/`MinimumOSVersion`、最终 `system_version`、选用的版本 profile（Darwin/Build/CF/NSFoundation/libc++）及选择/回退理由。
+- 自动化测试结果：
+  - `dev-scripts/format.sh --check`、`dev-scripts/lint.sh` 全部通过（exit 0）。
+  - `cargo test --lib`：**350 通过、0 失败、1 跳过**，覆盖 `DTPlatformVersion` 优先于 `DTSDKName`、缺失/非法值回退、更高 SDK 版本不被低全局默认截断、未实现版本明确记录并回退、显式覆盖 + `MinimumOSVersion` 校验、以及 `6.x`/`7.0` 边界。
+- 真机对照结果（华为 SUP-AL90a `192.168.1.38:5555`，`libPomeHLE.so` SHA-256 `cd134dc6…d542d79` 三方一致）：
+  - **RR3 固定 `--landscape-left` 与 ES 2.0/3.2 后端的四格纹理过滤矩阵**：
+    - `6.1.3 + --fix-texture-min-filter`：3D 赛道沥青与护栏出现明显高频锯齿/噪点（`GL_LINEAR_MIPMAP_LINEAR` 被替换为 `GL_LINEAR`）。
+    - `6.1.3 + --no-fix-texture-min-filter`：3D 赛道沥青与 Silvia S15 车身顺滑无锯齿，正常进入「欢迎来到《真实赛车》」主菜单。
+    - `7.1.2 + --fix-texture-min-filter`：同样出现明显沥青/沙石高频噪点（与 6.x 现象完全一致）。
+    - `7.1.2 + --no-fix-texture-min-filter`：3D 赛道与车辆顺滑无锯齿、无黑贴图。
+    - 结论：纹理过滤影响与 iOS 版本（6.x/7.x）无关，仅由 RR3 自身携带真实 mipmap 决定；不将其变成 6.x 全局默认，保留 RR3 的 `--no-fix-texture-min-filter`，移除已可替代的 `--system-version=4.3`。
+  - **多游戏自动选择实机验证（无 CLI 版本覆盖）**：
+    - `RealRacing3.app`：`DTPlatformVersion=9.0, DTSDKName=iphoneos9.0, MinimumOSVersion=6.1` -> 明确记录未实现并回退 `7.1.2`，6 个共享系统库正常加载，3D 赛道流畅渲染。
+    - `HyakkiTaisenEmaki.app`：`DTPlatformVersion=8.0, DTSDKName=iphoneos8.0, MinimumOSVersion=4.3` -> 明确记录未实现并回退 `7.1.2`，标题卷轴完整 2× Retina 渲染。
+    - `HoldEm.app`：`DTPlatformVersion=(none), DTSDKName=(SDK_NAME), MinimumOSVersion=(none)` -> 非法 `DTSDKName` 正确回退全局默认 `7.1.2`，`320×480` 正常渲染。
+
+### iOS 8.0–9.3.5 实现与四款真机验证 r23（IOS9-RR3-001，2026-12-10）
+
+- 实现：
+  - `src/ios_version.rs`：新增 iOS `8.0`、`8.1`、`8.4.1`、`9.0`、`9.3.5` 真机版本配置（Darwin `14.0.0`/`15.0.0`/`15.6.0`、Build、CF/NSFoundation 版本号），将 `MAX_IMPLEMENTED_IOS_VERSION` 提升至 `9.3.5`（全局默认保持 `7.1.2` 用于缺失 SDK 元数据的旧应用）。
+  - iOS 8.0+ 方向相关坐标空间完整闭环：
+    - `src/frameworks/uikit/ui_screen.rs`：`>= 8.0` 时 `UIScreen.bounds` 随界面方向切换（横屏 `568×320`），`UIScreen.nativeBounds` 恒定保持物理竖屏像素（`640×1136`）。
+    - `src/frameworks/uikit/ui_view/ui_window.rs`：`>= 8.0` 时 `UIWindow` 已处于界面方向，不对根视图叠加 ±90° `CGAffineTransform`，直接同步 frame 并触发 `layoutSubviews`。
+    - `src/frameworks/opengles/eagl.rs` 与 `src/frameworks/core_animation/composition.rs`：`>= 8.0` 时呈现基旋转取 `Matrix::identity()`，避免与已横屏的 `UIWindow` 重复旋转。
+    - `src/window.rs`：`>= 8.0` 时触控坐标直接映射到旋转后的界面尺寸（`size_rotated_unscaled()`）。
+  - `src/frameworks/foundation/ns_process_info.rs`：补齐 iOS 8.0+ `NSOperatingSystemVersion`、`-operatingSystemVersion` 与 `-isOperatingSystemAtLeastVersion:`。
+- 自动化测试：`format.sh --check`、`lint.sh` 均 exit 0；`cargo test --lib` **351 通过、0 失败、1 跳过**（含 `ios_9_profile_selected_for_sdk_9_0`、`10.0 -> 9.3.5` 显式回退测试）。
+- 真机验证（华为 SUP-AL90a `192.168.1.38:5555`，`libPomeHLE.so` SHA-256 `54fb7a99…e1e91ef6` 三方一致，全部零 CLI 版本覆盖）：
+  - **Real Racing 3**：自动选择 **iOS 9.0**（Darwin `15.0.0`, Build `13A344`, CF `1240.10`, NSFoundation `1240.10`，无回退），`First glViewport(0, 0, 1136, 640)`，无 panic，3D 赛道与 Silvia S15 顺滑渲染。
+  - **Death Rally**：自动选择 **iOS 8.1**，`First glViewport(0, 0, 1136, 640)`，60.00 FPS，菜单清晰居中无拉伸、无单游戏特判。
+  - **Warlords**：自动选择 **iOS 8.1**，`First glViewport(0, 0, 1136, 640)`，30.01 FPS，完整 2× Retina 主菜单无方向错乱。
+  - **Hyakki（百鬼大战绘卷）**：自动选择 **iOS 8.0**，`First glViewport(0, 0, 1136, 640)`，30.00 FPS，完整 2× Retina 标题卷轴正常渲染。
+
+### Death Rally 触控无响应修复与真机验证 r24（DR-HITTEST-001，2026-12-10）
+
+- 复现环境（零版本覆盖）：
+  - 包名 `com.remedy.deathrally`，版本 `4.0.2`，选中架构 `armv7`，`MinimumOSVersion=4.3`，`DTSDKName=iphoneos8.1`，`DTPlatformVersion=8.1`。
+  - 最终 `system_version`：`8.1`（来源：`Info.plist DTPlatformVersion="8.1"`，profile `8.1` / Darwin `14.0.0` / Build `12B411` / CF `1141.14` / `libc++=true`）。
+  - 宿主与后端：华为 `SUP-AL90a`（`192.168.1.38:5555`），`Native OpenGL ES 1.1`（`OpenGL ES-CM 1.1 B280 / HUAWEI / Maleoon 920A`），`First glViewport(0, 0, 1136, 640)`，60.00 FPS。
+- 失败点与根因：
+  - 启动后游戏停在序章 `PAUSED` 菜单，点击 `RESUME` 画面像素零变化。
+  - macOS 本地调试日志证实游戏在主窗口 `0x36478660`（可见，含 `EAGLTouchScreenView`）之后创建了第二个 `UIWindow`（`0x364790e0`，承载 `iPodLibraryMediaPickerController`），且从未调用 `makeKeyAndVisible` / `setHidden:false`（保持默认 `hidden = true`）。
+  - PomeHLE 共享 UIKit 实现两处缺失：`src/frameworks/uikit/ui_touch.rs` 倒序遍历 `windows` 时未跳过隐藏/透明/禁用交互的 `UIWindow`，`src/frameworks/uikit/ui_view.rs` 的 `-[UIView hitTest:withEvent:]` 也未对接收者自身检查 `isHidden || alpha < 0.01 || !isUserInteractionEnabled`，导致隐藏的顶层窗口吞掉了全部触摸事件。
+- 改动位置（纯共享 UIKit 实现，无游戏名/Bundle ID 特判）：
+  - `src/frameworks/uikit/ui_touch.rs`：`handle_touches_down` 选窗时跳过 `isHidden`、`alpha < 0.01` 或 `!isUserInteractionEnabled` 的 `UIWindow`。
+  - `src/frameworks/uikit/ui_view.rs`：`-[UIView hitTest:withEvent:]` 入口对 `this` 执行与真机一致的 `isHidden || alpha < 0.01 || !isUserInteractionEnabled` 检查。
+- 自动化与真机验证（`libPomeHLE.so` SHA-256 `f5810d7b458c7da64f14a0b945c9db9c3c79aaf638eb67b6f44ccf134ecf3040` 三方一致，`format.sh --check` / `lint.sh` 通过，`cargo test --lib` 351 通过 / 0 失败 / 1 跳过）：
+  - **Death Rally**（默认自动选 iOS `8.1`）：单次 200ms 按压 `RESUME` `(1125, 180)` 后成功退出暂停菜单，进入序章沙漠五车竞速画面（`dr_2.png`，60.00 FPS，无报错/panic），达到 **L4（进入实际游戏）**。
+  - **回归（CTW / Warlords）**（默认自动选 iOS `8.1`，同 UIWindow/hitTest 路径）：`First glViewport(0, 0, 1136, 640)`，加载阶段 FPS 爬升 `1.42 → 5.64 → 32.10`，无报错/panic。
+- 尚未验证（需用户真机多步操作）：序章实操驾驶/射击、完成第一局比赛、存档后重启读档、长时间稳定性与音频完整性，以及启动即自动弹出 `PAUSED` 菜单的偶发/必现成因。
+
+### 真机复测 r19（WARLORDS-STRING-ABI-001，2026-12-10）
+
+- 现象：Warlords 2.11 能进入主菜单（L3），进入地图时在 `0x48a5a`
+  读取空指针而崩溃，涉及 `confirmEndTurnText` 的初始空文本。
+- 根因：华为调试器在字符串赋值前确认，游戏把 `std::string(const char*, const allocator&)`
+  的返回值作为 `std::string` 对象地址传入。随应用提供的 GNU libstdc++ 在 `r0`
+  留下的是字符缓冲区的地址。把该地址当作对象读取时，空字符串首部的零值被
+  误当成数据指针。
+- 修复：`src/mach_o.rs` 将这个重载的 C1/C2 构造函数加入已验证的 ARM32
+  兼容包装，调用原构造函数后在 `r0` 恢复 `this`。三个参数均由寄存器传递。
+- 首轮真机验证：用户确认进入地图，「结束回合」提示显示正常（L4）。
+  随后保存游戏时在 `std::ios_base` 析构时读取 `0x2c` 崩溃。
+- 追加修复：`std::ostringstream` 的 D2 析构函数返回时 `r0` 为 0，游戏以它
+  加上 `0x2c` 计算虚基类地址。将该流的 D1/D2 析构函数纳入同一包装，
+  保留隐藏 VTT 参数及原析构逻辑，并按 ARM32 C++ ABI 返回 `this`。
+  [ARM C++ ABI](https://github.com/ARM-software/abi-aa/blob/main/cppabi32/cppabi32.rst)
+- 本地验证：两轮均为 Rust 单测 338 通过 / 1 跳过。
+- 第二轮真机验证越过了 `0x2c` 崩溃。此次读取缺失的 `autosave.sav` 后，
+  游戏尝试以无效长度调整字符串并调用 `abort()`。设备上确认第 1 槽是前一次
+  崩溃留下的 0 字节文件，已重命名备份。
+- 最终真机验证（华为 SUP-AL90a）：用户确认第 1 槽可保存和读回，日志无新 panic，
+  新存档为 65,141 字节。地图及存读通过，已确认 L4，长期游玩待验证。
+
 ### 2026-12-03 GLES2-SHADER-002
 
 - 复核 GLES2-SHADER-001 留下的风险：条件分支内声明 precision、后面

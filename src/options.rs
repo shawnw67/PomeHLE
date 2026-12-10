@@ -119,6 +119,14 @@ pub struct Options {
     pub touch_map_size: Option<(u32, u32)>,
     /// Operating system version reported by UIDevice.
     pub system_version: String,
+    /// Explicit `--system-version=` override, if provided.
+    pub system_version_override: Option<String>,
+    /// Explicit, credible compatibility upper bound (`--max-ios-version=`), if
+    /// provided. Never derived from `MinimumOSVersion` or build SDK metadata.
+    pub max_ios_version: Option<crate::ios_version::CompatUpperBound>,
+    /// Unified effective iOS version resolved at startup. All version-facing
+    /// APIs, constants, libraries, and behaviors read from this single source.
+    pub effective_ios_version: crate::ios_version::EffectiveIosVersion,
     /// Report a Retina display (`[UIScreen scale]` of 2).
     pub retina: bool,
     /// Shift for everything the app draws, in pixels (see
@@ -212,7 +220,10 @@ impl Default for Options {
             device_screen_size: None,
             device_screen_scale: None,
             touch_map_size: None,
-            system_version: "7.1.2".to_string(),
+            system_version: crate::ios_version::GLOBAL_DEFAULT_IOS_VERSION_STR.to_string(),
+            system_version_override: None,
+            max_ios_version: None,
+            effective_ios_version: crate::ios_version::EffectiveIosVersion::default(),
             retina: false,
             subpixel_offset: None,
             initial_orientation: DeviceOrientation::Portrait,
@@ -350,12 +361,28 @@ impl Options {
             };
             self.touch_map_size = Some((dimension(width)?, dimension(height)?));
         } else if let Some(value) = arg.strip_prefix("--system-version=") {
-            if parse_system_version_components(value).is_none() {
+            let Some(parsed) = crate::ios_version::IosVersion::parse(value) else {
                 return Err(
                     "--system-version requires 1 to 3 dot-separated u16 numbers".to_string()
                 );
-            }
+            };
             self.system_version = value.to_string();
+            self.system_version_override = Some(value.to_string());
+            self.effective_ios_version = crate::ios_version::EffectiveIosVersion::from_version(
+                parsed,
+                value.to_string(),
+                format!("explicit --system-version={value} override"),
+            );
+        } else if let Some(value) = arg.strip_prefix("--max-ios-version=") {
+            let Some(parsed) = crate::ios_version::IosVersion::parse(value) else {
+                return Err(
+                    "--max-ios-version requires 1 to 3 dot-separated u16 numbers".to_string(),
+                );
+            };
+            self.max_ios_version = Some(crate::ios_version::CompatUpperBound {
+                version: parsed,
+                source: format!("--max-ios-version={value}"),
+            });
         } else if let Some(value) = arg.strip_prefix("--device-family=") {
             let parsed =
                 DeviceFamily::try_from(value).map_err(|_| "Invalid device family".to_string())?;
@@ -675,45 +702,28 @@ impl Options {
         Ok(true)
     }
 
-    /// Raise the default `system_version` to the app's `MinimumOSVersion` when
-    /// it is strictly higher. Call before applying option files / CLI overrides
-    /// so explicit `--system-version=` settings always take precedence.
-    pub fn apply_minimum_os_version(&mut self, minimum_os_version: Option<&str>) {
-        let Some(min_str) = minimum_os_version.map(str::trim) else {
-            return;
-        };
-        if let (Some(current), Some(min_ver)) = (
-            parse_system_version_components(&self.system_version),
-            parse_system_version_components(min_str),
-        ) {
-            if min_ver > current {
-                self.system_version = min_str.to_string();
-            }
-        }
+    /// Resolve the unified effective iOS version for the launched app from its
+    /// `Info.plist` (`DTPlatformVersion`, `DTSDKName`, `MinimumOSVersion`),
+    /// the global default, any explicit `--system-version=` override, and any
+    /// explicit compatibility upper bound (`--max-ios-version=`).
+    pub fn resolve_effective_ios_version(
+        &mut self,
+        plist: crate::ios_version::AppPlistVersions<'_>,
+    ) -> Result<(), String> {
+        let explicit = self
+            .system_version_override
+            .as_deref()
+            .and_then(|raw| crate::ios_version::IosVersion::parse(raw).map(|v| (v, raw)));
+        let resolved = crate::ios_version::resolve_effective_ios_version(
+            crate::ios_version::GLOBAL_DEFAULT_IOS_VERSION,
+            explicit,
+            plist,
+            self.max_ios_version.as_ref(),
+        )?;
+        self.system_version = resolved.version_string.clone();
+        self.effective_ios_version = resolved;
+        Ok(())
     }
-}
-
-fn parse_system_version_components(value: &str) -> Option<(u16, u16, u16)> {
-    let mut parts = value.split('.');
-    let parse_part = |part: &str| -> Option<u16> {
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        part.parse::<u16>().ok()
-    };
-    let major = parse_part(parts.next()?)?;
-    let minor = match parts.next() {
-        Some(part) => parse_part(part)?,
-        None => 0,
-    };
-    let patch = match parts.next() {
-        Some(part) => parse_part(part)?,
-        None => 0,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
 }
 
 /// Try to get app-specific options from a file.
@@ -964,29 +974,82 @@ mod system_version_tests {
     }
 
     #[test]
-    fn raises_default_when_minimum_os_version_is_higher() {
+    fn resolves_effective_version_without_faking_conflicts() {
+        use crate::ios_version::AppPlistVersions;
+
+        // DTPlatformVersion takes priority over DTSDKName and global default.
         let mut options = Options::default();
-        options.apply_minimum_os_version(None);
+        options
+            .resolve_effective_ios_version(AppPlistVersions {
+                minimum_os_version: Some("4.3"),
+                dt_platform_version: Some("6.1"),
+                dt_sdk_name: Some("iphoneos7.0"),
+            })
+            .unwrap();
+        assert_eq!(options.system_version, "6.1");
+        assert!(!options.effective_ios_version.is_at_least(7, 0));
+
+        // Missing or invalid DTPlatformVersion falls back to DTSDKName.
+        let mut options = Options::default();
+        options
+            .resolve_effective_ios_version(AppPlistVersions {
+                minimum_os_version: Some("4.3"),
+                dt_platform_version: Some("invalid"),
+                dt_sdk_name: Some("iphoneos7.1"),
+            })
+            .unwrap();
+        assert_eq!(options.system_version, "7.1");
+        assert!(options.effective_ios_version.is_at_least(7, 0));
+
+        // Both missing -> keeps global default 7.1.2.
+        let mut options = Options::default();
+        options
+            .resolve_effective_ios_version(AppPlistVersions {
+                minimum_os_version: Some("6.1"),
+                dt_platform_version: None,
+                dt_sdk_name: None,
+            })
+            .unwrap();
         assert_eq!(options.system_version, "7.1.2");
+        assert!(options.effective_ios_version.is_at_least(7, 0));
 
-        options.apply_minimum_os_version(Some("6.0"));
-        assert_eq!(options.system_version, "7.1.2");
+        // Credible upper bound below default -> downgrades to highest
+        // implemented release <= upper bound and >= MinimumOSVersion.
+        let mut options = Options::default();
+        options.parse_argument("--max-ios-version=6.5").unwrap();
+        options
+            .resolve_effective_ios_version(AppPlistVersions {
+                minimum_os_version: Some("4.3"),
+                dt_platform_version: None,
+                dt_sdk_name: None,
+            })
+            .unwrap();
+        assert_eq!(options.system_version, "6.1.3");
+        assert!(!options.effective_ios_version.is_at_least(7, 0));
 
-        options.apply_minimum_os_version(Some("7.1.2"));
-        assert_eq!(options.system_version, "7.1.2");
+        // Conflict: MinimumOSVersion > max implemented -> clear error.
+        let mut options = Options::default();
+        let err = options
+            .resolve_effective_ios_version(AppPlistVersions {
+                minimum_os_version: Some("10.0"),
+                dt_platform_version: Some("10.0"),
+                dt_sdk_name: Some("iphoneos10.0"),
+            })
+            .unwrap_err();
+        assert!(err.contains("10.0"));
 
-        options.apply_minimum_os_version(Some("invalid"));
-        assert_eq!(options.system_version, "7.1.2");
-
-        options.apply_minimum_os_version(Some("8.0"));
-        assert_eq!(options.system_version, "8.0");
-
-        options.apply_minimum_os_version(Some("10.3.3"));
-        assert_eq!(options.system_version, "10.3.3");
-
-        // Explicit --system-version= applied afterward still overrides it.
-        options.parse_argument("--system-version=7.0").unwrap();
-        assert_eq!(options.system_version, "7.0");
+        // Explicit --system-version below MinimumOSVersion -> rejected.
+        let mut options = Options::default();
+        options.parse_argument("--system-version=4.3").unwrap();
+        let err = options
+            .resolve_effective_ios_version(AppPlistVersions {
+                minimum_os_version: Some("6.1"),
+                dt_platform_version: Some("9.0"),
+                dt_sdk_name: Some("iphoneos9.0"),
+            })
+            .unwrap_err();
+        assert!(err.contains("4.3"));
+        assert!(err.contains("6.1"));
     }
 }
 

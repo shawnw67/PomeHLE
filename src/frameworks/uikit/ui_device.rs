@@ -115,7 +115,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // NSString
 - (id)systemVersion {
-    let version = env.options.system_version.clone();
+    let version = env.options.effective_ios_version.version_string.clone();
     let string = ns_string::from_rust_string(env, version);
     autorelease(env, string)
 }

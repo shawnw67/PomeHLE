@@ -589,11 +589,19 @@ impl Environment {
             // There are some Free Software libraries bundled with PomeHLE and
             // exposed via the guest file system (see Fs::new()).
             let dylib_path = fs::GuestPath::new(dylib);
+            if dylib == "/usr/lib/libc++.1.dylib"
+                && !options.effective_ios_version.profile.has_libcxx
+            {
+                return Err(format!(
+                    "App requires /usr/lib/libc++.1.dylib (introduced in iOS 5.0), which is \
+                     unavailable under effective iOS version {} ({}).",
+                    options.effective_ios_version.version_string,
+                    options.effective_ios_version.reason,
+                ));
+            }
             if fs.is_file(dylib_path) {
-                if fs
-                    .resource_name(dylib_path)
-                    .is_some_and(|resource| !loaded_resources.insert(resource))
-                {
+                let resource_path = fs.resource_name(dylib_path);
+                if resource_path.is_some_and(|resource| !loaded_resources.insert(resource)) {
                     log_dbg!("Skipping duplicate bundled dylib \"{}\"", dylib);
                     continue;
                 }
@@ -627,6 +635,12 @@ impl Environment {
                     }
                     _ => unimplemented!("Unknown binary slide for {}", name),
                 };
+                log!(
+                    "Loaded system dylib \"{}\" from \"{}\" (effective iOS {})",
+                    dylib,
+                    resource_path.unwrap_or("<guest-fs>"),
+                    options.effective_ios_version.version_string,
+                );
                 let dylib = mach_o::MachO::load_from_file(
                     fs::GuestPath::new(dylib),
                     &fs,

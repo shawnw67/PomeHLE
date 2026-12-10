@@ -160,7 +160,8 @@ fn CFShow(env: &mut Environment, obj: CFTypeRef) {
 const CONSTANTS: ConstantExports = &[(
     "_kCFCoreFoundationVersionNumber",
     HostConstant::Custom(|env| {
-        let version_number_ptr = env.mem.alloc_and_write(478.26f64); // iPhoneOS 2.1
+        let cf_version = env.options.effective_ios_version.profile.cf_version_number;
+        let version_number_ptr = env.mem.alloc_and_write(cf_version);
         env.mem
             .alloc_and_write(version_number_ptr)
             .cast()

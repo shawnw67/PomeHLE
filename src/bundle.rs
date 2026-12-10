@@ -150,7 +150,17 @@ impl Bundle {
     pub fn minimum_os_version(&self) -> Option<&str> {
         self.plist
             .get("MinimumOSVersion")
-            .map(|v| v.as_string().unwrap())
+            .and_then(|v| v.as_string())
+    }
+
+    pub fn dt_platform_version(&self) -> Option<&str> {
+        self.plist
+            .get("DTPlatformVersion")
+            .and_then(|v| v.as_string())
+    }
+
+    pub fn dt_sdk_name(&self) -> Option<&str> {
+        self.plist.get("DTSDKName").and_then(|v| v.as_string())
     }
 
     pub fn required_device_capabilities(&self) -> Vec<&str> {

@@ -288,20 +288,44 @@ pub const CLASSES: ClassExports = objc_classes! {
                 }
             }
         }
+        let is_ios7_or_later = env.options.effective_ios_version.is_at_least(7, 0);
+        let is_ios8_or_later = env.options.effective_ios_version.is_at_least(8, 0);
         let view_layer: id = msg![env; view layer];
-        let has_preallocated_portrait_eagl = matches!(
+        let is_landscape = matches!(
             orientation,
             UIInterfaceOrientationLandscapeLeft | UIInterfaceOrientationLandscapeRight
-        ) && env
+        );
+        let has_portrait_eagl_renderbuffer = env
             .framework_state
             .opengles
             .drawable_renderbuffer_sizes
             .get(&view_layer)
             .is_some_and(|&(w, h)| w > 0 && w < h);
-        if should && has_preallocated_portrait_eagl {
+        let skip_legacy_portrait_eagl = should_skip_legacy_portrait_eagl_autorotation(
+            &env.options.effective_ios_version,
+            is_landscape,
+            has_portrait_eagl_renderbuffer,
+        );
+        if should && is_ios8_or_later {
+            // On iOS 8.0+, UIScreen.bounds and UIWindow are already in the
+            // interface orientation (e.g. 568×320 in landscape); the root view
+            // keeps an identity transform and fills the window bounds directly.
+            let screen: id = msg_class![env; UIScreen mainScreen];
+            let screen_bounds: CGRect = msg![env; screen bounds];
+            let window_frame: CGRect = msg![env; this frame];
+            if (window_frame.size.width - screen_bounds.size.width).abs() > 0.01
+                || (window_frame.size.height - screen_bounds.size.height).abs() > 0.01
+            {
+                () = msg![env; this setFrame:screen_bounds];
+            }
+            let target_frame: CGRect = msg![env; this bounds];
+            () = msg![env; view setFrame:target_frame];
+            () = msg![env; view layoutSubviews];
+        } else if should && skip_legacy_portrait_eagl {
             log!(
-                "Skipping landscape autorotation for view {:?} (layer {:?} already allocated a portrait EAGL renderbuffer).",
+                "Skipping landscape autorotation for view {:?} under effective iOS {} (layer {:?} already allocated a portrait EAGL renderbuffer).",
                 view,
+                env.options.effective_ios_version.version_string,
                 view_layer,
             );
         } else if should {
@@ -332,6 +356,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
             let view_frame: CGRect = msg![env; view frame];
             log_dbg!("New view frame after re-applying old view frame: {view_frame:?}");
+
+            if is_ios7_or_later {
+                () = msg![env; view layoutSubviews];
+            }
         }
     }
 }
@@ -371,3 +399,62 @@ pub const CONSTANTS: ConstantExports = &[(
     "_UIWindowDidBecomeKeyNotification",
     HostConstant::NSString(UIWindowDidBecomeKeyNotification),
 )];
+
+/// Whether to apply the legacy pre-iOS-7 portrait-EAGL landscape autorotation
+/// skip.
+///
+/// On iOS 7.0 and later, `UIViewController` follows the normal autorotation
+/// path (rotating the view and running `layoutSubviews` so `EAGLView` can
+/// resize its backing renderbuffer); this legacy skip is never enabled on
+/// effective iOS >= 7.0.
+fn should_skip_legacy_portrait_eagl_autorotation(
+    effective: &crate::ios_version::EffectiveIosVersion,
+    is_landscape: bool,
+    has_portrait_eagl_renderbuffer: bool,
+) -> bool {
+    !effective.is_at_least(7, 0) && is_landscape && has_portrait_eagl_renderbuffer
+}
+
+#[cfg(test)]
+mod autorotation_version_boundary_tests {
+    use super::should_skip_legacy_portrait_eagl_autorotation;
+    use crate::ios_version::{EffectiveIosVersion, IosVersion};
+
+    #[test]
+    fn ios_6x_vs_70_autorotation_boundary() {
+        let ios6 = EffectiveIosVersion::from_version(
+            IosVersion::new(6, 1, 3),
+            "6.1.3".to_string(),
+            "test".to_string(),
+        );
+        let ios7 = EffectiveIosVersion::from_version(
+            IosVersion::new(7, 0, 0),
+            "7.0".to_string(),
+            "test".to_string(),
+        );
+        let ios712 = EffectiveIosVersion::from_version(
+            IosVersion::new(7, 1, 2),
+            "7.1.2".to_string(),
+            "test".to_string(),
+        );
+
+        // Pre-iOS-7 portrait EAGL skip only applies on effective iOS < 7.0.
+        assert!(should_skip_legacy_portrait_eagl_autorotation(
+            &ios6, true, true
+        ));
+        assert!(!should_skip_legacy_portrait_eagl_autorotation(
+            &ios6, false, true
+        ));
+        assert!(!should_skip_legacy_portrait_eagl_autorotation(
+            &ios6, true, false
+        ));
+
+        // iOS 7.0+ always takes the normal iOS 7+ autorotation path.
+        assert!(!should_skip_legacy_portrait_eagl_autorotation(
+            &ios7, true, true
+        ));
+        assert!(!should_skip_legacy_portrait_eagl_autorotation(
+            &ios712, true, true
+        ));
+    }
+}

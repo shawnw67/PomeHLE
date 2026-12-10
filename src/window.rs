@@ -566,6 +566,10 @@ pub struct Window {
     p2g_wide_width: Option<u32>,
     touch_map_size: Option<(u32, u32)>,
     device_orientation: DeviceOrientation,
+    /// On iOS 8.0+, `UIScreen.bounds` and `UIWindow` are orientation-dependent
+    /// (e.g. 568×320 in landscape), so touch coordinates map directly into the
+    /// rotated interface space instead of portrait space.
+    ios8_coords: bool,
     controller_ctx: sdl2::GameControllerSubsystem,
     controllers: Vec<sdl2::controller::GameController>,
     dpad_state: DpadState,
@@ -941,6 +945,7 @@ impl Window {
             p2g_wide_width,
             touch_map_size: options.touch_map_size,
             device_orientation,
+            ios8_coords: options.effective_ios_version.is_at_least(8, 0),
             controller_ctx,
             controllers: Vec::new(),
             dpad_state: DpadState {
@@ -1096,12 +1101,21 @@ impl Window {
             } else {
                 window.input_viewport()
             };
-            transform_screen_coords(
-                (in_x, in_y),
-                (vx, vy, vw, vh),
-                window.size_unrotated_unscaled(),
-                window.rotation_matrix(),
-            )
+            if window.ios8_coords {
+                transform_screen_coords(
+                    (in_x, in_y),
+                    (vx, vy, vw, vh),
+                    window.size_rotated_unscaled(),
+                    Matrix::identity(),
+                )
+            } else {
+                transform_screen_coords(
+                    (in_x, in_y),
+                    (vx, vy, vw, vh),
+                    window.size_unrotated_unscaled(),
+                    window.rotation_matrix(),
+                )
+            }
         }
         fn transform_virt_accel_coords(window: &Window, (in_x, in_y): (i32, i32)) -> (f32, f32) {
             let (_, _, vw, vh) = window.viewport();
@@ -2437,6 +2451,17 @@ impl Window {
         size_for_orientation(
             self.portrait_size,
             DeviceOrientation::Portrait,
+            NonZeroU32::new(1).unwrap(),
+        )
+    }
+
+    /// Get the size in points of the window in its current interface
+    /// orientation (swapped in landscape), used on iOS 8.0+ where
+    /// `UIScreen.bounds` is orientation-dependent.
+    pub fn size_rotated_unscaled(&self) -> (u32, u32) {
+        size_for_orientation(
+            self.portrait_size,
+            self.device_orientation,
             NonZeroU32::new(1).unwrap(),
         )
     }

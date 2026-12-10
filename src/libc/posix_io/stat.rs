@@ -103,10 +103,14 @@ fn fstat_inner(env: &mut Environment, fd: FileDescriptor, buf: MutPtr<stat>) -> 
     let mut stat = stat::default();
 
     match file.file {
-        GuestFile::File(_) | GuestFile::ResourceFile(_) | GuestFile::Shared(_)
-            if !file.file.is_directory() =>
-        {
-            stat.st_mode |= S_IFREG;
+        GuestFile::ResourceFile(_) => {
+            stat.st_mode |= S_IFREG | 0o444;
+
+            // Obtain file size
+            stat.st_size = file.file.stream_len().unwrap().try_into().unwrap();
+        }
+        GuestFile::File(_) | GuestFile::Shared(_) if !file.file.is_directory() => {
+            stat.st_mode |= S_IFREG | 0o644;
 
             // TODO: use `std::fs::metadata()` instead
 
@@ -114,7 +118,7 @@ fn fstat_inner(env: &mut Environment, fd: FileDescriptor, buf: MutPtr<stat>) -> 
             stat.st_size = file.file.stream_len().unwrap().try_into().unwrap();
         }
         GuestFile::Directory | GuestFile::Shared(_) => {
-            stat.st_mode |= S_IFDIR;
+            stat.st_mode |= S_IFDIR | 0o755;
 
             // TODO: st_size
         }

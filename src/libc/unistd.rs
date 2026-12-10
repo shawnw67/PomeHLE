@@ -137,11 +137,20 @@ pub(super) fn unlink(env: &mut Environment, path: ConstPtr<u8>) -> i32 {
     let guest_path = GuestPath::new(&path_str);
     match env.fs.remove(guest_path) {
         Ok(()) => 0,
-        Err(_) => {
+        Err(err) => {
+            match err {
+                FsError::DoesNotExist | FsError::NonexistentParentDir => set_errno(env, ENOENT),
+                FsError::InvalidParentDir => set_errno(env, ENOTDIR),
+                FsError::IsDirectory => set_errno(env, EPERM),
+                FsError::ReadonlyParentDir => set_errno(env, EROFS),
+                FsError::AccessDenied => set_errno(env, EACCES),
+                _ => set_errno(env, EACCES),
+            }
             log!(
-                "unlink({:?} '{:?}') failed",
+                "unlink({:?} '{:?}') failed: {:?}",
                 path,
-                env.mem.cstr_at_utf8(path)
+                env.mem.cstr_at_utf8(path),
+                err
             );
             -1
         }

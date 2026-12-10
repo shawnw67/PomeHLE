@@ -21,11 +21,31 @@ const MAP_FAILED: MutVoidPtr = Ptr::from_bits(u32::MAX);
 const MAP_FILE: i32 = 0x0000;
 const MAP_FIXED: i32 = 0x0010;
 const MAP_ANON: i32 = 0x1000;
+const PROT_READ: i32 = 0x1;
+const PROT_WRITE: i32 = 0x2;
+const PROT_EXEC: i32 = 0x4;
 
 #[derive(Default)]
 pub struct State {
     /// Keeping track of `mmap` allocations
     mmap_allocations: HashMap<MutVoidPtr, GuestUSize>,
+}
+
+impl State {
+    fn contains_mapping_range(&self, addr: MutVoidPtr, len: GuestUSize) -> bool {
+        let start = u64::from(addr.to_bits());
+        let end = start + u64::from(len);
+        let mapped_bytes: u64 = self
+            .mmap_allocations
+            .iter()
+            .map(|(base, size)| {
+                let low = u64::from(base.to_bits());
+                let high = low + u64::from(*size);
+                high.min(end).saturating_sub(low.max(start))
+            })
+            .sum();
+        mapped_bytes == u64::from(len)
+    }
 }
 
 /// For files, our implementation of mmap is really simple:
@@ -55,6 +75,30 @@ fn mmap(
     if offset < 0 || (offset as u64) & u64::from(PAGE_SIZE_ALIGN_MASK) != 0 {
         set_errno(env, EINVAL);
         return MAP_FAILED;
+    }
+    let Some(mapped_len) = len
+        .checked_next_multiple_of(PAGE_SIZE)
+        .filter(|&size| size != 0)
+    else {
+        set_errno(env, EINVAL);
+        return MAP_FAILED;
+    };
+    if flags & MAP_FIXED != 0 {
+        if addr.is_null()
+            || addr.to_bits() & PAGE_SIZE_ALIGN_MASK != 0
+            || u64::from(addr.to_bits()) + u64::from(mapped_len) > 1u64 << 32
+        {
+            set_errno(env, EINVAL);
+            return MAP_FAILED;
+        }
+        if flags & MAP_ANON != 0 && env.libc_state.mman.contains_mapping_range(addr, mapped_len) {
+            // An anonymous fixed mapping replaces the old pages with
+            // zero-filled pages. Their allocator and mmap ownership stay
+            // unchanged for later munmap calls.
+            env.mem.bytes_at_mut(addr.cast(), mapped_len).fill(0);
+            env.cpu.invalidate_cache_range(addr.to_bits(), mapped_len);
+            return addr;
+        }
     }
     let alloc_result = if addr.is_null() {
         env.mem.vm_alloc(None, len)
@@ -111,10 +155,7 @@ fn mmap(
     };
 
     assert!(!env.libc_state.mman.mmap_allocations.contains_key(&ptr));
-    env.libc_state
-        .mman
-        .mmap_allocations
-        .insert(ptr, len.max(1).next_multiple_of(PAGE_SIZE));
+    env.libc_state.mman.mmap_allocations.insert(ptr, mapped_len);
 
     ptr
 }
@@ -183,9 +224,23 @@ fn shm_open(env: &mut Environment, name: ConstPtr<u8>, oflag: i32, _dots: DotDot
 }
 
 fn mprotect(env: &mut Environment, addr: MutVoidPtr, len: GuestUSize, prot: i32) -> i32 {
-    log!("TODO: mprotect({:?}, {}, {}) -> -1", addr, len, prot);
-    set_errno(env, ENOTSUP);
-    -1
+    if addr.to_bits() & PAGE_SIZE_ALIGN_MASK != 0
+        || (prot & !(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0
+    {
+        set_errno(env, EINVAL);
+        return -1;
+    }
+    // PomeHLE does not enforce per-page memory protection bits; mapped guest
+    // pages are always readable and writable. Returning 0 avoids aborting
+    // runtimes like Mono's Boehm GC when remapping heap blocks (GC_remap).
+    log!(
+        "TODO: ignoring mprotect({:?}, {}, {:#x}) -> 0",
+        addr,
+        len,
+        prot
+    );
+    set_errno(env, 0);
+    0
 }
 
 /// `int mlock(const void *addr, size_t len)` — lock a region of memory
@@ -261,3 +316,26 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(munlock(_, _)),
     export_c_func!(shm_unlink(_)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_fixed_remap_requires_existing_mapping_for_every_page() {
+        let mut state = State::default();
+        state
+            .mmap_allocations
+            .insert(Ptr::from_bits(0x10000), PAGE_SIZE * 3);
+        state
+            .mmap_allocations
+            .insert(Ptr::from_bits(0x13000), PAGE_SIZE);
+        state
+            .mmap_allocations
+            .insert(Ptr::from_bits(0x15000), PAGE_SIZE);
+        assert!(state.contains_mapping_range(Ptr::from_bits(0x11000), PAGE_SIZE));
+        assert!(state.contains_mapping_range(Ptr::from_bits(0x12000), PAGE_SIZE * 2));
+        assert!(!state.contains_mapping_range(Ptr::from_bits(0x12000), PAGE_SIZE * 4));
+        assert!(!state.contains_mapping_range(Ptr::from_bits(0xf000), PAGE_SIZE * 2));
+    }
+}

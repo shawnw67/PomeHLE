@@ -458,11 +458,15 @@ where
     assert_eq!(newlen, 0);
 
     let (name_str, val) = name_lookup(env);
+    let profile = env.options.effective_ios_version.profile;
     let val = match name_str {
         "hw.machine" | "hw.product" => SysInfoType::String(machine(env).as_bytes()),
         "hw.model" | "hw.target" => {
             SysInfoType::String(model_for_machine(machine(env)).unwrap().as_bytes())
         }
+        "kern.osrelease" => SysInfoType::String(profile.darwin_release.as_bytes()),
+        "kern.osversion" => SysInfoType::String(profile.build_number.as_bytes()),
+        "kern.version" => SysInfoType::String(profile.kernel_version.as_bytes()),
         _ => val,
     };
     let len: GuestUSize = match val {

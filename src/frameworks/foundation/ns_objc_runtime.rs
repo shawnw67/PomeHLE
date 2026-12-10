@@ -9,8 +9,15 @@ use crate::Environment;
 pub const CONSTANTS: ConstantExports = &[(
     "_NSFoundationVersionNumber",
     HostConstant::Custom(|env| {
-        // NSFoundationVersionNumber_iPhoneOS_4_0 = 751.32
-        env.mem.alloc_and_write(751.32f64).cast().cast_const()
+        let foundation_version = env
+            .options
+            .effective_ios_version
+            .profile
+            .foundation_version_number;
+        env.mem
+            .alloc_and_write(foundation_version)
+            .cast()
+            .cast_const()
     }),
 )];
 

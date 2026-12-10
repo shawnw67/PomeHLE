@@ -146,10 +146,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (CGRect)bounds {
-    // While Apple's documentation says this changes with the interface
-    // orientation, https://useyourloaf.com/blog/uiscreen-bounds-in-ios-8/ says
-    // ths wasn't the case prior to iOS 8.
-    let (width, height) = env.window().size_unrotated_unscaled();
+    // Prior to iOS 8.0, `UIScreen.bounds` was always portrait-oriented.
+    // Starting in iOS 8.0, `UIScreen.bounds` is orientation-dependent.
+    let (width, height) = if env.options.effective_ios_version.is_at_least(8, 0) {
+        env.window().size_rotated_unscaled()
+    } else {
+        env.window().size_unrotated_unscaled()
+    };
     CGRect {
         origin: CGPoint { x: 0.0, y: 0.0 },
         size: CGSize { width: width as f32, height: height as f32 },
@@ -168,8 +171,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (CGRect)nativeBounds {
-    let bounds: CGRect = msg![env; this bounds];
-    native_bounds(bounds, env.options.screen_scale() as CGFloat)
+    // `nativeBounds` is always in fixed portrait pixel coordinates regardless
+    // of interface orientation.
+    let (width, height) = env.window().size_unrotated_unscaled();
+    let portrait_bounds = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width: width as f32, height: height as f32 },
+    };
+    native_bounds(portrait_bounds, env.options.screen_scale() as CGFloat)
 }
 
 - (CGFloat)scale {

@@ -5,11 +5,41 @@
  */
 //! `NSProcessInfo`.
 
-use super::{NSTimeInterval, NSUInteger};
+use super::{NSInteger, NSTimeInterval, NSUInteger};
+use crate::abi::GuestArg;
 use crate::frameworks::foundation::ns_string;
 use crate::libc::mach::host::PHYSICAL_MEMORY;
+use crate::mem::SafeRead;
 use crate::objc::{autorelease, id, msg, msg_class, objc_classes, ClassExports};
 use crate::Environment;
+
+/// `NSOperatingSystemVersion` (introduced in iOS 8.0).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[repr(C, packed)]
+pub struct NSOperatingSystemVersion {
+    pub major_version: NSInteger,
+    pub minor_version: NSInteger,
+    pub patch_version: NSInteger,
+}
+unsafe impl SafeRead for NSOperatingSystemVersion {}
+crate::abi::impl_GuestRet_for_large_struct!(NSOperatingSystemVersion);
+impl GuestArg for NSOperatingSystemVersion {
+    const REG_COUNT: usize = 3;
+
+    fn from_regs(regs: &[u32]) -> Self {
+        Self {
+            major_version: GuestArg::from_regs(&regs[0..1]),
+            minor_version: GuestArg::from_regs(&regs[1..2]),
+            patch_version: GuestArg::from_regs(&regs[2..3]),
+        }
+    }
+
+    fn to_regs(self, regs: &mut [u32]) {
+        GuestArg::to_regs(self.major_version, &mut regs[0..1]);
+        GuestArg::to_regs(self.minor_version, &mut regs[1..2]);
+        GuestArg::to_regs(self.patch_version, &mut regs[2..3]);
+    }
+}
 
 #[derive(Default)]
 pub struct State {
@@ -96,6 +126,34 @@ pub const CLASSES: ClassExports = objc_classes! {
     let main_bundle: id = msg_class![env; NSBundle mainBundle];
     let name_key: id = ns_string::get_static_str(env, "CFBundleName");
     msg![env; main_bundle objectForInfoDictionaryKey:name_key]
+}
+
+- (id)operatingSystemVersionString {
+    assert_process_info_singleton(env, this);
+    let eff = &env.options.effective_ios_version;
+    let s = format!(
+        "Version {} (Build {})",
+        eff.version_string, eff.profile.build_number
+    );
+    let string = ns_string::from_rust_string(env, s);
+    autorelease(env, string)
+}
+
+- (NSOperatingSystemVersion)operatingSystemVersion {
+    assert_process_info_singleton(env, this);
+    let v = env.options.effective_ios_version.version;
+    NSOperatingSystemVersion {
+        major_version: v.major as NSInteger,
+        minor_version: v.minor as NSInteger,
+        patch_version: v.patch as NSInteger,
+    }
+}
+
+- (bool)isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion)version {
+    assert_process_info_singleton(env, this);
+    let current: NSOperatingSystemVersion = msg![env; this operatingSystemVersion];
+    (current.major_version, current.minor_version, current.patch_version)
+        >= (version.major_version, version.minor_version, version.patch_version)
 }
 
 @end

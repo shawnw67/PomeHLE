@@ -123,6 +123,27 @@ impl CGAffineTransform {
         self == CGAffineTransformIdentity
     }
     pub fn make_rotation(angle: CGFloat) -> Self {
+        if angle.is_finite() {
+            let quarter_turns = (angle / std::f32::consts::FRAC_PI_2).round();
+            if quarter_turns.abs() < 1e6
+                && (angle - quarter_turns * std::f32::consts::FRAC_PI_2).abs() < 1e-5
+            {
+                let (cos, sin) = match (quarter_turns as i32).rem_euclid(4) {
+                    0 => (1.0, 0.0),
+                    1 => (0.0, 1.0),
+                    2 => (-1.0, 0.0),
+                    _ => (0.0, -1.0),
+                };
+                return CGAffineTransform {
+                    a: cos,
+                    b: sin,
+                    c: -sin,
+                    d: cos,
+                    tx: 0.0,
+                    ty: 0.0,
+                };
+            }
+        }
         Matrix::<3>::from(&Matrix::<2>::z_rotation(angle))
             .try_into()
             .unwrap()
@@ -327,3 +348,50 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGSizeApplyAffineTransform(_, _)),
     export_c_func!(CGRectApplyAffineTransform(_, _)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    #[test]
+    fn make_rotation_snaps_exact_quarter_turns() {
+        assert_eq!(
+            CGAffineTransform::make_rotation(0.0),
+            CGAffineTransformIdentity
+        );
+        assert_eq!(
+            CGAffineTransform::make_rotation(FRAC_PI_2),
+            CGAffineTransform {
+                a: 0.0,
+                b: 1.0,
+                c: -1.0,
+                d: 0.0,
+                tx: 0.0,
+                ty: 0.0,
+            }
+        );
+        assert_eq!(
+            CGAffineTransform::make_rotation(-FRAC_PI_2),
+            CGAffineTransform {
+                a: 0.0,
+                b: -1.0,
+                c: 1.0,
+                d: 0.0,
+                tx: 0.0,
+                ty: 0.0,
+            }
+        );
+        assert_eq!(
+            CGAffineTransform::make_rotation(PI),
+            CGAffineTransform {
+                a: -1.0,
+                b: 0.0,
+                c: 0.0,
+                d: -1.0,
+                tx: 0.0,
+                ty: 0.0,
+            }
+        );
+    }
+}

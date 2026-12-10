@@ -34,10 +34,32 @@ fn c_string_from_gl(pointer: *const GLubyte) -> String {
     }
 }
 
+/// `GL_APPLE_framebuffer_multisample` target / query enums not in the ES 1.1
+/// registry. Native ES 1.1 drivers on Android don't expose this extension, so
+/// `GLES1Native` degrades multisample storage to single-sample and emulates
+/// `glResolveMultisampleFramebufferAPPLE` by copying the read FBO into the draw
+/// FBO via a scratch texture and fullscreen quad.
+const GL_READ_FRAMEBUFFER_APPLE: GLenum = 0x8CA8;
+const GL_DRAW_FRAMEBUFFER_APPLE: GLenum = 0x8CA9;
+const GL_READ_FRAMEBUFFER_BINDING_APPLE: GLenum = 0x8CAA;
+const GL_MAX_SAMPLES_APPLE: GLenum = 0x8D57;
+
+/// Per-context state for emulating `GL_APPLE_framebuffer_multisample` on native
+/// OpenGL ES 1.1 drivers that lack both the Apple extension and
+/// `glBlitFramebuffer`.
+#[derive(Default)]
+struct MsaaResolveState {
+    read_framebuffer: GLuint,
+    draw_framebuffer: GLuint,
+    resolve_texture: GLuint,
+    resolve_texture_size: Option<(GLsizei, GLsizei)>,
+}
+
 pub struct GLES1NativeContext {
     gl_ctx: GLContext,
     is_loaded: bool,
     arrays: ArrayTracking,
+    msaa: MsaaResolveState,
     /// Whether the underlying OpenGL ES 1.1 driver advertises
     /// `GL_IMG_texture_compression_pvrtc`. Apps shipped for iPhone OS use
     /// PVRTC textures pervasively (Apple's recommended compression format on
@@ -168,6 +190,7 @@ impl GLESContext for GLES1NativeContext {
             gl_ctx: window.create_gl_context(GLVersion::GLES11)?,
             is_loaded: false,
             arrays: Default::default(),
+            msaa: Default::default(),
             pvrtc_native: false,
             pvrtc_native_checked: false,
             discard_ext: false,
@@ -182,6 +205,7 @@ impl GLESContext for GLES1NativeContext {
         if self.gl_ctx.is_current() && self.is_loaded {
             return Box::new(GLES1Native {
                 arrays: &mut self.arrays,
+                msaa: &mut self.msaa,
                 _gl_lifetime: PhantomData,
                 pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
                 pvrtc_native: self.pvrtc_native,
@@ -218,6 +242,7 @@ impl GLESContext for GLES1NativeContext {
         }
         Box::new(GLES1Native {
             arrays: &mut self.arrays,
+            msaa: &mut self.msaa,
             _gl_lifetime: PhantomData,
             pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
             pvrtc_native: self.pvrtc_native,
@@ -233,6 +258,7 @@ impl GLESContext for GLES1NativeContext {
         if self.gl_ctx.is_current() && self.is_loaded {
             return Box::new(GLES1Native {
                 arrays: &mut self.arrays,
+                msaa: &mut self.msaa,
                 _gl_lifetime: PhantomData,
                 pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
                 pvrtc_native: self.pvrtc_native,
@@ -253,6 +279,7 @@ impl GLESContext for GLES1NativeContext {
         }
         Box::new(GLES1Native {
             arrays: &mut self.arrays,
+            msaa: &mut self.msaa,
             _gl_lifetime: PhantomData,
             pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
             pvrtc_native: self.pvrtc_native,
@@ -297,6 +324,7 @@ unsafe fn host_extension_present(name: &str) -> bool {
 
 pub struct GLES1Native<'gl_ctx> {
     arrays: &'gl_ctx mut ArrayTracking,
+    msaa: &'gl_ctx mut MsaaResolveState,
     _gl_lifetime: PhantomData<&'gl_ctx ()>,
     /// Synthetic error queue for OpenGL ES 2.0 entry points that are not
     /// supported on a native ES 1.1 driver. When a guest app calls a
@@ -443,6 +471,19 @@ impl GLES for GLES1Native<'_> {
         gles11::GetFloatv(pname, params)
     }
     unsafe fn GetIntegerv(&mut self, pname: GLenum, params: *mut GLint) {
+        if !params.is_null() {
+            match pname {
+                GL_READ_FRAMEBUFFER_BINDING_APPLE => {
+                    *params = self.msaa.read_framebuffer as GLint;
+                    return;
+                }
+                GL_MAX_SAMPLES_APPLE => {
+                    *params = 4;
+                    return;
+                }
+                _ => {}
+            }
+        }
         gles11::GetIntegerv(pname, params)
     }
     unsafe fn GetFixedv(&mut self, pname: GLenum, params: *mut GLfixed) {
@@ -1329,7 +1370,19 @@ impl GLES for GLES1Native<'_> {
         gles11::IsRenderbufferOES(renderbuffer)
     }
     unsafe fn BindFramebufferOES(&mut self, target: GLenum, framebuffer: GLuint) {
-        gles11::BindFramebufferOES(target, framebuffer)
+        match target {
+            GL_READ_FRAMEBUFFER_APPLE => {
+                self.msaa.read_framebuffer = framebuffer;
+            }
+            GL_DRAW_FRAMEBUFFER_APPLE => {
+                self.msaa.draw_framebuffer = framebuffer;
+            }
+            _ => {
+                self.msaa.read_framebuffer = framebuffer;
+                self.msaa.draw_framebuffer = framebuffer;
+                gles11::BindFramebufferOES(target, framebuffer);
+            }
+        }
     }
     unsafe fn BindRenderbufferOES(&mut self, target: GLenum, renderbuffer: GLuint) {
         gles11::BindRenderbufferOES(target, renderbuffer)
@@ -1383,7 +1436,318 @@ impl GLES for GLES1Native<'_> {
         gles11::CheckFramebufferStatusOES(target)
     }
     unsafe fn DeleteFramebuffersOES(&mut self, n: GLsizei, framebuffers: *const GLuint) {
+        if n > 0 && !framebuffers.is_null() {
+            let slice = std::slice::from_raw_parts(framebuffers, n as usize);
+            if slice.contains(&self.msaa.read_framebuffer) {
+                self.msaa.read_framebuffer = 0;
+            }
+            if slice.contains(&self.msaa.draw_framebuffer) {
+                self.msaa.draw_framebuffer = 0;
+            }
+        }
         gles11::DeleteFramebuffersOES(n, framebuffers)
+    }
+    unsafe fn ResolveMultisampleFramebufferAPPLE(&mut self) {
+        let read_fbo = self.msaa.read_framebuffer;
+        let draw_fbo = self.msaa.draw_framebuffer;
+        if read_fbo == draw_fbo {
+            return;
+        }
+
+        let mut old_fbo: GLint = 0;
+        gles11::GetIntegerv(gles11::FRAMEBUFFER_BINDING_OES, &mut old_fbo);
+        let mut old_rbo: GLint = 0;
+        gles11::GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut old_rbo);
+
+        // Query the color attachment renderbuffer dimensions from the read FBO
+        // (or fall back to the draw FBO if the read attachment is a texture).
+        let query_fbo_rbo_size = |fbo: GLuint| -> Option<(GLsizei, GLsizei)> {
+            gles11::BindFramebufferOES(gles11::FRAMEBUFFER_OES, fbo);
+            let mut obj_type: GLint = 0;
+            gles11::GetFramebufferAttachmentParameterivOES(
+                gles11::FRAMEBUFFER_OES,
+                gles11::COLOR_ATTACHMENT0_OES,
+                gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_OES,
+                &mut obj_type,
+            );
+            if obj_type as GLenum != gles11::RENDERBUFFER_OES {
+                return None;
+            }
+            let mut rbo: GLint = 0;
+            gles11::GetFramebufferAttachmentParameterivOES(
+                gles11::FRAMEBUFFER_OES,
+                gles11::COLOR_ATTACHMENT0_OES,
+                gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_OES,
+                &mut rbo,
+            );
+            if rbo <= 0 {
+                return None;
+            }
+            gles11::BindRenderbufferOES(gles11::RENDERBUFFER_OES, rbo as GLuint);
+            let mut w: GLint = 0;
+            let mut h: GLint = 0;
+            gles11::GetRenderbufferParameterivOES(
+                gles11::RENDERBUFFER_OES,
+                gles11::RENDERBUFFER_WIDTH_OES,
+                &mut w,
+            );
+            gles11::GetRenderbufferParameterivOES(
+                gles11::RENDERBUFFER_OES,
+                gles11::RENDERBUFFER_HEIGHT_OES,
+                &mut h,
+            );
+            if w > 0 && h > 0 {
+                Some((w as GLsizei, h as GLsizei))
+            } else {
+                None
+            }
+        };
+
+        let Some((width, height)) =
+            query_fbo_rbo_size(read_fbo).or_else(|| query_fbo_rbo_size(draw_fbo))
+        else {
+            gles11::BindRenderbufferOES(gles11::RENDERBUFFER_OES, old_rbo as GLuint);
+            gles11::BindFramebufferOES(gles11::FRAMEBUFFER_OES, old_fbo as GLuint);
+            return;
+        };
+        gles11::BindRenderbufferOES(gles11::RENDERBUFFER_OES, old_rbo as GLuint);
+
+        // Save texture unit bindings and disable TEXTURE_2D on upper units so
+        // multitexturing left enabled by the guest does not tint the blit.
+        let mut old_active_tex: GLint = 0;
+        gles11::GetIntegerv(gles11::ACTIVE_TEXTURE, &mut old_active_tex);
+        let mut old_client_active_tex: GLint = 0;
+        gles11::GetIntegerv(gles11::CLIENT_ACTIVE_TEXTURE, &mut old_client_active_tex);
+        let mut max_units: GLint = 2;
+        gles11::GetIntegerv(gles11::MAX_TEXTURE_UNITS, &mut max_units);
+        let extra_units = (max_units.clamp(1, 8) as usize).saturating_sub(1);
+        let mut old_extra_tex2d = [gles11::FALSE; 7];
+        for (i, slot) in old_extra_tex2d.iter_mut().take(extra_units).enumerate() {
+            gles11::ActiveTexture(gles11::TEXTURE0 + (i as GLenum) + 1);
+            *slot = gles11::IsEnabled(gles11::TEXTURE_2D);
+            if *slot == gles11::TRUE {
+                gles11::Disable(gles11::TEXTURE_2D);
+            }
+        }
+        gles11::ActiveTexture(gles11::TEXTURE0);
+        gles11::ClientActiveTexture(gles11::TEXTURE0);
+        let mut old_tex_2d: GLint = 0;
+        gles11::GetIntegerv(gles11::TEXTURE_BINDING_2D, &mut old_tex_2d);
+
+        // Lazily allocate the scratch texture and copy the read FBO into it.
+        if self.msaa.resolve_texture == 0 || gles11::IsTexture(self.msaa.resolve_texture) == 0 {
+            let mut tex: GLuint = 0;
+            gles11::GenTextures(1, &mut tex);
+            self.msaa.resolve_texture = tex;
+            self.msaa.resolve_texture_size = None;
+        }
+        let tex = self.msaa.resolve_texture;
+        gles11::BindFramebufferOES(gles11::FRAMEBUFFER_OES, read_fbo);
+        gles11::BindTexture(gles11::TEXTURE_2D, tex);
+        gles11::TexParameteri(
+            gles11::TEXTURE_2D,
+            gles11::TEXTURE_MIN_FILTER,
+            gles11::NEAREST as _,
+        );
+        gles11::TexParameteri(
+            gles11::TEXTURE_2D,
+            gles11::TEXTURE_MAG_FILTER,
+            gles11::NEAREST as _,
+        );
+        gles11::TexParameteri(
+            gles11::TEXTURE_2D,
+            gles11::TEXTURE_WRAP_S,
+            gles11::CLAMP_TO_EDGE as _,
+        );
+        gles11::TexParameteri(
+            gles11::TEXTURE_2D,
+            gles11::TEXTURE_WRAP_T,
+            gles11::CLAMP_TO_EDGE as _,
+        );
+        if self.msaa.resolve_texture_size == Some((width, height)) {
+            gles11::CopyTexSubImage2D(gles11::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        } else {
+            gles11::CopyTexImage2D(
+                gles11::TEXTURE_2D,
+                0,
+                gles11::RGBA as _,
+                0,
+                0,
+                width,
+                height,
+                0,
+            );
+            self.msaa.resolve_texture_size = Some((width, height));
+        }
+
+        // Save fixed-function state touched by the fullscreen quad blit.
+        let mut old_arrays = [gles11::FALSE; super::gles1_on_gl2::ARRAYS.len()];
+        for (slot, info) in old_arrays
+            .iter_mut()
+            .zip(super::gles1_on_gl2::ARRAYS.iter())
+        {
+            *slot = gles11::IsEnabled(info.name);
+            gles11::DisableClientState(info.name);
+        }
+        let mut old_caps = [gles11::FALSE; super::gles1_on_gl2::CAPABILITIES.len()];
+        for (slot, &cap) in old_caps
+            .iter_mut()
+            .zip(super::gles1_on_gl2::CAPABILITIES.iter())
+        {
+            *slot = gles11::IsEnabled(cap);
+            gles11::Disable(cap);
+        }
+
+        let mut old_color_mask = [gles11::TRUE; 4];
+        gles11::GetBooleanv(gles11::COLOR_WRITEMASK, old_color_mask.as_mut_ptr());
+        gles11::ColorMask(gles11::TRUE, gles11::TRUE, gles11::TRUE, gles11::TRUE);
+
+        let mut old_matrix_mode: GLint = 0;
+        gles11::GetIntegerv(gles11::MATRIX_MODE, &mut old_matrix_mode);
+        let mut old_modelview = [0.0f32; 16];
+        let mut old_projection = [0.0f32; 16];
+        let mut old_texture = [0.0f32; 16];
+        gles11::GetFloatv(gles11::MODELVIEW_MATRIX, old_modelview.as_mut_ptr());
+        gles11::GetFloatv(gles11::PROJECTION_MATRIX, old_projection.as_mut_ptr());
+        gles11::GetFloatv(gles11::TEXTURE_MATRIX, old_texture.as_mut_ptr());
+        for mode in [gles11::MODELVIEW, gles11::PROJECTION, gles11::TEXTURE] {
+            gles11::MatrixMode(mode);
+            gles11::LoadIdentity();
+        }
+
+        let mut old_color = [1.0f32; 4];
+        gles11::GetFloatv(gles11::CURRENT_COLOR, old_color.as_mut_ptr());
+        gles11::Color4f(1.0, 1.0, 1.0, 1.0);
+
+        let mut old_viewport = [0i32; 4];
+        gles11::GetIntegerv(gles11::VIEWPORT, old_viewport.as_mut_ptr());
+
+        let mut old_array_buffer: GLint = 0;
+        gles11::GetIntegerv(gles11::ARRAY_BUFFER_BINDING, &mut old_array_buffer);
+        let mut old_va_binding: GLint = 0;
+        let mut old_va_size: GLint = 0;
+        let mut old_va_type: GLint = 0;
+        let mut old_va_stride: GLint = 0;
+        let mut old_va_ptr: *mut GLvoid = std::ptr::null_mut();
+        gles11::GetIntegerv(gles11::VERTEX_ARRAY_BUFFER_BINDING, &mut old_va_binding);
+        gles11::GetIntegerv(gles11::VERTEX_ARRAY_SIZE, &mut old_va_size);
+        gles11::GetIntegerv(gles11::VERTEX_ARRAY_TYPE, &mut old_va_type);
+        gles11::GetIntegerv(gles11::VERTEX_ARRAY_STRIDE, &mut old_va_stride);
+        gles11::GetPointerv(
+            gles11::VERTEX_ARRAY_POINTER,
+            std::ptr::addr_of_mut!(old_va_ptr),
+        );
+
+        let mut old_tc_binding: GLint = 0;
+        let mut old_tc_size: GLint = 0;
+        let mut old_tc_type: GLint = 0;
+        let mut old_tc_stride: GLint = 0;
+        let mut old_tc_ptr: *mut GLvoid = std::ptr::null_mut();
+        gles11::GetIntegerv(
+            gles11::TEXTURE_COORD_ARRAY_BUFFER_BINDING,
+            &mut old_tc_binding,
+        );
+        gles11::GetIntegerv(gles11::TEXTURE_COORD_ARRAY_SIZE, &mut old_tc_size);
+        gles11::GetIntegerv(gles11::TEXTURE_COORD_ARRAY_TYPE, &mut old_tc_type);
+        gles11::GetIntegerv(gles11::TEXTURE_COORD_ARRAY_STRIDE, &mut old_tc_stride);
+        gles11::GetPointerv(
+            gles11::TEXTURE_COORD_ARRAY_POINTER,
+            std::ptr::addr_of_mut!(old_tc_ptr),
+        );
+
+        let mut old_tex_env_mode: GLint = 0;
+        gles11::GetTexEnviv(
+            gles11::TEXTURE_ENV,
+            gles11::TEXTURE_ENV_MODE,
+            &mut old_tex_env_mode,
+        );
+        gles11::TexEnvi(
+            gles11::TEXTURE_ENV,
+            gles11::TEXTURE_ENV_MODE,
+            gles11::REPLACE as _,
+        );
+
+        // Draw the copied texture across the entire draw FBO.
+        gles11::BindFramebufferOES(gles11::FRAMEBUFFER_OES, draw_fbo);
+        gles11::Viewport(0, 0, width, height);
+        gles11::Enable(gles11::TEXTURE_2D);
+        gles11::BindBuffer(gles11::ARRAY_BUFFER, 0);
+        gles11::EnableClientState(gles11::VERTEX_ARRAY);
+        gles11::EnableClientState(gles11::TEXTURE_COORD_ARRAY);
+        const VERTS: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        const UVS: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        gles11::VertexPointer(2, gles11::FLOAT, 0, VERTS.as_ptr().cast());
+        gles11::TexCoordPointer(2, gles11::FLOAT, 0, UVS.as_ptr().cast());
+        gles11::DrawArrays(gles11::TRIANGLE_STRIP, 0, 4);
+
+        // Restore all state in reverse order.
+        gles11::TexEnvi(
+            gles11::TEXTURE_ENV,
+            gles11::TEXTURE_ENV_MODE,
+            old_tex_env_mode,
+        );
+        gles11::BindBuffer(gles11::ARRAY_BUFFER, old_va_binding as GLuint);
+        gles11::VertexPointer(
+            old_va_size,
+            old_va_type as GLenum,
+            old_va_stride as GLsizei,
+            old_va_ptr as *const GLvoid,
+        );
+        gles11::BindBuffer(gles11::ARRAY_BUFFER, old_tc_binding as GLuint);
+        gles11::TexCoordPointer(
+            old_tc_size,
+            old_tc_type as GLenum,
+            old_tc_stride as GLsizei,
+            old_tc_ptr as *const GLvoid,
+        );
+        gles11::BindBuffer(gles11::ARRAY_BUFFER, old_array_buffer as GLuint);
+        gles11::Viewport(
+            old_viewport[0],
+            old_viewport[1],
+            old_viewport[2] as GLsizei,
+            old_viewport[3] as GLsizei,
+        );
+        gles11::Color4f(old_color[0], old_color[1], old_color[2], old_color[3]);
+        gles11::MatrixMode(gles11::MODELVIEW);
+        gles11::LoadMatrixf(old_modelview.as_ptr());
+        gles11::MatrixMode(gles11::PROJECTION);
+        gles11::LoadMatrixf(old_projection.as_ptr());
+        gles11::MatrixMode(gles11::TEXTURE);
+        gles11::LoadMatrixf(old_texture.as_ptr());
+        gles11::MatrixMode(old_matrix_mode as GLenum);
+        gles11::ColorMask(
+            old_color_mask[0],
+            old_color_mask[1],
+            old_color_mask[2],
+            old_color_mask[3],
+        );
+        for (&was_on, info) in old_arrays.iter().zip(super::gles1_on_gl2::ARRAYS.iter()) {
+            if was_on == gles11::TRUE {
+                gles11::EnableClientState(info.name);
+            } else {
+                gles11::DisableClientState(info.name);
+            }
+        }
+        for (&was_on, &cap) in old_caps
+            .iter()
+            .zip(super::gles1_on_gl2::CAPABILITIES.iter())
+        {
+            if was_on == gles11::TRUE {
+                gles11::Enable(cap);
+            } else {
+                gles11::Disable(cap);
+            }
+        }
+        gles11::BindTexture(gles11::TEXTURE_2D, old_tex_2d as GLuint);
+        for (i, &was_on) in old_extra_tex2d.iter().take(extra_units).enumerate() {
+            if was_on == gles11::TRUE {
+                gles11::ActiveTexture(gles11::TEXTURE0 + (i as GLenum) + 1);
+                gles11::Enable(gles11::TEXTURE_2D);
+            }
+        }
+        gles11::ActiveTexture(old_active_tex as GLenum);
+        gles11::ClientActiveTexture(old_client_active_tex as GLenum);
+        gles11::BindFramebufferOES(gles11::FRAMEBUFFER_OES, old_fbo as GLuint);
     }
     unsafe fn DeleteRenderbuffersOES(&mut self, n: GLsizei, renderbuffers: *const GLuint) {
         gles11::DeleteRenderbuffersOES(n, renderbuffers)

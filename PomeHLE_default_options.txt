@@ -164,7 +164,7 @@ com.ea.fifa10wc.inc: --landscape-left --button-to-touch=A,414,174 --button-to-to
 com.firemint.realracing: --landscape-left
 
 # Real Racing 3
-com.ea.realracing3.bv: --landscape-left --system-version=4.3 --no-fix-texture-min-filter
+com.ea.realracing3.bv: --landscape-left --no-fix-texture-min-filter
 
 # Cro-Mag Rally
 com.pangea.cromag: --ignore-gl-errors

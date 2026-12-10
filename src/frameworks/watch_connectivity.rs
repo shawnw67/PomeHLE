@@ -109,18 +109,10 @@ impl HostObject for WCSessionFileTransferHostObject {}
 // Helpers
 // =============================================================================
 
-/// The emulated system version, defaulting to the newest supported one.
+/// The emulated system version from the unified effective iOS version.
 fn ios_version(env: &Environment) -> (i32, i32, i32) {
-    let mut parts = env
-        .options
-        .system_version
-        .split('.')
-        .map(|part| part.parse().unwrap_or(0));
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
+    let v = env.options.effective_ios_version.version;
+    (v.major as i32, v.minor as i32, v.patch as i32)
 }
 
 /// Whether the emulated device supports Watch Connectivity at all.

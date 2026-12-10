@@ -903,18 +903,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)hitTest:(CGPoint)point
     withEvent:(id)event { // UIEvent* (possibly nil)
+    let hidden: bool = msg![env; this isHidden];
+    let alpha: CGFloat = msg![env; this alpha];
+    let interactible: bool = msg![env; this isUserInteractionEnabled];
+    if hidden || alpha < 0.01 || !interactible {
+        return nil;
+    }
     if !msg![env; this pointInside:point withEvent:event] {
         return nil;
     }
     // TODO: avoid copy somehow?
     let subviews = env.objc.borrow::<UIViewHostObject>(this).subviews.clone();
     for subview in subviews.into_iter().rev() { // later views are on top
-        let hidden: bool = msg![env; subview isHidden];
-        let alpha: CGFloat = msg![env; subview alpha];
-        let interactible: bool = msg![env; subview isUserInteractionEnabled];
-        if hidden || alpha < 0.01 || !interactible {
-           continue;
-        }
         let point: CGPoint = msg![env; subview convertPoint:point fromView:this];
         let subview: id = msg![env; subview hitTest:point withEvent:event];
         if subview != nil {

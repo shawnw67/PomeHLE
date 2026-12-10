@@ -401,9 +401,14 @@ fn prepare_render_params(env: &mut Environment) -> (RenderParams, crate::options
         .filter(|_| env.options.p2g_wide_screen)
         .unwrap_or(screen_bounds.size.height as u32)
         * composition_scale;
+    let base_rotation = if env.options.effective_ios_version.is_at_least(8, 0) {
+        crate::matrix::Matrix::identity()
+    } else {
+        env.window().rotation_matrix()
+    };
     let present_frame_args = (
         env.window().viewport(),
-        env.window().rotation_matrix(),
+        base_rotation,
         env.window().virtual_cursor_visible_at(),
     );
     (
