@@ -21,6 +21,7 @@ struct NSURLRequestHostObject {
     cache_policy: NSURLRequestCachePolicy,
     timeout_interval: NSTimeInterval,
     should_handle_cookies: bool,
+    should_use_pipelining: bool,
     // Request components
     /// `NSString*`
     http_method: id,
@@ -47,6 +48,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         cache_policy: NSURLRequestUseProtocolCachePolicy,
         timeout_interval: 60.0,
         should_handle_cookies: true,
+        should_use_pipelining: false,
         http_method: ns_string::get_static_str(env, "GET"),
         http_body: nil,
         http_header_fields,
@@ -162,17 +164,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)HTTPShouldHandleCookies {
     env.objc.borrow::<NSURLRequestHostObject>(this).should_handle_cookies
 }
+- (bool)HTTPShouldUsePipelining {
+    env.objc.borrow::<NSURLRequestHostObject>(this).should_use_pipelining
+}
 
 - (id)copyWithZone:(NSZonePtr)_zone {
     let class = env.objc.get_known_class("NSURLRequest", &mut env.mem);
     let copy: id = msg![env; class alloc];
-    let (url, cache_policy, timeout_interval, should_handle_cookies, http_method, http_body, http_header_fields) = {
+    let (
+        url,
+        cache_policy,
+        timeout_interval,
+        should_handle_cookies,
+        should_use_pipelining,
+        http_method,
+        http_body,
+        http_header_fields,
+    ) = {
         let host = env.objc.borrow::<NSURLRequestHostObject>(this);
         (
             host.url,
             host.cache_policy,
             host.timeout_interval,
             host.should_handle_cookies,
+            host.should_use_pipelining,
             host.http_method,
             host.http_body,
             host.http_header_fields,
@@ -192,6 +207,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         dst.cache_policy = cache_policy;
         dst.timeout_interval = timeout_interval;
         dst.should_handle_cookies = should_handle_cookies;
+        dst.should_use_pipelining = should_use_pipelining;
         let old_method = std::mem::replace(&mut dst.http_method, method_copy);
         dst.http_body = body_copy;
         let old_headers = std::mem::replace(&mut dst.http_header_fields, headers_copy);
@@ -205,13 +221,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)mutableCopyWithZone:(NSZonePtr)_zone {
     let class = env.objc.get_known_class("NSMutableURLRequest", &mut env.mem);
     let copy: id = msg![env; class alloc];
-    let (url, cache_policy, timeout_interval, should_handle_cookies, http_method, http_body, http_header_fields) = {
+    let (
+        url,
+        cache_policy,
+        timeout_interval,
+        should_handle_cookies,
+        should_use_pipelining,
+        http_method,
+        http_body,
+        http_header_fields,
+    ) = {
         let host = env.objc.borrow::<NSURLRequestHostObject>(this);
         (
             host.url,
             host.cache_policy,
             host.timeout_interval,
             host.should_handle_cookies,
+            host.should_use_pipelining,
             host.http_method,
             host.http_body,
             host.http_header_fields,
@@ -231,6 +257,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         dst.cache_policy = cache_policy;
         dst.timeout_interval = timeout_interval;
         dst.should_handle_cookies = should_handle_cookies;
+        dst.should_use_pipelining = should_use_pipelining;
         let old_method = std::mem::replace(&mut dst.http_method, method_copy);
         dst.http_body = body_copy;
         let old_headers = std::mem::replace(&mut dst.http_header_fields, headers_copy);
@@ -271,6 +298,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setHTTPShouldHandleCookies:(bool)should_handle_cookies {
     env.objc.borrow_mut::<NSURLRequestHostObject>(this).should_handle_cookies = should_handle_cookies;
+}
+
+- (())setHTTPShouldUsePipelining:(bool)should_use_pipelining {
+    env.objc.borrow_mut::<NSURLRequestHostObject>(this).should_use_pipelining =
+        should_use_pipelining;
 }
 
 - (())setHTTPMethod:(id)http_method { // NSString *

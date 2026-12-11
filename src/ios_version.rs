@@ -92,9 +92,6 @@ pub struct IosVersionProfile {
     pub cf_version_number: f64,
     /// `_NSFoundationVersionNumber`.
     pub foundation_version_number: f64,
-    /// Whether `/usr/lib/libc++.1.dylib` is present on this iOS release
-    /// (introduced in iOS 5.0).
-    pub has_libcxx: bool,
 }
 
 /// Global default simulated iOS version.
@@ -103,11 +100,11 @@ pub const GLOBAL_DEFAULT_IOS_VERSION_STR: &str = "7.1.2";
 
 /// Lowest and highest iOS versions implemented by PomeHLE.
 ///
-/// PomeHLE emulates iOS 2.0 through iOS 9.3.5 (the final 32-bit iOS 9 release).
-/// iOS 2.0–7.1.2 use portrait-oriented `UIScreen.bounds`; iOS 8.0–9.3.5 use
+/// PomeHLE emulates iOS 2.0 through iOS 11.2.
+/// iOS 2.0–7.1.2 use portrait-oriented `UIScreen.bounds`; iOS 8.0–11.2 use
 /// orientation-dependent `UIScreen.bounds` with fixed-portrait `nativeBounds`.
 pub const MIN_IMPLEMENTED_IOS_VERSION: IosVersion = IosVersion::new(2, 0, 0);
-pub const MAX_IMPLEMENTED_IOS_VERSION: IosVersion = IosVersion::new(9, 3, 5);
+pub const MAX_IMPLEMENTED_IOS_VERSION: IosVersion = IosVersion::new(11, 2, 0);
 
 /// Implemented iOS releases in ascending version order.
 pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
@@ -119,7 +116,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 9.4.1: Mon Jun 9 19:30:53 PDT 2008; root:xnu-1228.7.27~16/RELEASE_ARM_S5L8900X",
         cf_version_number: 478.23,
         foundation_version_number: 678.24,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(2, 1, 0),
@@ -129,7 +125,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 9.4.1: Mon Aug 11 21:16:34 PDT 2008; root:xnu-1228.7.37~4/RELEASE_ARM_S5L8900X",
         cf_version_number: 478.26,
         foundation_version_number: 678.26,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(2, 2, 1),
@@ -139,7 +134,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 9.4.1: Tue Nov 4 21:08:42 PST 2008; root:xnu-1228.7.37~14/RELEASE_ARM_S5L8900X",
         cf_version_number: 478.29,
         foundation_version_number: 678.29,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(3, 0, 0),
@@ -149,7 +143,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 10.0.0d3: Wed May 13 22:11:58 PDT 2009; root:xnu-1357.2.89~4/RELEASE_ARM_S5L8900X",
         cf_version_number: 478.47,
         foundation_version_number: 678.47,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(3, 1, 3),
@@ -159,7 +152,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 10.0.0d3: Tue Jan 12 22:08:11 PST 2010; root:xnu-1357.5.30~3/RELEASE_ARM_S5L8900X",
         cf_version_number: 478.52,
         foundation_version_number: 678.51,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(3, 2, 0),
@@ -169,7 +161,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 10.3.1: Wed Mar 17 21:20:39 PDT 2010; root:xnu-1504.50.73~2/RELEASE_ARM_S5L8930X",
         cf_version_number: 478.61,
         foundation_version_number: 678.60,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(4, 0, 0),
@@ -179,7 +170,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 10.3.1: Wed May 26 22:20:21 PDT 2010; root:xnu-1504.55.33~10/RELEASE_ARM_S5L8930X",
         cf_version_number: 550.32,
         foundation_version_number: 751.32,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(4, 1, 0),
@@ -189,7 +179,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 10.3.1: Wed Aug 4 22:35:51 PDT 2010; root:xnu-1504.57.12~4/RELEASE_ARM_S5L8930X",
         cf_version_number: 550.38,
         foundation_version_number: 751.37,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(4, 2, 1),
@@ -199,7 +188,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 10.4.0: Wed Oct 20 20:08:31 PDT 2010; root:xnu-1504.58.28~3/RELEASE_ARM_S5L8930X",
         cf_version_number: 550.52,
         foundation_version_number: 751.49,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(4, 3, 5),
@@ -209,7 +197,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 11.0.0: Sun Jul 10 21:05:19 PDT 2011; root:xnu-1735.46~10/RELEASE_ARM_S5L8930X",
         cf_version_number: 550.58,
         foundation_version_number: 751.58,
-        has_libcxx: false,
     },
     IosVersionProfile {
         version: IosVersion::new(5, 0, 1),
@@ -219,7 +206,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 11.0.0: Tue Nov 1 20:33:58 PDT 2011; root:xnu-1878.4.46~1/RELEASE_ARM_S5L8940X",
         cf_version_number: 675.00,
         foundation_version_number: 881.00,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(5, 1, 1),
@@ -229,7 +215,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 11.0.0: Sun Apr 8 21:51:47 PDT 2012; root:xnu-1878.11.10~1/RELEASE_ARM_S5L8940X",
         cf_version_number: 690.10,
         foundation_version_number: 890.10,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(6, 0, 0),
@@ -239,7 +224,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 13.0.0: Sun Aug 19 00:28:05 PDT 2012; root:xnu-2107.2.33~4/RELEASE_ARM_S5L8950X",
         cf_version_number: 793.00,
         foundation_version_number: 992.00,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(6, 1, 3),
@@ -249,7 +233,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 13.0.0: Wed Feb 13 21:35:02 PST 2013; root:xnu-2107.7.55~10/RELEASE_ARM_S5L8950X",
         cf_version_number: 793.00,
         foundation_version_number: 993.00,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(7, 0, 0),
@@ -259,7 +242,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 14.0.0: Fri Aug 16 21:08:42 PDT 2013; root:xnu-2423.1.91~1/RELEASE_ARM_S5L8950X",
         cf_version_number: 847.20,
         foundation_version_number: 1047.20,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(7, 1, 2),
@@ -269,7 +251,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 14.0.0: Thu May 15 23:25:17 PDT 2014; root:xnu-2423.10.71~1/RELEASE_ARM_S5L8950X",
         cf_version_number: 847.27,
         foundation_version_number: 1047.25,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(8, 0, 0),
@@ -279,7 +260,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 14.0.0: Tue Aug 5 19:24:30 PDT 2014; root:xnu-2783.1.72~8/RELEASE_ARM_S5L8950X",
         cf_version_number: 1140.10,
         foundation_version_number: 1140.11,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(8, 1, 0),
@@ -289,7 +269,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 14.0.0: Wed Oct 8 23:42:55 PDT 2014; root:xnu-2783.3.13~4/RELEASE_ARM_S5L8950X",
         cf_version_number: 1141.14,
         foundation_version_number: 1141.14,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(8, 4, 1),
@@ -299,7 +278,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 14.0.0: Wed Jul 15 16:55:01 PDT 2015; root:xnu-2784.30.7~30/RELEASE_ARM_S5L8950X",
         cf_version_number: 1145.15,
         foundation_version_number: 1145.15,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(9, 0, 0),
@@ -309,7 +287,6 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 15.0.0: Wed Aug 26 16:57:20 PDT 2015; root:xnu-3248.1.3~1/RELEASE_ARM_S5L8950X",
         cf_version_number: 1240.10,
         foundation_version_number: 1240.10,
-        has_libcxx: true,
     },
     IosVersionProfile {
         version: IosVersion::new(9, 3, 5),
@@ -319,7 +296,42 @@ pub const IMPLEMENTED_IOS_VERSIONS: &[IosVersionProfile] = &[
         kernel_version: "Darwin Kernel Version 15.6.0: Fri Aug 19 10:37:55 PDT 2016; root:xnu-3248.61.1~1/RELEASE_ARM_S5L8950X",
         cf_version_number: 1280.30,
         foundation_version_number: 1280.38,
-        has_libcxx: true,
+    },
+    IosVersionProfile {
+        version: IosVersion::new(10, 0, 0),
+        canonical: "10.0",
+        darwin_release: "16.0.0",
+        build_number: "14A403",
+        kernel_version: "Darwin Kernel Version 16.0.0: Sun Aug 28 20:36:55 PDT 2016; root:xnu-3789.2.4~3/RELEASE_ARM_S5L8950X",
+        cf_version_number: 1348.00,
+        foundation_version_number: 1348.00,
+    },
+    IosVersionProfile {
+        version: IosVersion::new(10, 3, 3),
+        canonical: "10.3.3",
+        darwin_release: "16.7.0",
+        build_number: "14G60",
+        kernel_version: "Darwin Kernel Version 16.7.0: Thu Jun 15 18:33:36 PDT 2017; root:xnu-3789.70.16~4/RELEASE_ARM_S5L8950X",
+        cf_version_number: 1349.70,
+        foundation_version_number: 1349.70,
+    },
+    IosVersionProfile {
+        version: IosVersion::new(11, 0, 0),
+        canonical: "11.0",
+        darwin_release: "17.0.0",
+        build_number: "15A372",
+        kernel_version: "Darwin Kernel Version 17.0.0: Tue Aug 29 19:16:08 PDT 2017; root:xnu-4570.2.5~1/RELEASE_ARM64_T8010",
+        cf_version_number: 1443.00,
+        foundation_version_number: 1443.00,
+    },
+    IosVersionProfile {
+        version: IosVersion::new(11, 2, 0),
+        canonical: "11.2",
+        darwin_release: "17.3.0",
+        build_number: "15C114",
+        kernel_version: "Darwin Kernel Version 17.3.0: Thu Nov 9 18:09:22 PST 2017; root:xnu-4570.32.1~1/RELEASE_ARM64_T8010",
+        cf_version_number: 1450.14,
+        foundation_version_number: 1450.14,
     },
 ];
 
@@ -407,6 +419,12 @@ impl EffectiveIosVersion {
 
     pub const fn is_at_least(&self, major: u16, minor: u16) -> bool {
         self.version.is_at_least(major, minor)
+    }
+
+    /// libc++ ships from iOS 5.0 onward, including releases that use a nearby
+    /// profile for kernel and framework version numbers.
+    pub const fn has_libcxx(&self) -> bool {
+        self.is_at_least(5, 0)
     }
 }
 
@@ -751,24 +769,47 @@ mod tests {
     }
 
     #[test]
+    fn ios_11_2_profile_selected_for_sdk_11_2() {
+        let resolved = resolve_effective_ios_version(
+            GLOBAL_DEFAULT_IOS_VERSION,
+            None,
+            AppPlistVersions {
+                minimum_os_version: Some("8.0"),
+                dt_platform_version: Some("11.2"),
+                dt_sdk_name: Some("iphoneos11.2"),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.version, IosVersion::new(11, 2, 0));
+        assert_eq!(resolved.version_string, "11.2");
+        assert_eq!(resolved.profile.canonical, "11.2");
+        assert_eq!(resolved.profile.darwin_release, "17.3.0");
+        assert_eq!(resolved.profile.build_number, "15C114");
+        assert_eq!(resolved.profile.cf_version_number, 1450.14);
+        assert_eq!(resolved.profile.foundation_version_number, 1450.14);
+        assert!(resolved.fallback_notice.is_none());
+    }
+
+    #[test]
     fn unimplemented_sdk_version_records_explicit_fallback() {
         let resolved = resolve_effective_ios_version(
             GLOBAL_DEFAULT_IOS_VERSION,
             None,
             AppPlistVersions {
-                minimum_os_version: Some("6.1"),
-                dt_platform_version: Some("10.0"),
-                dt_sdk_name: Some("iphoneos10.0"),
+                minimum_os_version: Some("8.0"),
+                dt_platform_version: Some("12.0"),
+                dt_sdk_name: Some("iphoneos12.0"),
             },
             None,
         )
         .unwrap();
         assert_eq!(resolved.version, MAX_IMPLEMENTED_IOS_VERSION);
-        assert_eq!(resolved.version_string, "9.3.5");
+        assert_eq!(resolved.version_string, "11.2");
         assert!(resolved.fallback_notice.is_some());
         let notice = resolved.fallback_notice.unwrap();
-        assert!(notice.contains("10.0"));
-        assert!(notice.contains("9.3.5"));
+        assert!(notice.contains("12.0"));
+        assert!(notice.contains("11.2"));
     }
 
     #[test]
@@ -843,14 +884,14 @@ mod tests {
             GLOBAL_DEFAULT_IOS_VERSION,
             None,
             AppPlistVersions {
-                minimum_os_version: Some("10.0"),
-                dt_platform_version: Some("10.0"),
+                minimum_os_version: Some("12.0"),
+                dt_platform_version: Some("12.0"),
                 dt_sdk_name: None,
             },
             None,
         )
         .unwrap_err();
-        assert!(unimpl_min.contains("MinimumOSVersion 10.0"));
+        assert!(unimpl_min.contains("MinimumOSVersion 12.0"));
     }
 
     #[test]
@@ -886,9 +927,39 @@ mod tests {
     }
 
     #[test]
+    fn major_only_minimum_os_version_is_enforced() {
+        let resolved = resolve_effective_ios_version(
+            GLOBAL_DEFAULT_IOS_VERSION,
+            None,
+            AppPlistVersions {
+                minimum_os_version: Some("6"),
+                dt_platform_version: Some("4.3"),
+                dt_sdk_name: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.version_string, "6.0");
+        assert!(resolved.reason.contains("MinimumOSVersion 6.0"));
+    }
+
+    #[test]
     fn libcxx_availability_boundary_at_ios_5_0() {
-        assert!(!profile_for_version(IosVersion::new(4, 3, 5)).has_libcxx);
-        assert!(profile_for_version(IosVersion::new(5, 0, 1)).has_libcxx);
-        assert!(profile_for_version(IosVersion::new(7, 1, 2)).has_libcxx);
+        for (platform, has_libcxx) in [("4.3.5", false), ("5.0", true), ("5.0.1", true)] {
+            let resolved = resolve_effective_ios_version(
+                GLOBAL_DEFAULT_IOS_VERSION,
+                None,
+                AppPlistVersions {
+                    dt_platform_version: Some(platform),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(resolved.version_string, platform);
+            assert_eq!(resolved.has_libcxx(), has_libcxx);
+        }
     }
 }

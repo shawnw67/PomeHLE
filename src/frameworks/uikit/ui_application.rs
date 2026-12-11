@@ -391,8 +391,12 @@ pub(super) fn UIApplicationMain(
             if res != nil {
                 let nib: id = msg_class![env; UINib nibWithNibName:ns_main_nib_filename bundle:nil];
                 release(env, ns_main_nib_filename);
-                let _: id = msg![env; nib instantiateWithOwner:ui_application
-                                               options:nil];
+                let top_level_objects: id = msg![env; nib instantiateWithOwner:ui_application
+                                                                       options:nil];
+                // UIApplication keeps main nib top-level objects (such as the
+                // main UIWindow and root controllers) alive after the startup
+                // autorelease pool drains, even with `assign` outlets.
+                retain(env, top_level_objects);
             } else {
                 log!(
                     "Warning: couldn't load main nib file {:?}",

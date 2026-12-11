@@ -610,6 +610,25 @@ aarch64-linux-android/release`、`jniLibs` 副本、APK 内 `lib/arm64-v8a` 三�
   - **回归（CTW / Warlords）**（默认自动选 iOS `8.1`，同 UIWindow/hitTest 路径）：`First glViewport(0, 0, 1136, 640)`，加载阶段 FPS 爬升 `1.42 → 5.64 → 32.10`，无报错/panic。
 - 尚未验证（需用户真机多步操作）：序章实操驾驶/射击、完成第一局比赛、存档后重启读档、长时间稳定性与音频完整性，以及启动即自动弹出 `PAUSED` 菜单的偶发/必现成因。
 
+### Fieldrunners 黑屏修复与 iOS 11.2 实现 r25（FR-IOS11-001，2026-12-11）
+
+- 复现环境（零版本覆盖）：
+  - 包名 `com.subatomicstudios.Fieldrunners`，版本 `1.8.180368`，选中架构 `armv7`，`MinimumOSVersion=8.0`，`DTSDKName=iphoneos11.2`，`DTPlatformVersion=11.2`。
+  - 修复前因 PomeHLE 最高仅实现至 `9.3.5`，自动回退至 `9.3.5`；补齐 iOS 10.0–11.2 后自动选中 **iOS 11.2**（Darwin `17.3.0`，Build `15C114`，CF `1450.14`，NSFoundation `1450.14`，`libc++=true`）。
+- 失败点与根因（纯共享 UIKit/Foundation 逻辑，无游戏名/Bundle ID 特判）：
+  - Fieldrunners 启动后在 `default.sav` 检查完立即黑屏卡死在客体代码 `0x10726`（空 `std::map` 下 `size - 1 = 0xffffffff` 触发死循环）。
+  - 客体调用栈 `0x10625 (~SoundEngine)` ← `0xfbf7 (SoundEngine::shutdown)` ← `0xb7c1 (-[EAGLView dealloc])` ← 宿主启动 `NSAutoreleasePool drain` 证实：`src/frameworks/uikit/ui_application.rs` 加载 `MainWindow.nib` 时丢弃了 `instantiateWithOwner:options:` 返回的 `top_level_objects`，而该应用的 `AppDelegate` outlet（`setWindow:`/`setGlView:`）为非强引用（`assign`），导致 `UIWindow` 及其子视图 `EAGLView` 在启动池释放时就被提前销毁。
+  - 在真机切到自动 iOS 11.2 回归 **Fieldrunners 2**（`DTPlatformVersion=11.2`）时，额外暴露 `-[NSMutableURLRequest setHTTPShouldUsePipelining:]` 未实现导致 panic（iOS 4.0+ 标准 Foundation API）。
+- 改动位置：
+  - `src/ios_version.rs`：新增 iOS `10.0`、`10.3.3`、`11.0`、`11.2` 真机版本配置，将 `MAX_IMPLEMENTED_IOS_VERSION` 提升至 `11.2.0`，补齐单测（含 `11.2` 自动匹配与 `12.0 -> 11.2` 回退）。
+  - `src/options.rs`：更新 `MinimumOSVersion > MAX_IMPLEMENTED_IOS_VERSION` 单测上限为 `12.0`。
+  - `src/frameworks/uikit/ui_application.rs`：`UIApplicationMain` 保留主 nib（`NSMainNibFile`）的 `top_level_objects`（覆盖所有 iOS 版本真实行为）。
+  - `src/frameworks/foundation/ns_url_request.rs`：补齐 `NSURLRequest -HTTPShouldUsePipelining` 与 `NSMutableURLRequest -setHTTPShouldUsePipelining:`，并在 `copyWithZone:` / `mutableCopyWithZone:` 中保留。
+- 真机验证（华为 `SUP-AL90a` `172.20.10.6:5555`，`org.pomehle.android.hyperhlesync`，全部零版本覆盖）：
+  - **Fieldrunners 1**（自动 iOS `11.2`）：黑屏完全解除，稳定 ~34.7 FPS；启动弹出宣传框后单次点击 `CANCEL` `(960, 1180)` 成功进入高清横屏主菜单（`PLAY`/`RESUME`/`HELP`/`SCORES`/`MORE`，`fr_2.png`），无报错/panic，达到 **L3（主菜单）**。
+  - **Fieldrunners 2 回归**（自动 iOS `11.2`）：原 `setHTTPShouldUsePipelining:` panic 清除，`First glViewport(0, 0, 640, 960)`，已提交 `glDrawArrays` + `glDrawElements`，无报错/panic。
+- 尚未验证（需用户真机操作）：Fieldrunners 1 实际进关布塔玩法、音频与存档读档。
+
 ### 真机复测 r19（WARLORDS-STRING-ABI-001，2026-12-10）
 
 - 现象：Warlords 2.11 能进入主菜单（L3），进入地图时在 `0x48a5a`

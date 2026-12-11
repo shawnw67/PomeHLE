@@ -1031,12 +1031,12 @@ mod system_version_tests {
         let mut options = Options::default();
         let err = options
             .resolve_effective_ios_version(AppPlistVersions {
-                minimum_os_version: Some("10.0"),
-                dt_platform_version: Some("10.0"),
-                dt_sdk_name: Some("iphoneos10.0"),
+                minimum_os_version: Some("12.0"),
+                dt_platform_version: Some("12.0"),
+                dt_sdk_name: Some("iphoneos12.0"),
             })
             .unwrap_err();
-        assert!(err.contains("10.0"));
+        assert!(err.contains("12.0"));
 
         // Explicit --system-version below MinimumOSVersion -> rejected.
         let mut options = Options::default();
