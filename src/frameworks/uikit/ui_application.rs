@@ -750,6 +750,7 @@ const UIApplicationDidChangeStatusBarFrameNotification: &str =
 const UIApplicationWillChangeStatusBarFrameNotification: &str =
     "UIApplicationWillChangeStatusBarFrameNotification";
 const UIApplicationStatusBarFrameUserInfoKey: &str = "UIApplicationStatusBarFrameUserInfoKey";
+const UITrackingRunLoopMode: &str = "UITrackingRunLoopMode";
 
 /// `UIApplicationLaunchOptionsKey` and `NSNotificationName` values.
 /// (Both types are strings)
@@ -817,6 +818,10 @@ pub const CONSTANTS: ConstantExports = &[
     (
         "_UIApplicationStatusBarFrameUserInfoKey",
         HostConstant::NSString(UIApplicationStatusBarFrameUserInfoKey),
+    ),
+    (
+        "_UITrackingRunLoopMode",
+        HostConstant::NSString(UITrackingRunLoopMode),
     ),
 ];
 

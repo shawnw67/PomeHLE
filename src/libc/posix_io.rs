@@ -391,6 +391,35 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
     if flags & O_NOFOLLOW != 0 {
         log!("Ignoring O_NOFOLLOW when opening {:?}", path_string);
     }
+    // Virtual character devices present on iOS.
+    if matches!(
+        path_string.as_str(),
+        "/dev/urandom" | "/dev/random" | "/dev/null"
+    ) {
+        let file = if path_string == "/dev/null" {
+            GuestFile::DevNull
+        } else {
+            GuestFile::Urandom
+        };
+        let fd = find_or_create_fd(
+            env,
+            PosixFileHostObject {
+                file,
+                needs_flush: false,
+                reached_eof: false,
+                flags,
+                save_dump: false,
+            },
+        );
+        log_dbg!(
+            "open({:?}, {:#x}) => {} (virtual device)",
+            path_string,
+            flags,
+            fd
+        );
+        return fd;
+    }
+
     let mut opened = env
         .fs
         .open_with_options(GuestPath::new(&path_string), options);
@@ -1084,13 +1113,15 @@ fn fcntl(
     // TODO: handle errno properly
     set_errno(env, 0);
 
-    if fd >= NORMAL_FILENO_BASE
-        && env
-            .libc_state
-            .posix_io
-            .files
-            .get(fd_to_file_idx(fd))
-            .is_none()
+    if fd < 0
+        || (fd >= NORMAL_FILENO_BASE
+            && env
+                .libc_state
+                .posix_io
+                .files
+                .get(fd_to_file_idx(fd))
+                .and_then(|f| f.as_ref())
+                .is_none())
     {
         set_errno(env, EBADF);
         return -1;
@@ -1102,6 +1133,9 @@ fn fcntl(
             return duplicate_min(env, fd, min);
         }
         F_GETFD => {
+            if matches!(fd, STDIN_FILENO | STDOUT_FILENO | STDERR_FILENO) {
+                return 0;
+            }
             let file = env.libc_state.posix_io.file_for_fd(fd).unwrap();
             return file.flags;
         }
@@ -1122,10 +1156,19 @@ fn fcntl(
                     flags
                 );
             }
+            if matches!(fd, STDIN_FILENO | STDOUT_FILENO | STDERR_FILENO) {
+                return 0;
+            }
             let file = env.libc_state.posix_io.file_for_fd(fd).unwrap();
             file.flags = flags;
         }
         F_GETFL => {
+            if fd == STDIN_FILENO {
+                return O_RDONLY;
+            }
+            if matches!(fd, STDOUT_FILENO | STDERR_FILENO) {
+                return O_WRONLY;
+            }
             if is_socket(env, fd) {
                 return O_RDWR;
             }
@@ -1137,6 +1180,9 @@ fn fcntl(
         }
         F_SETFL => {
             let flags: i32 = args.start().next(env);
+            if matches!(fd, STDIN_FILENO | STDOUT_FILENO | STDERR_FILENO) {
+                return 0;
+            }
             if is_socket(env, fd) {
                 log_dbg!("TODO: fcntl({} (socket), F_SETFL, {:#x}) => 0", fd, flags);
                 return 0;
@@ -1585,16 +1631,15 @@ pub fn find_or_create_socket(env: &mut Environment) -> FileDescriptor {
 
 /// Helper function for socket check, not part of API
 pub fn is_socket(env: &mut Environment, fd: FileDescriptor) -> bool {
-    let guest_file = &env
-        .libc_state
+    if fd < NORMAL_FILENO_BASE {
+        return false;
+    }
+    env.libc_state
         .posix_io
         .files
         .get(fd_to_file_idx(fd))
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .file;
-    matches!(guest_file, GuestFile::Socket)
+        .and_then(|f| f.as_ref())
+        .is_some_and(|f| matches!(f.file, GuestFile::Socket))
 }
 
 /// Helper function to validate lock, not part of API. Assumes fd is a valid

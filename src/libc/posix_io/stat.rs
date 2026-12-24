@@ -31,6 +31,7 @@ pub type blkcnt_t = u64;
 pub type blksize_t = u32;
 
 // enum values sourced from ```man 2 stat```
+pub const S_IFCHR: mode_t = 0o0020000;
 pub const S_IFDIR: mode_t = 0o0040000;
 pub const S_IFREG: mode_t = 0o0100000;
 
@@ -121,6 +122,9 @@ fn fstat_inner(env: &mut Environment, fd: FileDescriptor, buf: MutPtr<stat>) -> 
             stat.st_mode |= S_IFDIR | 0o755;
 
             // TODO: st_size
+        }
+        GuestFile::Urandom | GuestFile::DevNull => {
+            stat.st_mode |= S_IFCHR | 0o666;
         }
         _ => unimplemented!(),
     }

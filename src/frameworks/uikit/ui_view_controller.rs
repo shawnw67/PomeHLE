@@ -127,6 +127,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
 
++ (())attemptRotationToDeviceOrientation {
+    log!("TODO: +[UIViewController attemptRotationToDeviceOrientation] (ignored)");
+}
+
 // TODO: this should be a designated initializer
 - (id)initWithNibName:(id)nib_name // NSString *
                bundle:(id)bundle { // NSBundle *

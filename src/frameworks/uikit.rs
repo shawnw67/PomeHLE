@@ -86,6 +86,19 @@ const CONSTANTS: ConstantExports = &[
     // From UIKit's additions to `NSAttributedString`.
     ("_NSFontAttributeName", HostConstant::NSString("NSFont")),
     ("_NSShadowAttributeName", HostConstant::NSString("NSShadow")),
+    // `UIWindowLevel` (`CGFloat` = `f32` on 32-bit iOS).
+    (
+        "_UIWindowLevelNormal",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(0.0f32).cast_void().cast_const()),
+    ),
+    (
+        "_UIWindowLevelStatusBar",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(1000.0f32).cast_void().cast_const()),
+    ),
+    (
+        "_UIWindowLevelAlert",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(2000.0f32).cast_void().cast_const()),
+    ),
 ];
 
 /// PomeHLE doesn't emulate an active Guided Access session.

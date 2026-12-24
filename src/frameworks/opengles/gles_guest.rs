@@ -3550,16 +3550,19 @@ fn glBindTexture(env: &mut Environment, target: GLenum, texture: GLuint) {
     with_ctx_mem_and_shadow(env, |gles, _mem, shadow| {
         let host = if texture == 0 {
             0
-        } else if let Some(host) = shadow.texture_names.borrow().guest_to_host(texture) {
-            host
         } else {
-            // The guest is binding a name it never passed to glGenTextures.
-            // GL ES creates the texture object on first bind, so allocate a
-            // host name for it and remember the mapping.
-            let mut host: GLuint = 0;
-            unsafe { gles.GenTextures(1, &mut host) };
-            shadow.texture_names.borrow_mut().insert(texture, host);
-            host
+            let existing = shadow.texture_names.borrow().guest_to_host(texture);
+            if let Some(host) = existing {
+                host
+            } else {
+                // The guest is binding a name it never passed to glGenTextures.
+                // GL ES creates the texture object on first bind, so allocate a
+                // host name for it and remember the mapping.
+                let mut host: GLuint = 0;
+                unsafe { gles.GenTextures(1, &mut host) };
+                shadow.texture_names.borrow_mut().insert(texture, host);
+                host
+            }
         };
         unsafe { gles.BindTexture(target, host) }
     })

@@ -449,6 +449,8 @@ pub enum GuestFile {
     Socket,
     PipeRead(PipeEnd),
     PipeWrite(PipeEnd),
+    Urandom,
+    DevNull,
     Shared(Rc<RefCell<GuestFile>>),
 }
 
@@ -488,7 +490,10 @@ impl GuestFile {
                 log!("Warning: syncing directory as a guest file.");
                 Ok(())
             }
-            GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Ok(()),
+            GuestFile::PipeRead(_)
+            | GuestFile::PipeWrite(_)
+            | GuestFile::Urandom
+            | GuestFile::DevNull => Ok(()),
             GuestFile::Socket => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "Sync operation not supported on socket",
@@ -520,7 +525,11 @@ impl GuestFile {
         // https://stackoverflow.com/questions/65911066/what-does-lseek-mean-for-a-directory-file-descriptor
         match self {
             GuestFile::Shared(file) => file.borrow().is_seekable(),
-            GuestFile::Socket | GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => false,
+            GuestFile::Socket
+            | GuestFile::PipeRead(_)
+            | GuestFile::PipeWrite(_)
+            | GuestFile::Urandom
+            | GuestFile::DevNull => false,
             _ => true,
         }
     }
@@ -564,6 +573,11 @@ impl Read for GuestFile {
                 std::io::ErrorKind::Unsupported,
                 "attempt to read from the write end of a pipe",
             )),
+            GuestFile::Urandom => {
+                fill_random_bytes(buf);
+                Ok(buf.len())
+            }
+            GuestFile::DevNull => Ok(0),
             GuestFile::Directory => Err(std::io::Error::new(
                 std::io::ErrorKind::IsADirectory,
                 "Attempt to read from a directory as a guest file",
@@ -596,6 +610,7 @@ impl Write for GuestFile {
                 pipe.bytes.extend(buf);
                 Ok(buf.len())
             }
+            GuestFile::Urandom | GuestFile::DevNull => Ok(buf.len()),
             GuestFile::Directory => panic!("Attempt to write to a directory as a guest file"),
             _ => unimplemented!(),
         }
@@ -608,7 +623,10 @@ impl Write for GuestFile {
             GuestFile::ResourceFile(file) => {
                 panic!("Attempt to flush a read-only file: {file:?}")
             }
-            GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Ok(()),
+            GuestFile::PipeRead(_)
+            | GuestFile::PipeWrite(_)
+            | GuestFile::Urandom
+            | GuestFile::DevNull => Ok(()),
             GuestFile::Directory => panic!("Attempt to flush a directory as a guest file"),
             _ => unimplemented!(),
         }
@@ -632,12 +650,35 @@ impl Seek for GuestFile {
                     "Attempt to seek a directory as a guest file",
                 ))
             }
-            GuestFile::PipeRead(_) | GuestFile::PipeWrite(_) => Err(std::io::Error::new(
+            GuestFile::PipeRead(_)
+            | GuestFile::PipeWrite(_)
+            | GuestFile::Urandom
+            | GuestFile::DevNull => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "attempt to seek a pipe",
+                "attempt to seek a non-seekable file",
             )),
             _ => unimplemented!(),
         }
+    }
+}
+
+fn fill_random_bytes(buf: &mut [u8]) {
+    #[cfg(unix)]
+    if let Ok(mut file) = File::open("/dev/urandom") {
+        if file.read_exact(buf).is_ok() {
+            return;
+        }
+    }
+    // Fallback PRNG seeded from `RandomState` if `/dev/urandom` is unavailable.
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut state = RandomState::new().build_hasher().finish() | 1;
+    for chunk in buf.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
     }
 }
 
