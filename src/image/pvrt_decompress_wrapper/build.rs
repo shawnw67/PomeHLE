@@ -11,13 +11,11 @@ fn rerun_if_changed(path: &Path) {
 
 fn main() {
     let package_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = package_root.join("../../..");
 
     cc::Build::new()
         .file(package_root.join("lib.cpp"))
         .cpp(true)
+        .opt_level(3)
         .compile("pvrt_decompress_wrapper");
     rerun_if_changed(&package_root.join("lib.cpp"));
-    rerun_if_changed(&workspace_root.join("vendor/PVRTDecompress/PVRTDecompress.cpp"));
-    rerun_if_changed(&workspace_root.join("vendor/PVRTDecompress/PVRTDecompress.h"));
 }
