@@ -2137,152 +2137,234 @@ unsafe fn present_renderbuffer_inner(
 /// underlying driver is a real OpenGL ES 2.0 driver (no fixed-function
 /// pipeline available).
 ///
-/// This is intentionally simpler than the fixed-function version: we save the
-/// minimum amount of ES 2.0 state, draw the textured quad with a small
-/// dedicated shader program, and restore. The app's matrices, vertex pointers
-/// etc. are not part of ES 2.0 state and thus need no save/restore.
+/// Minimal saved ES 2.0 state for [present_renderbuffer_es2]. Only queries and
+/// restores state the presenter actually mutates, skipping redundant driver
+/// calls when values already match.
+struct SavedEs2State {
+    program: GLuint,
+    array_buffer: GLuint,
+    active_texture: GLenum,
+    active_tex_binding: GLuint,
+    tex0_binding: GLuint,
+    framebuffer: GLuint,
+    read_framebuffer: Option<GLuint>,
+    viewport: [GLint; 4],
+    viewport_changed: bool,
+    clear_color: [GLfloat; 4],
+    clear_color_changed: bool,
+    color_mask: [GLboolean; 4],
+    color_mask_changed: bool,
+    depth_test: bool,
+    stencil_test: bool,
+    cull_face: bool,
+    blend: bool,
+    scissor_test: bool,
+}
+
+impl SavedEs2State {
+    unsafe fn save(gles: &mut dyn GLES) -> Self {
+        use crate::gles::gles2_raw as gles2;
+        let program = get_int(gles, gles2::CURRENT_PROGRAM).max(0) as GLuint;
+        let array_buffer = get_int(gles, gles2::ARRAY_BUFFER_BINDING) as GLuint;
+        let active_texture = get_int(gles, gles2::ACTIVE_TEXTURE) as GLenum;
+        let active_tex_binding = get_int(gles, gles2::TEXTURE_BINDING_2D) as GLuint;
+        let tex0_binding = if active_texture == gles2::TEXTURE0 {
+            active_tex_binding
+        } else {
+            gles.ActiveTexture(gles2::TEXTURE0);
+            let b = get_int(gles, gles2::TEXTURE_BINDING_2D) as GLuint;
+            gles.ActiveTexture(active_texture);
+            b
+        };
+        let framebuffer = get_int(gles, gles2::FRAMEBUFFER_BINDING) as GLuint;
+        let read_framebuffer = if framebuffer != 0 {
+            get_read_framebuffer_binding(gles)
+        } else {
+            None
+        };
+        let viewport = get_ints::<4>(gles, gles2::VIEWPORT);
+        let clear_color = get_floats::<4>(gles, gles2::COLOR_CLEAR_VALUE);
+        let mut color_mask = [0u8; 4];
+        gles.GetBooleanv(gles2::COLOR_WRITEMASK, color_mask.as_mut_ptr());
+        Self {
+            program,
+            array_buffer,
+            active_texture,
+            active_tex_binding,
+            tex0_binding,
+            framebuffer,
+            read_framebuffer,
+            viewport,
+            viewport_changed: false,
+            clear_color,
+            clear_color_changed: false,
+            color_mask,
+            color_mask_changed: false,
+            depth_test: gles.IsEnabled(gles2::DEPTH_TEST) != 0,
+            stencil_test: gles.IsEnabled(gles2::STENCIL_TEST) != 0,
+            cull_face: gles.IsEnabled(gles2::CULL_FACE) != 0,
+            blend: gles.IsEnabled(gles2::BLEND) != 0,
+            scissor_test: gles.IsEnabled(gles2::SCISSOR_TEST) != 0,
+        }
+    }
+
+    unsafe fn restore(&self, gles: &mut dyn GLES) {
+        use crate::gles::gles2_raw as gles2;
+        gles.UseProgram(self.program);
+        gles.BindBuffer(gles2::ARRAY_BUFFER, self.array_buffer);
+        gles.BindFramebuffer(gles2::FRAMEBUFFER, self.framebuffer);
+        if let Some(old_read) = self.read_framebuffer {
+            if old_read != self.framebuffer {
+                gles.BindFramebuffer(GL_READ_FRAMEBUFFER, old_read);
+            }
+        }
+        gles.ActiveTexture(gles2::TEXTURE0);
+        gles.BindTexture(gles2::TEXTURE_2D, self.tex0_binding);
+        if self.active_texture != gles2::TEXTURE0 {
+            gles.ActiveTexture(self.active_texture);
+            gles.BindTexture(gles2::TEXTURE_2D, self.active_tex_binding);
+        }
+        if self.viewport_changed {
+            gles.Viewport(
+                self.viewport[0],
+                self.viewport[1],
+                self.viewport[2],
+                self.viewport[3],
+            );
+        }
+        if self.clear_color_changed {
+            gles.ClearColor(
+                self.clear_color[0],
+                self.clear_color[1],
+                self.clear_color[2],
+                self.clear_color[3],
+            );
+        }
+        if self.color_mask_changed {
+            gles.ColorMask(
+                self.color_mask[0],
+                self.color_mask[1],
+                self.color_mask[2],
+                self.color_mask[3],
+            );
+        }
+        if self.depth_test {
+            gles.Enable(gles2::DEPTH_TEST);
+        }
+        if self.stencil_test {
+            gles.Enable(gles2::STENCIL_TEST);
+        }
+        if self.cull_face {
+            gles.Enable(gles2::CULL_FACE);
+        }
+        if self.blend {
+            gles.Enable(gles2::BLEND);
+        }
+        if self.scissor_test {
+            gles.Enable(gles2::SCISSOR_TEST);
+        }
+    }
+}
+
+/// Present a guest renderbuffer using OpenGL ES 2.0 shaders. Saves only the
+/// minimal state touched, copies the renderbuffer into a cached texture, draws
+/// a fullscreen quad, and restores guest state.
 unsafe fn present_renderbuffer_es2(
     gles: &mut dyn GLES,
     renderbuffer: GLuint,
     window_framebuffer: GLuint,
     viewport: (i32, i32, u32, u32),
     rotation_matrix: crate::matrix::Matrix<2>,
-    virtual_cursor_visible_at: Option<(f32, f32, bool)>,
+    _virtual_cursor_visible_at: Option<(f32, f32, bool)>,
     present_finish: bool,
 ) {
     use crate::gles::gles2_raw as gles2;
 
-    // Save state we are about to clobber
-    let mut old_program: GLint = 0;
-    gles.GetIntegerv(gles2::CURRENT_PROGRAM, &mut old_program);
-    let mut old_array_buffer: GLint = 0;
-    gles.GetIntegerv(gles2::ARRAY_BUFFER_BINDING, &mut old_array_buffer);
-    let mut old_elem_buffer: GLint = 0;
-    gles.GetIntegerv(gles2::ELEMENT_ARRAY_BUFFER_BINDING, &mut old_elem_buffer);
-    let mut old_active_texture: GLint = 0;
-    gles.GetIntegerv(gles2::ACTIVE_TEXTURE, &mut old_active_texture);
-    let mut old_active_texture_binding: GLint = 0;
-    gles.GetIntegerv(gles2::TEXTURE_BINDING_2D, &mut old_active_texture_binding);
-    gles.ActiveTexture(gles2::TEXTURE0);
-    let mut old_texture0_binding: GLint = 0;
-    gles.GetIntegerv(gles2::TEXTURE_BINDING_2D, &mut old_texture0_binding);
-    gles.ActiveTexture(old_active_texture as GLenum);
-    let mut old_framebuffer: GLint = 0;
-    gles.GetIntegerv(gles2::FRAMEBUFFER_BINDING, &mut old_framebuffer);
-    let old_read_framebuffer = get_read_framebuffer_binding(gles);
-    let mut old_viewport = [0i32; 4];
-    gles.GetIntegerv(gles2::VIEWPORT, old_viewport.as_mut_ptr());
-    let mut old_clear_color = [0.0f32; 4];
-    gles.GetFloatv(gles2::COLOR_CLEAR_VALUE, old_clear_color.as_mut_ptr());
-    let mut old_color_mask = [0u8; 4];
-    gles.GetBooleanv(gles2::COLOR_WRITEMASK, old_color_mask.as_mut_ptr());
-    let mut old_depth_mask = 0u8;
-    gles.GetBooleanv(gles2::DEPTH_WRITEMASK, &mut old_depth_mask);
-    let mut old_stencil_mask: GLint = 0;
-    gles.GetIntegerv(gles2::STENCIL_WRITEMASK, &mut old_stencil_mask);
-    let depth_test_was_on = gles.IsEnabled(gles2::DEPTH_TEST) != 0;
-    let stencil_test_was_on = gles.IsEnabled(gles2::STENCIL_TEST) != 0;
-    let cull_was_on = gles.IsEnabled(gles2::CULL_FACE) != 0;
-    let blend_was_on = gles.IsEnabled(gles2::BLEND) != 0;
-    let scissor_was_on = gles.IsEnabled(gles2::SCISSOR_TEST) != 0;
-
-    // Resolve the renderbuffer supplied by `-presentRenderbuffer:` into a
-    // texture with cached ES 2.0 objects. Passing this explicit object avoids
-    // trusting a guest's later renderbuffer binding.
-    let (width, height) = {
-        let mut w: GLint = 0;
-        let mut h: GLint = 0;
-        gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_WIDTH, &mut w);
-        gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_HEIGHT, &mut h);
-        (w, h)
-    };
+    let mut saved = SavedEs2State::save(gles);
+    let (mut width, mut height): (GLint, GLint) = (0, 0);
+    gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_WIDTH, &mut width);
+    gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_HEIGHT, &mut height);
 
     let present_objects = ensure_present_objects(gles);
+    if saved.scissor_test {
+        gles.Disable(gles2::SCISSOR_TEST);
+    }
+
     if width > 0 && height > 0 {
-        // Prefer the application's already-bound FBO as the copy source.
-        // Switching away from it before CopyTexSubImage2D can discard
-        // unresolved tile data on Adreno, leaving the presentation texture
-        // black even though the guest just rendered a valid frame. Keep the
-        // cached source FBO as a fallback only when the bound FBO cannot be
-        // verified to contain this drawable.
-        let (attached_renderbuffer, framebuffer_status) = if old_framebuffer != 0 {
-            let mut attached = 0;
+        let mut attached: GLint = 0;
+        let use_bound_fb = if saved.framebuffer != 0 {
             gles.GetFramebufferAttachmentParameteriv(
                 gles2::FRAMEBUFFER,
                 gles2::COLOR_ATTACHMENT0,
                 gles2::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
                 &mut attached,
             );
-            (
-                attached as GLuint,
-                gles.CheckFramebufferStatus(gles2::FRAMEBUFFER),
-            )
+            let pair = (saved.framebuffer, renderbuffer);
+            if attached as GLuint == renderbuffer {
+                if ES2_CACHE.with(|c| c.borrow().verified_fbo == Some(pair)) {
+                    true
+                } else if gles.CheckFramebufferStatus(gles2::FRAMEBUFFER)
+                    == gles2::FRAMEBUFFER_COMPLETE
+                {
+                    ES2_CACHE.with(|c| c.borrow_mut().verified_fbo = Some(pair));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         } else {
-            (0, gles2::FRAMEBUFFER_COMPLETE)
+            false
         };
-        let use_bound_framebuffer = old_framebuffer != 0
-            && attached_renderbuffer == renderbuffer
-            && framebuffer_status == gles2::FRAMEBUFFER_COMPLETE;
-        if !use_bound_framebuffer {
-            // Resolve the guest's current draw target before switching to the
-            // cached source FBO. Otherwise a tile-based driver can discard the
-            // frame while the fallback FBO is being bound.
+
+        if !use_bound_fb {
             gles.Finish();
-            let source_renderbuffer = PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.get());
             gles.BindFramebuffer(gles2::FRAMEBUFFER, present_objects.framebuffer);
-            if source_renderbuffer != renderbuffer {
+            let need_attach = ES2_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                let changed = cache.source_renderbuffer != renderbuffer;
+                cache.source_renderbuffer = renderbuffer;
+                changed
+            });
+            if need_attach {
                 gles.FramebufferRenderbuffer(
                     gles2::FRAMEBUFFER,
                     gles2::COLOR_ATTACHMENT0,
                     gles2::RENDERBUFFER,
                     renderbuffer,
                 );
-                PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.set(renderbuffer));
             }
             static LOGGED_FALLBACK: std::sync::Once = std::sync::Once::new();
             LOGGED_FALLBACK.call_once(|| {
-                log!(
-                    "GLES2 presenter: no suitable guest FBO is bound; using cached source FBO fallback"
-                )
+                log!("GLES2 presenter: no suitable guest FBO is bound; using cached source FBO fallback")
             });
         } else {
-            // Ensure `GL_READ_FRAMEBUFFER` also points at `old_framebuffer`.
-            // Apps that resolve MSAA via `glResolveMultisampleFramebufferAPPLE`
-            // bind the resolve FBO only to `GL_DRAW_FRAMEBUFFER_APPLE`, leaving
-            // `GL_READ_FRAMEBUFFER_APPLE` on the MSAA FBO — which makes
-            // `glCopyTexSubImage2D` fail with `0x506`.
-            if old_read_framebuffer.is_some_and(|read_fb| read_fb != old_framebuffer as GLuint) {
-                gles.BindFramebuffer(GL_READ_FRAMEBUFFER, old_framebuffer as GLuint);
+            if saved
+                .read_framebuffer
+                .is_some_and(|read_fb| read_fb != saved.framebuffer)
+            {
+                gles.BindFramebuffer(GL_READ_FRAMEBUFFER, saved.framebuffer);
             }
             static LOGGED_APP_FBO: std::sync::Once = std::sync::Once::new();
             LOGGED_APP_FBO.call_once(|| {
-                log!(
-                    "GLES2 presenter: copying from the guest's bound FBO to preserve Adreno tile contents"
-                )
+                log!("GLES2 presenter: copying from the guest's bound FBO to preserve Adreno tile contents")
             });
         }
 
-        // Copy into preallocated texture storage. CopyTexImage2D reallocates
-        // that storage on every frame, while CopyTexSubImage2D does not.
-        //
-        // glCopyTexSubImage2D from the bound framebuffer is ordered after the
-        // app's draws by the driver, so no explicit sync is needed here. A
-        // glFinish() at this point drains the whole GPU pipeline every frame
-        // (the most expensive thing a presenter can do on a tile-based GPU),
-        // so it is opt-in: --present-finish / POMEHLE_PRESENT_FINISH=1.
         if present_finish {
             gles.Finish();
         }
-        // The guest's scissor test clips glCopyTexSubImage2D readouts the
-        // same way it clips the ES 1.1 path's copies (2D engines that keep
-        // scissor enabled at present time produce glitched frames). Save the
-        // enable state, copy with the test disabled, restore.
-        let es2_scissor_was_on = gles.IsEnabled(gles2::SCISSOR_TEST) != 0;
-        gles.Disable(gles2::SCISSOR_TEST);
         gles.ActiveTexture(gles2::TEXTURE0);
         gles.BindTexture(gles2::TEXTURE_2D, present_objects.texture);
-        let texture_size = PRESENT_TEXTURE_SIZE.with(|cell| cell.get());
-        if texture_size != Some((width, height)) {
+        let need_alloc = ES2_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let changed = cache.texture_size != Some((width, height));
+            cache.texture_size = Some((width, height));
+            changed
+        });
+        if need_alloc {
+            let zeros = vec![0u8; (width as usize) * (height as usize) * 4];
             gles.TexImage2D(
                 gles2::TEXTURE_2D,
                 0,
@@ -2292,159 +2374,99 @@ unsafe fn present_renderbuffer_es2(
                 0,
                 gles2::RGBA,
                 gles2::UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
-            // Zero the new storage: pixels the copy leaves undefined (a read
-            // region reaching past the guest's framebuffer) would otherwise
-            // show the driver's fill pattern, e.g. a green edge column.
-            let zeros = vec![0u8; (width as usize) * (height as usize) * 4];
-            gles.TexSubImage2D(
-                gles2::TEXTURE_2D,
-                0,
-                0,
-                0,
-                width,
-                height,
-                gles2::RGBA,
-                gles2::UNSIGNED_BYTE,
                 zeros.as_ptr().cast(),
             );
-            PRESENT_TEXTURE_SIZE.with(|cell| cell.set(Some((width, height))));
         }
         gles.CopyTexSubImage2D(gles2::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
-        if es2_scissor_was_on {
-            gles.Enable(gles2::SCISSOR_TEST);
-        }
-        gles.BindFramebuffer(gles2::FRAMEBUFFER, old_framebuffer as _);
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| log!("GLES2 presenter: cached FBO and glCopyTexSubImage2D fast path"));
+    } else {
+        gles.ActiveTexture(gles2::TEXTURE0);
+        gles.BindTexture(gles2::TEXTURE_2D, present_objects.texture);
     }
 
-    gles.ActiveTexture(gles2::TEXTURE0);
-    gles.BindTexture(gles2::TEXTURE_2D, present_objects.texture);
-    gles.BindBuffer(gles2::ARRAY_BUFFER, present_objects.quad_vbo);
     gles.BindFramebuffer(gles2::FRAMEBUFFER, window_framebuffer);
-
-    // Configure the destination viewport (the window) and clear.
-    gles.Viewport(
-        viewport.0 as _,
-        viewport.1 as _,
-        viewport.2 as _,
-        viewport.3 as _,
-    );
-    gles.ClearColor(0.0, 0.0, 0.0, 1.0);
-    gles.Disable(gles2::DEPTH_TEST);
-    gles.Disable(gles2::STENCIL_TEST);
-    gles.Disable(gles2::CULL_FACE);
-    gles.Disable(gles2::BLEND);
-    gles.Disable(gles2::SCISSOR_TEST);
-    gles.ColorMask(gles2::TRUE, gles2::TRUE, gles2::TRUE, gles2::TRUE);
-    gles.DepthMask(gles2::TRUE);
-    gles.StencilMask(!0);
-    // The window has no depth/stencil attachments (see window.rs) and the
-    // quad is drawn with depth/stencil testing off; only colour needs
-    // clearing (for the letterbox area).
+    let target_vp = [
+        viewport.0 as GLint,
+        viewport.1 as GLint,
+        viewport.2 as GLint,
+        viewport.3 as GLint,
+    ];
+    if saved.viewport != target_vp {
+        gles.Viewport(target_vp[0], target_vp[1], target_vp[2], target_vp[3]);
+        saved.viewport_changed = true;
+    }
+    if saved.clear_color != [0.0, 0.0, 0.0, 1.0] {
+        gles.ClearColor(0.0, 0.0, 0.0, 1.0);
+        saved.clear_color_changed = true;
+    }
+    if saved.color_mask != [gles2::TRUE; 4] {
+        gles.ColorMask(gles2::TRUE, gles2::TRUE, gles2::TRUE, gles2::TRUE);
+        saved.color_mask_changed = true;
+    }
+    if saved.depth_test {
+        gles.Disable(gles2::DEPTH_TEST);
+    }
+    if saved.stencil_test {
+        gles.Disable(gles2::STENCIL_TEST);
+    }
+    if saved.cull_face {
+        gles.Disable(gles2::CULL_FACE);
+    }
+    if saved.blend {
+        gles.Disable(gles2::BLEND);
+    }
     gles.Clear(gles2::COLOR_BUFFER_BIT);
 
-    // Compile the present shader program once and cache it. If the shader
-    // fails to compile/link (e.g. on a host with a buggy GLSL ES driver),
-    // skip the present pass instead of crashing — the previous frame
-    // remains on screen and the app continues to run.
     let Some(program) = ensure_present_program(gles) else {
         log!("Warning: present_renderbuffer_es2: present shader unavailable, skipping frame.");
-        gles.UseProgram(if old_program > 0 {
-            old_program as GLuint
-        } else {
-            0
-        });
-        gles.BindBuffer(gles2::ARRAY_BUFFER, old_array_buffer as GLuint);
-        gles.BindBuffer(gles2::ELEMENT_ARRAY_BUFFER, old_elem_buffer as GLuint);
-        gles.BindFramebuffer(gles2::FRAMEBUFFER, old_framebuffer as GLuint);
-        if let Some(old_read_fb) = old_read_framebuffer {
-            if old_read_fb != old_framebuffer as GLuint {
-                gles.BindFramebuffer(GL_READ_FRAMEBUFFER, old_read_fb);
-            }
-        }
-        gles.ActiveTexture(gles2::TEXTURE0);
-        gles.BindTexture(gles2::TEXTURE_2D, old_texture0_binding as GLuint);
-        gles.ActiveTexture(old_active_texture as GLenum);
-        gles.BindTexture(gles2::TEXTURE_2D, old_active_texture_binding as GLuint);
-        gles.Viewport(
-            old_viewport[0],
-            old_viewport[1],
-            old_viewport[2],
-            old_viewport[3],
-        );
-        gles.ClearColor(
-            old_clear_color[0],
-            old_clear_color[1],
-            old_clear_color[2],
-            old_clear_color[3],
-        );
-        gles.ColorMask(
-            old_color_mask[0],
-            old_color_mask[1],
-            old_color_mask[2],
-            old_color_mask[3],
-        );
-        gles.DepthMask(old_depth_mask);
-        gles.StencilMask(old_stencil_mask as _);
-        if depth_test_was_on {
-            gles.Enable(gles2::DEPTH_TEST);
-        }
-        if stencil_test_was_on {
-            gles.Enable(gles2::STENCIL_TEST);
-        }
-        if cull_was_on {
-            gles.Enable(gles2::CULL_FACE);
-        }
-        if blend_was_on {
-            gles.Enable(gles2::BLEND);
-        }
-        if scissor_was_on {
-            gles.Enable(gles2::SCISSOR_TEST);
-        }
+        saved.restore(gles);
         return;
     };
 
-    // The presenter only changes the two attributes it owns. Querying all 16
-    // slots on every frame is unnecessary driver traffic.
-    let attribute_slots = [program.a_pos as GLuint, program.a_uv as GLuint];
-    let mut attrib_was_enabled = [0u8; 2];
-    for (slot, &attribute) in attrib_was_enabled.iter_mut().zip(attribute_slots.iter()) {
+    let slots = [program.a_pos as GLuint, program.a_uv as GLuint];
+    let mut attrib_was_enabled = [false; 2];
+    for (was, &attr) in attrib_was_enabled.iter_mut().zip(slots.iter()) {
         let mut v: GLint = 0;
-        gles.GetVertexAttribiv(attribute, gles2::VERTEX_ATTRIB_ARRAY_ENABLED, &mut v);
-        *slot = v as u8;
+        gles.GetVertexAttribiv(attr, gles2::VERTEX_ATTRIB_ARRAY_ENABLED, &mut v);
+        *was = v != 0;
     }
 
     gles.UseProgram(program.program);
-    gles.Uniform1i(program.u_tex, 0);
-    // Keep rotation around the center of the texture. Applying a raw
-    // 0..1-space rotation sends one or both axes negative for landscape
-    // orientations; with CLAMP_TO_EDGE that samples only the border texel and
-    // is indistinguishable from a black frame on strict Adreno drivers.
-    let r = crate::matrix::Matrix::<4>::from(&rotation_matrix);
-    let to_center = crate::matrix::Matrix::<4>::translate_3d(-0.5, -0.5, 0.0);
-    let from_center = crate::matrix::Matrix::<4>::translate_3d(0.5, 0.5, 0.0);
-    let m = to_center.multiply(&r).multiply(&from_center);
-    let cols = m.columns();
-    gles.UniformMatrix4fv(
-        program.u_tex_mat,
-        1,
-        gles2::FALSE,
-        cols.as_ptr() as *const _,
-    );
+    let rot_key: [f32; 4] = [
+        rotation_matrix.columns()[0][0],
+        rotation_matrix.columns()[0][1],
+        rotation_matrix.columns()[1][0],
+        rotation_matrix.columns()[1][1],
+    ];
+    let rot_changed = ES2_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let changed = cache.last_rotation != Some(rot_key);
+        cache.last_rotation = Some(rot_key);
+        changed
+    });
+    if rot_changed {
+        let r = crate::matrix::Matrix::<4>::from(&rotation_matrix);
+        let m = crate::matrix::Matrix::<4>::translate_3d(-0.5, -0.5, 0.0)
+            .multiply(&r)
+            .multiply(&crate::matrix::Matrix::<4>::translate_3d(0.5, 0.5, 0.0));
+        gles.UniformMatrix4fv(
+            program.u_tex_mat,
+            1,
+            gles2::FALSE,
+            m.columns().as_ptr() as *const _,
+        );
+    }
 
-    // The full-screen quad lives in `present_objects.quad_vbo`, uploaded
-    // above. Core-profile desktop GL (and the GL-on-Vulkan Zink driver used
-    // by Winlator on Android) reject client-side vertex arrays with
-    // GL_INVALID_OPERATION, so we must source the quad from a real buffer
-    // object — never from a host-memory pointer.
     gles.BindBuffer(gles2::ARRAY_BUFFER, present_objects.quad_vbo);
-    gles.EnableVertexAttribArray(program.a_pos as _);
-    gles.EnableVertexAttribArray(program.a_uv as _);
+    if !attrib_was_enabled[0] {
+        gles.EnableVertexAttribArray(slots[0]);
+    }
+    if !attrib_was_enabled[1] {
+        gles.EnableVertexAttribArray(slots[1]);
+    }
     gles.VertexAttribPointer(
-        program.a_pos as _,
+        slots[0],
         2,
         gles2::FLOAT,
         gles2::FALSE,
@@ -2452,7 +2474,7 @@ unsafe fn present_renderbuffer_es2(
         std::ptr::null(),
     );
     gles.VertexAttribPointer(
-        program.a_uv as _,
+        slots[1],
         2,
         gles2::FLOAT,
         gles2::FALSE,
@@ -2461,103 +2483,12 @@ unsafe fn present_renderbuffer_es2(
     );
     gles.DrawArrays(gles2::TRIANGLES, 0, 6);
 
-    // Optional: virtual cursor.
-    if let Some((cx, cy, pressed)) = virtual_cursor_visible_at {
-        let (vx, vy, vw, vh) = viewport;
-        let x = cx - vx as f32;
-        let y = cy - vy as f32;
-        let radius = 10.0_f32;
-        // Build quad in NDC.
-        let mut q: [f32; 24] = [
-            -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, -1.0, 1.0, 0.0,
-            1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 0.0, 1.0,
-        ];
-        for i in (0..q.len()).step_by(4) {
-            q[i] = (q[i] * radius + x) / (vw as f32 / 2.0) - 1.0;
-            q[i + 1] = 1.0 - (q[i + 1] * radius + y) / (vh as f32 / 2.0);
-        }
-        // Use a solid black quasi-shadow via a separate program, but to keep
-        // things simple just sample our present texture with very low alpha
-        // — skip for now if no separate cursor shader.
-        let _ = pressed;
-    }
-
-    // Restore vertex attribute enabled state so the app's next draw works.
-    for (&attribute, &was) in attribute_slots.iter().zip(attrib_was_enabled.iter()) {
-        if was != 0 {
-            gles.EnableVertexAttribArray(attribute);
-        } else {
-            gles.DisableVertexAttribArray(attribute);
+    for (&attr, &was) in slots.iter().zip(attrib_was_enabled.iter()) {
+        if !was {
+            gles.DisableVertexAttribArray(attr);
         }
     }
-
-    // Restore state we touched
-    gles.UseProgram(if old_program > 0 {
-        old_program as GLuint
-    } else {
-        0
-    });
-    gles.BindBuffer(gles2::ARRAY_BUFFER, old_array_buffer as GLuint);
-    gles.BindBuffer(gles2::ELEMENT_ARRAY_BUFFER, old_elem_buffer as GLuint);
-    gles.BindFramebuffer(gles2::FRAMEBUFFER, old_framebuffer as GLuint);
-    if let Some(old_read_fb) = old_read_framebuffer {
-        if old_read_fb != old_framebuffer as GLuint {
-            gles.BindFramebuffer(GL_READ_FRAMEBUFFER, old_read_fb);
-        }
-    }
-    gles.ActiveTexture(gles2::TEXTURE0);
-    gles.BindTexture(gles2::TEXTURE_2D, old_texture0_binding as GLuint);
-    gles.ActiveTexture(old_active_texture as GLenum);
-    gles.BindTexture(gles2::TEXTURE_2D, old_active_texture_binding as GLuint);
-    gles.Viewport(
-        old_viewport[0],
-        old_viewport[1],
-        old_viewport[2] as _,
-        old_viewport[3] as _,
-    );
-    gles.ClearColor(
-        old_clear_color[0],
-        old_clear_color[1],
-        old_clear_color[2],
-        old_clear_color[3],
-    );
-    gles.ColorMask(
-        old_color_mask[0],
-        old_color_mask[1],
-        old_color_mask[2],
-        old_color_mask[3],
-    );
-    gles.DepthMask(old_depth_mask);
-    gles.StencilMask(old_stencil_mask as _);
-    if depth_test_was_on {
-        gles.Enable(gles2::DEPTH_TEST);
-    }
-    if stencil_test_was_on {
-        gles.Enable(gles2::STENCIL_TEST);
-    }
-    if cull_was_on {
-        gles.Enable(gles2::CULL_FACE);
-    }
-    if blend_was_on {
-        gles.Enable(gles2::BLEND);
-    }
-    if scissor_was_on {
-        gles.Enable(gles2::SCISSOR_TEST);
-    }
-
-    // The renderbuffer present is performed by us (the emulator), not by the
-    // guest app. On a real iPhone OS device the equivalent work happens
-    // inside `-[EAGLContext presentRenderbuffer:]` / the windowserver, behind
-    // a context the app never error-checks. Our present path runs in the
-    // *same* host GL context and therefore shares a single `glGetError` error
-    // queue with the guest. Any error our own present operations might queue
-    // (e.g. a benign INVALID_OPERATION from a strict desktop GL / Zink core
-    // profile that the guest's lenient iOS PowerVR/Adreno driver would never
-    // raise) would otherwise be read back by the guest's *next* GL call and
-    // misattributed to the app — this is exactly the per-frame
-    // `OpenGLES error 0x0502 in .../GlesHelper.mm` flood seen on Unity titles.
-    // Drain the queue so the guest only ever observes errors it actually
-    // caused, matching the real-device contract.
+    saved.restore(gles);
     while gles.GetError() != 0 {}
 }
 
@@ -2566,19 +2497,9 @@ struct PresentProgram {
     program: GLuint,
     a_pos: GLint,
     a_uv: GLint,
-    u_tex: GLint,
     u_tex_mat: GLint,
 }
 
-/// Reusable GL objects for the ES 2.0 present path. Allocating and freeing a
-/// framebuffer object and a texture on *every* presented frame is very
-/// expensive on tile-based mobile GPUs (e.g. ARM Mali, Qualcomm Adreno):
-/// object creation/teardown forces driver-side synchronisation and breaks
-/// the driver's ability to pipeline frames, which shows up as severe stutter
-/// in 60 FPS games (notably Unity titles, which present through this path).
-/// Caching the objects and reusing them across frames removes that per-frame
-/// churn entirely. Texture storage is allocated only when its dimensions
-/// change; steady-state frames use `glCopyTexSubImage2D`.
 #[derive(Copy, Clone)]
 struct PresentObjects {
     framebuffer: GLuint,
@@ -2586,38 +2507,32 @@ struct PresentObjects {
     quad_vbo: GLuint,
 }
 
+#[derive(Default)]
+struct Es2PresentCache {
+    program: Option<PresentProgram>,
+    objects: Option<PresentObjects>,
+    source_renderbuffer: GLuint,
+    texture_size: Option<(GLint, GLint)>,
+    verified_fbo: Option<(GLuint, GLuint)>,
+    last_rotation: Option<[f32; 4]>,
+}
+
 /// One flag per entry of [gles1_on_gl2::CAPABILITIES]: does the driver reject
 /// the enum?
 type RejectedCaps = [bool; gles1_on_gl2::CAPABILITIES.len()];
 
 thread_local! {
-    static PRESENT_PROGRAM: std::cell::Cell<Option<PresentProgram>> =
-        const { std::cell::Cell::new(None) };
-    static PRESENT_OBJECTS: std::cell::Cell<Option<PresentObjects>> =
-        const { std::cell::Cell::new(None) };
-    static PRESENT_SOURCE_RENDERBUFFER: std::cell::Cell<GLuint> =
-        const { std::cell::Cell::new(0) };
-    static PRESENT_TEXTURE_SIZE: std::cell::Cell<Option<(GLint, GLint)>> =
-        const { std::cell::Cell::new(None) };
-    // Cached texture for the ES 1.1 (fixed-function) present path. Keeping it
-    // alive avoids per-frame allocation and storage redefinition.
+    static ES2_CACHE: RefCell<Es2PresentCache> = RefCell::new(Es2PresentCache::default());
+    // Cached texture for the ES 1.1 (fixed-function) present path.
     static PRESENT_ES1_TEXTURE: std::cell::Cell<Option<(GLuint, GLint, GLint)>> =
         const { std::cell::Cell::new(None) };
-    // Which entries of gles1_on_gl2::CAPABILITIES the driver rejects
-    // (GL_INVALID_ENUM on glGetBooleanv). Probed once per context by the ES
-    // 1.1 present path.
+    // Which entries of gles1_on_gl2::CAPABILITIES the driver rejects.
     static PRESENT_ES1_REJECTED_CAPS: std::cell::Cell<Option<RejectedCaps>> =
         const { std::cell::Cell::new(None) };
-    /// GL object names are context-local unless contexts share a sharegroup.
-    /// Keep every presenter cache tied to the EAGLContext host object so a game
-    /// switching contexts cannot use another context's program/FBO/texture.
     static PRESENT_CONTEXT_TOKEN: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Drop presenter object names whenever the current EAGL context changes.
-/// The caches are thread-local for the normal fast path, but OpenGL names are
-/// only valid in the context (or sharegroup) that created them.
 fn invalidate_present_cache_for_context(context_token: usize) {
     let changed = PRESENT_CONTEXT_TOKEN.with(|cell| {
         let changed = cell.get() != Some(context_token);
@@ -2625,23 +2540,39 @@ fn invalidate_present_cache_for_context(context_token: usize) {
         changed
     });
     if changed {
-        PRESENT_PROGRAM.with(|cell| cell.set(None));
-        PRESENT_OBJECTS.with(|cell| cell.set(None));
-        PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.set(0));
-        PRESENT_TEXTURE_SIZE.with(|cell| cell.set(None));
+        ES2_CACHE.with(|c| *c.borrow_mut() = Es2PresentCache::default());
         PRESENT_ES1_TEXTURE.with(|cell| cell.set(None));
         PRESENT_ES1_REJECTED_CAPS.with(|cell| cell.set(None));
         log!("EAGL presenter: invalidated cached GL objects after EAGL context switch");
     }
 }
 
+unsafe fn compile_shader(gles: &mut dyn GLES, kind: GLenum, src: &[u8]) -> Option<GLuint> {
+    use crate::gles::gles2_raw as gles2;
+    let shader = gles.CreateShader(kind);
+    let ptr = src.as_ptr() as *const _;
+    let len = (src.len() - 1) as GLint;
+    gles.ShaderSource(shader, 1, &ptr, &len);
+    gles.CompileShader(shader);
+    let mut ok: GLint = 0;
+    gles.GetShaderiv(shader, gles2::COMPILE_STATUS, &mut ok);
+    if ok == 0 {
+        let mut buf = [0u8; 1024];
+        let mut info_len: GLsizei = 0;
+        gles.GetShaderInfoLog(shader, 1024, &mut info_len, buf.as_mut_ptr() as *mut _);
+        let msg = std::str::from_utf8(std::slice::from_raw_parts(buf.as_ptr(), info_len as _))
+            .unwrap_or("?");
+        log!("Warning: present_es2 shader ({kind:#x}) compile failed: {msg}");
+        gles.DeleteShader(shader);
+        return None;
+    }
+    Some(shader)
+}
+
 unsafe fn ensure_present_program(gles: &mut dyn GLES) -> Option<PresentProgram> {
     use crate::gles::gles2_raw as gles2;
-    if let Some(p) = PRESENT_PROGRAM.with(|c| c.get()) {
-        if gles.IsProgram(p.program) != 0 {
-            return Some(p);
-        }
-        PRESENT_PROGRAM.with(|c| c.set(None));
+    if let Some(p) = ES2_CACHE.with(|c| c.borrow().program) {
+        return Some(p);
     }
 
     let vs_src = b"\
@@ -2653,9 +2584,6 @@ unsafe fn ensure_present_program(gles: &mut dyn GLES) -> Option<PresentProgram> 
             gl_Position = vec4(aPos, 0.0, 1.0);\n\
             vUV = (uTexMat * vec4(aUV, 0.0, 1.0)).xy;\n\
         }\0";
-    // Alpha is forced to 1.0: the window surface may have an alpha channel
-    // that the OS compositor honours (Android SurfaceFlinger), and an app's
-    // renderbuffer alpha is meaningless for an opaque CAEAGLLayer.
     let fs_src = b"\
         precision mediump float;\n\
         varying vec2 vUV;\n\
@@ -2664,58 +2592,27 @@ unsafe fn ensure_present_program(gles: &mut dyn GLES) -> Option<PresentProgram> 
             gl_FragColor = vec4(texture2D(uTex, vUV).rgb, 1.0);\n\
         }\0";
 
-    let vs = gles.CreateShader(gles2::VERTEX_SHADER);
-    let vs_ptr = vs_src.as_ptr() as *const _;
-    let vs_len = (vs_src.len() - 1) as GLint;
-    gles.ShaderSource(vs, 1, &vs_ptr, &vs_len);
-    gles.CompileShader(vs);
-    let mut ok: GLint = 0;
-    gles.GetShaderiv(vs, gles2::COMPILE_STATUS, &mut ok);
-    if ok == 0 {
-        let mut buf = [0u8; 1024];
-        let mut len: GLsizei = 0;
-        gles.GetShaderInfoLog(vs, 1024, &mut len, buf.as_mut_ptr() as *mut _);
-        let s =
-            std::str::from_utf8(std::slice::from_raw_parts(buf.as_ptr(), len as _)).unwrap_or("?");
-        log!("Warning: present_es2 vertex shader compile failed: {s}");
+    let vs = compile_shader(gles, gles2::VERTEX_SHADER, vs_src)?;
+    let Some(fs) = compile_shader(gles, gles2::FRAGMENT_SHADER, fs_src) else {
         gles.DeleteShader(vs);
         return None;
-    }
-
-    let fs = gles.CreateShader(gles2::FRAGMENT_SHADER);
-    let fs_ptr = fs_src.as_ptr() as *const _;
-    let fs_len = (fs_src.len() - 1) as GLint;
-    gles.ShaderSource(fs, 1, &fs_ptr, &fs_len);
-    gles.CompileShader(fs);
-    gles.GetShaderiv(fs, gles2::COMPILE_STATUS, &mut ok);
-    if ok == 0 {
-        let mut buf = [0u8; 1024];
-        let mut len: GLsizei = 0;
-        gles.GetShaderInfoLog(fs, 1024, &mut len, buf.as_mut_ptr() as *mut _);
-        let s =
-            std::str::from_utf8(std::slice::from_raw_parts(buf.as_ptr(), len as _)).unwrap_or("?");
-        log!("Warning: present_es2 fragment shader compile failed: {s}");
-        gles.DeleteShader(vs);
-        gles.DeleteShader(fs);
-        return None;
-    }
+    };
 
     let prog = gles.CreateProgram();
     gles.AttachShader(prog, vs);
     gles.AttachShader(prog, fs);
-    // Bind to high attribute slots so we never collide with the app's
-    // attribute layout (which typically starts at 0).
     gles.BindAttribLocation(prog, 6, c"aPos".as_ptr() as *const _);
     gles.BindAttribLocation(prog, 7, c"aUV".as_ptr() as *const _);
     gles.LinkProgram(prog);
+    let mut ok: GLint = 0;
     gles.GetProgramiv(prog, gles2::LINK_STATUS, &mut ok);
     if ok == 0 {
         let mut buf = [0u8; 1024];
         let mut len: GLsizei = 0;
         gles.GetProgramInfoLog(prog, 1024, &mut len, buf.as_mut_ptr() as *mut _);
-        let s =
+        let msg =
             std::str::from_utf8(std::slice::from_raw_parts(buf.as_ptr(), len as _)).unwrap_or("?");
-        log!("Warning: present_es2 program link failed: {s}");
+        log!("Warning: present_es2 program link failed: {msg}");
         gles.DeleteShader(vs);
         gles.DeleteShader(fs);
         gles.DeleteProgram(prog);
@@ -2726,148 +2623,66 @@ unsafe fn ensure_present_program(gles: &mut dyn GLES) -> Option<PresentProgram> 
     let a_uv = gles.GetAttribLocation(prog, c"aUV".as_ptr() as *const _);
     let u_tex = gles.GetUniformLocation(prog, c"uTex".as_ptr() as *const _);
     let u_tex_mat = gles.GetUniformLocation(prog, c"uTexMat".as_ptr() as *const _);
+    gles.UseProgram(prog);
+    gles.Uniform1i(u_tex, 0);
 
     let result = PresentProgram {
         program: prog,
         a_pos,
         a_uv,
-        u_tex,
         u_tex_mat,
     };
-    PRESENT_PROGRAM.with(|c| c.set(Some(result)));
+    ES2_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.program = Some(result);
+        cache.last_rotation = None;
+    });
     Some(result)
 }
 
-/// Returns the reusable framebuffer + texture used by
-/// [present_renderbuffer_es2] to resolve the guest renderbuffer into a
-/// presentable texture.
-///
-/// These objects used to be created with `glGenFramebuffers` / `glGenTextures`
-/// and destroyed with `glDeleteFramebuffers` / `glDeleteTextures` on *every*
-/// presented frame. On tile-based mobile GPUs (ARM Mali, Qualcomm Adreno,
-/// PowerVR) allocating and freeing driver objects every frame is surprisingly
-/// expensive — it forces driver-side bookkeeping and synchronization that can
-/// dominate frame time, which is why a powerful Helio G99 (Mali-G57) could run
-/// a Unity game far more slowly than a real iPhone 4S, where iOS forces 60Hz
-/// v-sync and never does this churn. Caching the objects per thread and reusing
-/// them every frame removes that churn entirely.
 unsafe fn ensure_present_objects(gles: &mut dyn GLES) -> PresentObjects {
-    #[rustfmt::skip]
-    const VERTS: [f32; 24] = [
-        -1.0, -1.0, 0.0, 0.0,
-         1.0, -1.0, 1.0, 0.0,
-        -1.0,  1.0, 0.0, 1.0,
-         1.0, -1.0, 1.0, 0.0,
-         1.0,  1.0, 1.0, 1.0,
-        -1.0,  1.0, 0.0, 1.0,
-    ];
-    let verts_bytes = std::mem::size_of_val(&VERTS) as GLint;
-
-    if let Some(mut o) = PRESENT_OBJECTS.with(|c| c.get()) {
-        let mut updated = false;
-        // Guard against guest apps that bulk-delete or clobber low GL object
-        // IDs (e.g. buffer 1) allocated by the presenter in the shared context.
-        let vbo_valid = if gles.IsBuffer(o.quad_vbo) != 0 {
-            let mut size: GLint = 0;
-            gles.BindBuffer(crate::gles::gles2_raw::ARRAY_BUFFER, o.quad_vbo);
-            gles.GetBufferParameteriv(
-                crate::gles::gles2_raw::ARRAY_BUFFER,
-                crate::gles::gles2_raw::BUFFER_SIZE,
-                &mut size,
-            );
-            size == verts_bytes
-        } else {
-            false
-        };
-        if !vbo_valid {
-            let mut quad_vbo: GLuint = 0;
-            gles.GenBuffers(1, &mut quad_vbo);
-            gles.BindBuffer(crate::gles::gles2_raw::ARRAY_BUFFER, quad_vbo);
-            gles.BufferData(
-                crate::gles::gles2_raw::ARRAY_BUFFER,
-                verts_bytes as isize,
-                VERTS.as_ptr().cast(),
-                crate::gles::gles2_raw::STATIC_DRAW,
-            );
-            o.quad_vbo = quad_vbo;
-            updated = true;
-        }
-        if gles.IsTexture(o.texture) == 0 {
-            let mut texture: GLuint = 0;
-            gles.GenTextures(1, &mut texture);
-            gles.ActiveTexture(crate::gles::gles2_raw::TEXTURE0);
-            gles.BindTexture(crate::gles::gles2_raw::TEXTURE_2D, texture);
-            gles.TexParameteri(
-                crate::gles::gles2_raw::TEXTURE_2D,
-                crate::gles::gles2_raw::TEXTURE_MIN_FILTER,
-                crate::gles::gles2_raw::LINEAR as _,
-            );
-            gles.TexParameteri(
-                crate::gles::gles2_raw::TEXTURE_2D,
-                crate::gles::gles2_raw::TEXTURE_MAG_FILTER,
-                crate::gles::gles2_raw::LINEAR as _,
-            );
-            gles.TexParameteri(
-                crate::gles::gles2_raw::TEXTURE_2D,
-                crate::gles::gles2_raw::TEXTURE_WRAP_S,
-                crate::gles::gles2_raw::CLAMP_TO_EDGE as _,
-            );
-            gles.TexParameteri(
-                crate::gles::gles2_raw::TEXTURE_2D,
-                crate::gles::gles2_raw::TEXTURE_WRAP_T,
-                crate::gles::gles2_raw::CLAMP_TO_EDGE as _,
-            );
-            o.texture = texture;
-            PRESENT_TEXTURE_SIZE.with(|cell| cell.set(None));
-            updated = true;
-        }
-        if gles.IsFramebuffer(o.framebuffer) == 0 {
-            let mut framebuffer: GLuint = 0;
-            gles.GenFramebuffers(1, &mut framebuffer);
-            o.framebuffer = framebuffer;
-            PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.set(0));
-            updated = true;
-        }
-        if updated {
-            PRESENT_OBJECTS.with(|c| c.set(Some(o)));
-        }
+    use crate::gles::gles2_raw as gles2;
+    if let Some(o) = ES2_CACHE.with(|c| c.borrow().objects) {
         return o;
     }
 
-    let mut framebuffer: GLuint = 0;
+    #[rustfmt::skip]
+    const VERTS: [f32; 24] = [
+        -1.0, -1.0, 0.0, 0.0,  1.0, -1.0, 1.0, 0.0, -1.0,  1.0, 0.0, 1.0,
+         1.0, -1.0, 1.0, 0.0,  1.0,  1.0, 1.0, 1.0, -1.0,  1.0, 0.0, 1.0,
+    ];
+    let (mut framebuffer, mut texture, mut quad_vbo) = (0, 0, 0);
     gles.GenFramebuffers(1, &mut framebuffer);
-    let mut texture: GLuint = 0;
     gles.GenTextures(1, &mut texture);
-    let mut quad_vbo: GLuint = 0;
     gles.GenBuffers(1, &mut quad_vbo);
-    gles.BindBuffer(crate::gles::gles2_raw::ARRAY_BUFFER, quad_vbo);
+    gles.BindBuffer(gles2::ARRAY_BUFFER, quad_vbo);
     gles.BufferData(
-        crate::gles::gles2_raw::ARRAY_BUFFER,
-        verts_bytes as isize,
+        gles2::ARRAY_BUFFER,
+        std::mem::size_of_val(&VERTS) as isize,
         VERTS.as_ptr().cast(),
-        crate::gles::gles2_raw::STATIC_DRAW,
+        gles2::STATIC_DRAW,
     );
-    gles.ActiveTexture(crate::gles::gles2_raw::TEXTURE0);
-    gles.BindTexture(crate::gles::gles2_raw::TEXTURE_2D, texture);
+    gles.ActiveTexture(gles2::TEXTURE0);
+    gles.BindTexture(gles2::TEXTURE_2D, texture);
     gles.TexParameteri(
-        crate::gles::gles2_raw::TEXTURE_2D,
-        crate::gles::gles2_raw::TEXTURE_MIN_FILTER,
-        crate::gles::gles2_raw::LINEAR as _,
-    );
-    gles.TexParameteri(
-        crate::gles::gles2_raw::TEXTURE_2D,
-        crate::gles::gles2_raw::TEXTURE_MAG_FILTER,
-        crate::gles::gles2_raw::LINEAR as _,
+        gles2::TEXTURE_2D,
+        gles2::TEXTURE_MIN_FILTER,
+        gles2::LINEAR as _,
     );
     gles.TexParameteri(
-        crate::gles::gles2_raw::TEXTURE_2D,
-        crate::gles::gles2_raw::TEXTURE_WRAP_S,
-        crate::gles::gles2_raw::CLAMP_TO_EDGE as _,
+        gles2::TEXTURE_2D,
+        gles2::TEXTURE_MAG_FILTER,
+        gles2::LINEAR as _,
     );
     gles.TexParameteri(
-        crate::gles::gles2_raw::TEXTURE_2D,
-        crate::gles::gles2_raw::TEXTURE_WRAP_T,
-        crate::gles::gles2_raw::CLAMP_TO_EDGE as _,
+        gles2::TEXTURE_2D,
+        gles2::TEXTURE_WRAP_S,
+        gles2::CLAMP_TO_EDGE as _,
+    );
+    gles.TexParameteri(
+        gles2::TEXTURE_2D,
+        gles2::TEXTURE_WRAP_T,
+        gles2::CLAMP_TO_EDGE as _,
     );
 
     let result = PresentObjects {
@@ -2875,9 +2690,13 @@ unsafe fn ensure_present_objects(gles: &mut dyn GLES) -> PresentObjects {
         texture,
         quad_vbo,
     };
-    PRESENT_SOURCE_RENDERBUFFER.with(|cell| cell.set(0));
-    PRESENT_TEXTURE_SIZE.with(|cell| cell.set(None));
-    PRESENT_OBJECTS.with(|c| c.set(Some(result)));
+    ES2_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.objects = Some(result);
+        cache.source_renderbuffer = 0;
+        cache.texture_size = None;
+        cache.verified_fbo = None;
+    });
     result
 }
 
@@ -2900,3 +2719,470 @@ pub fn EAGLGetVersion(env: &mut Environment, major: MutPtr<u32>, minor: MutPtr<u
 }
 
 pub const FUNCTIONS: FunctionExports = &[export_c_func!(EAGLGetVersion(_, _))];
+
+#[cfg(test)]
+mod present_es2_tests {
+    use super::*;
+    use crate::gles::gles2_raw as gles2;
+
+    struct CountingEs2Gles {
+        queries: usize,
+        mutations: usize,
+        draws_and_copies: usize,
+        next_id: GLuint,
+        program: GLuint,
+        array_buffer: GLuint,
+        elem_buffer: GLuint,
+        active_texture: GLenum,
+        tex_bindings: [GLuint; 8],
+        framebuffer: GLuint,
+        attached_rb: GLuint,
+        rb_w: GLint,
+        rb_h: GLint,
+        viewport: [GLint; 4],
+        clear_color: [GLfloat; 4],
+        color_mask: [GLboolean; 4],
+        depth_mask: GLboolean,
+        stencil_mask: GLint,
+        depth_test: bool,
+        stencil_test: bool,
+        cull_face: bool,
+        blend: bool,
+        scissor_test: bool,
+        attribs_enabled: [bool; 8],
+        buffer_sizes: HashMap<GLuint, GLint>,
+        live_textures: HashSet<GLuint>,
+        live_fbos: HashSet<GLuint>,
+        live_programs: HashSet<GLuint>,
+    }
+
+    impl CountingEs2Gles {
+        fn new() -> Self {
+            Self {
+                queries: 0,
+                mutations: 0,
+                draws_and_copies: 0,
+                next_id: 10,
+                program: 3,
+                array_buffer: 4,
+                elem_buffer: 5,
+                active_texture: gles2::TEXTURE0,
+                tex_bindings: [7, 8, 0, 0, 0, 0, 0, 0],
+                framebuffer: 2,
+                attached_rb: 1,
+                rb_w: 960,
+                rb_h: 640,
+                viewport: [0, 0, 960, 640],
+                clear_color: [0.1, 0.2, 0.3, 1.0],
+                color_mask: [1, 1, 1, 1],
+                depth_mask: 1,
+                stencil_mask: -1,
+                depth_test: true,
+                stencil_test: false,
+                cull_face: true,
+                blend: false,
+                scissor_test: false,
+                attribs_enabled: [true, true, false, false, false, false, false, false],
+                buffer_sizes: HashMap::new(),
+                live_textures: HashSet::new(),
+                live_fbos: HashSet::new(),
+                live_programs: HashSet::new(),
+            }
+        }
+        fn reset_counts(&mut self) {
+            self.queries = 0;
+            self.mutations = 0;
+            self.draws_and_copies = 0;
+        }
+        fn tex_unit(&self) -> usize {
+            (self.active_texture - gles2::TEXTURE0) as usize
+        }
+    }
+
+    impl GLES for CountingEs2Gles {
+        fn is_es2(&self) -> bool {
+            true
+        }
+        unsafe fn GetError(&mut self) -> GLenum {
+            self.queries += 1;
+            0
+        }
+        unsafe fn GetIntegerv(&mut self, pname: GLenum, params: *mut GLint) {
+            self.queries += 1;
+            match pname {
+                gles2::CURRENT_PROGRAM => *params = self.program as GLint,
+                gles2::ARRAY_BUFFER_BINDING => *params = self.array_buffer as GLint,
+                gles2::ELEMENT_ARRAY_BUFFER_BINDING => *params = self.elem_buffer as GLint,
+                gles2::ACTIVE_TEXTURE => *params = self.active_texture as GLint,
+                gles2::TEXTURE_BINDING_2D => *params = self.tex_bindings[self.tex_unit()] as GLint,
+                gles2::FRAMEBUFFER_BINDING => *params = self.framebuffer as GLint,
+                gles2::VIEWPORT => std::ptr::copy_nonoverlapping(self.viewport.as_ptr(), params, 4),
+                gles2::STENCIL_WRITEMASK => *params = self.stencil_mask,
+                _ => *params = 0,
+            }
+        }
+        unsafe fn GetFloatv(&mut self, pname: GLenum, params: *mut GLfloat) {
+            self.queries += 1;
+            if pname == gles2::COLOR_CLEAR_VALUE {
+                std::ptr::copy_nonoverlapping(self.clear_color.as_ptr(), params, 4);
+            }
+        }
+        unsafe fn GetBooleanv(&mut self, pname: GLenum, params: *mut GLboolean) {
+            self.queries += 1;
+            match pname {
+                gles2::COLOR_WRITEMASK => {
+                    std::ptr::copy_nonoverlapping(self.color_mask.as_ptr(), params, 4)
+                }
+                gles2::DEPTH_WRITEMASK => *params = self.depth_mask,
+                _ => {}
+            }
+        }
+        unsafe fn IsEnabled(&mut self, cap: GLenum) -> GLboolean {
+            self.queries += 1;
+            let on = match cap {
+                gles2::DEPTH_TEST => self.depth_test,
+                gles2::STENCIL_TEST => self.stencil_test,
+                gles2::CULL_FACE => self.cull_face,
+                gles2::BLEND => self.blend,
+                gles2::SCISSOR_TEST => self.scissor_test,
+                _ => false,
+            };
+            on as GLboolean
+        }
+        unsafe fn Enable(&mut self, cap: GLenum) {
+            self.mutations += 1;
+            match cap {
+                gles2::DEPTH_TEST => self.depth_test = true,
+                gles2::STENCIL_TEST => self.stencil_test = true,
+                gles2::CULL_FACE => self.cull_face = true,
+                gles2::BLEND => self.blend = true,
+                gles2::SCISSOR_TEST => self.scissor_test = true,
+                _ => {}
+            }
+        }
+        unsafe fn Disable(&mut self, cap: GLenum) {
+            self.mutations += 1;
+            match cap {
+                gles2::DEPTH_TEST => self.depth_test = false,
+                gles2::STENCIL_TEST => self.stencil_test = false,
+                gles2::CULL_FACE => self.cull_face = false,
+                gles2::BLEND => self.blend = false,
+                gles2::SCISSOR_TEST => self.scissor_test = false,
+                _ => {}
+            }
+        }
+        unsafe fn GetRenderbufferParameteriv(
+            &mut self,
+            _target: GLenum,
+            pname: GLenum,
+            params: *mut GLint,
+        ) {
+            self.queries += 1;
+            match pname {
+                gles2::RENDERBUFFER_WIDTH => *params = self.rb_w,
+                gles2::RENDERBUFFER_HEIGHT => *params = self.rb_h,
+                _ => *params = 0,
+            }
+        }
+        unsafe fn GetFramebufferAttachmentParameteriv(
+            &mut self,
+            _target: GLenum,
+            _attachment: GLenum,
+            _pname: GLenum,
+            params: *mut GLint,
+        ) {
+            self.queries += 1;
+            *params = self.attached_rb as GLint;
+        }
+        unsafe fn CheckFramebufferStatus(&mut self, _target: GLenum) -> GLenum {
+            self.queries += 1;
+            gles2::FRAMEBUFFER_COMPLETE
+        }
+        unsafe fn GenBuffers(&mut self, n: GLsizei, buffers: *mut GLuint) {
+            self.mutations += 1;
+            for i in 0..n as usize {
+                self.next_id += 1;
+                *buffers.add(i) = self.next_id;
+                self.buffer_sizes.insert(self.next_id, 0);
+            }
+        }
+        unsafe fn IsBuffer(&mut self, buffer: GLuint) -> GLboolean {
+            self.queries += 1;
+            self.buffer_sizes.contains_key(&buffer) as GLboolean
+        }
+        unsafe fn BindBuffer(&mut self, target: GLenum, buffer: GLuint) {
+            self.mutations += 1;
+            if target == gles2::ARRAY_BUFFER {
+                self.array_buffer = buffer;
+            } else if target == gles2::ELEMENT_ARRAY_BUFFER {
+                self.elem_buffer = buffer;
+            }
+        }
+        unsafe fn BufferData(
+            &mut self,
+            _target: GLenum,
+            size: GLsizeiptr,
+            _data: *const GLvoid,
+            _usage: GLenum,
+        ) {
+            self.mutations += 1;
+            self.buffer_sizes.insert(self.array_buffer, size as GLint);
+        }
+        unsafe fn GetBufferParameteriv(
+            &mut self,
+            _target: GLenum,
+            _pname: GLenum,
+            params: *mut GLint,
+        ) {
+            self.queries += 1;
+            *params = self
+                .buffer_sizes
+                .get(&self.array_buffer)
+                .copied()
+                .unwrap_or(0);
+        }
+        unsafe fn GenTextures(&mut self, n: GLsizei, textures: *mut GLuint) {
+            self.mutations += 1;
+            for i in 0..n as usize {
+                self.next_id += 1;
+                *textures.add(i) = self.next_id;
+                self.live_textures.insert(self.next_id);
+            }
+        }
+        unsafe fn IsTexture(&mut self, texture: GLuint) -> GLboolean {
+            self.queries += 1;
+            self.live_textures.contains(&texture) as GLboolean
+        }
+        unsafe fn ActiveTexture(&mut self, texture: GLenum) {
+            self.mutations += 1;
+            self.active_texture = texture;
+        }
+        unsafe fn BindTexture(&mut self, _target: GLenum, texture: GLuint) {
+            self.mutations += 1;
+            let u = self.tex_unit();
+            self.tex_bindings[u] = texture;
+        }
+        unsafe fn TexParameteri(&mut self, _t: GLenum, _p: GLenum, _v: GLint) {
+            self.mutations += 1;
+        }
+        unsafe fn TexImage2D(
+            &mut self,
+            _t: GLenum,
+            _l: GLint,
+            _ifmt: GLint,
+            _w: GLsizei,
+            _h: GLsizei,
+            _b: GLint,
+            _fmt: GLenum,
+            _ty: GLenum,
+            _px: *const GLvoid,
+        ) {
+            self.mutations += 1;
+        }
+        unsafe fn TexSubImage2D(
+            &mut self,
+            _t: GLenum,
+            _l: GLint,
+            _x: GLint,
+            _y: GLint,
+            _w: GLsizei,
+            _h: GLsizei,
+            _fmt: GLenum,
+            _ty: GLenum,
+            _px: *const GLvoid,
+        ) {
+            self.mutations += 1;
+        }
+        unsafe fn CopyTexSubImage2D(
+            &mut self,
+            _t: GLenum,
+            _l: GLint,
+            _xo: GLint,
+            _yo: GLint,
+            _x: GLint,
+            _y: GLint,
+            _w: GLsizei,
+            _h: GLsizei,
+        ) {
+            self.draws_and_copies += 1;
+        }
+        unsafe fn GenFramebuffers(&mut self, n: GLsizei, fbs: *mut GLuint) {
+            self.mutations += 1;
+            for i in 0..n as usize {
+                self.next_id += 1;
+                *fbs.add(i) = self.next_id;
+                self.live_fbos.insert(self.next_id);
+            }
+        }
+        unsafe fn IsFramebuffer(&mut self, fb: GLuint) -> GLboolean {
+            self.queries += 1;
+            self.live_fbos.contains(&fb) as GLboolean
+        }
+        unsafe fn BindFramebuffer(&mut self, target: GLenum, fb: GLuint) {
+            self.mutations += 1;
+            if target == gles2::FRAMEBUFFER {
+                self.framebuffer = fb;
+            }
+        }
+        unsafe fn CreateShader(&mut self, _t: GLenum) -> GLuint {
+            self.next_id += 1;
+            self.next_id
+        }
+        unsafe fn ShaderSource(
+            &mut self,
+            _s: GLuint,
+            _c: GLsizei,
+            _str: *const *const GLchar,
+            _len: *const GLint,
+        ) {
+        }
+        unsafe fn CompileShader(&mut self, _s: GLuint) {}
+        unsafe fn GetShaderiv(&mut self, _s: GLuint, _p: GLenum, params: *mut GLint) {
+            *params = 1;
+        }
+        unsafe fn CreateProgram(&mut self) -> GLuint {
+            self.next_id += 1;
+            self.live_programs.insert(self.next_id);
+            self.next_id
+        }
+        unsafe fn IsProgram(&mut self, p: GLuint) -> GLboolean {
+            self.queries += 1;
+            self.live_programs.contains(&p) as GLboolean
+        }
+        unsafe fn AttachShader(&mut self, _p: GLuint, _s: GLuint) {}
+        unsafe fn BindAttribLocation(&mut self, _p: GLuint, _i: GLuint, _n: *const GLchar) {}
+        unsafe fn LinkProgram(&mut self, _p: GLuint) {}
+        unsafe fn GetProgramiv(&mut self, _p: GLuint, _pn: GLenum, params: *mut GLint) {
+            *params = 1;
+        }
+        unsafe fn GetAttribLocation(&mut self, _p: GLuint, name: *const GLchar) -> GLint {
+            let s = std::ffi::CStr::from_ptr(name).to_str().unwrap_or("");
+            if s == "aPos" {
+                6
+            } else {
+                7
+            }
+        }
+        unsafe fn GetUniformLocation(&mut self, _p: GLuint, name: *const GLchar) -> GLint {
+            let s = std::ffi::CStr::from_ptr(name).to_str().unwrap_or("");
+            if s == "uTex" {
+                1
+            } else {
+                2
+            }
+        }
+        unsafe fn UseProgram(&mut self, p: GLuint) {
+            self.mutations += 1;
+            self.program = p;
+        }
+        unsafe fn Uniform1i(&mut self, _l: GLint, _v: GLint) {
+            self.mutations += 1;
+        }
+        unsafe fn UniformMatrix4fv(
+            &mut self,
+            _l: GLint,
+            _c: GLsizei,
+            _t: GLboolean,
+            _v: *const GLfloat,
+        ) {
+            self.mutations += 1;
+        }
+        unsafe fn GetVertexAttribiv(&mut self, index: GLuint, _p: GLenum, params: *mut GLint) {
+            self.queries += 1;
+            *params = self.attribs_enabled[index as usize] as GLint;
+        }
+        unsafe fn EnableVertexAttribArray(&mut self, index: GLuint) {
+            self.mutations += 1;
+            self.attribs_enabled[index as usize] = true;
+        }
+        unsafe fn DisableVertexAttribArray(&mut self, index: GLuint) {
+            self.mutations += 1;
+            self.attribs_enabled[index as usize] = false;
+        }
+        unsafe fn VertexAttribPointer(
+            &mut self,
+            _i: GLuint,
+            _s: GLint,
+            _t: GLenum,
+            _n: GLboolean,
+            _st: GLsizei,
+            _p: *const GLvoid,
+        ) {
+            self.mutations += 1;
+        }
+        unsafe fn Viewport(&mut self, x: GLint, y: GLint, w: GLsizei, h: GLsizei) {
+            self.mutations += 1;
+            self.viewport = [x, y, w, h];
+        }
+        unsafe fn ClearColor(&mut self, r: GLfloat, g: GLfloat, b: GLfloat, a: GLfloat) {
+            self.mutations += 1;
+            self.clear_color = [r, g, b, a];
+        }
+        unsafe fn ColorMask(&mut self, r: GLboolean, g: GLboolean, b: GLboolean, a: GLboolean) {
+            self.mutations += 1;
+            self.color_mask = [r, g, b, a];
+        }
+        unsafe fn DepthMask(&mut self, f: GLboolean) {
+            self.mutations += 1;
+            self.depth_mask = f;
+        }
+        unsafe fn StencilMask(&mut self, m: GLuint) {
+            self.mutations += 1;
+            self.stencil_mask = m as GLint;
+        }
+        unsafe fn Clear(&mut self, _mask: GLbitfield) {
+            self.draws_and_copies += 1;
+        }
+        unsafe fn DrawArrays(&mut self, _mode: GLenum, _first: GLint, _count: GLsizei) {
+            self.draws_and_copies += 1;
+        }
+    }
+
+    #[test]
+    fn present_es2_restores_state_and_benchmarks_calls() {
+        invalidate_present_cache_for_context(999_001);
+        let mut gles = CountingEs2Gles::new();
+        let rot = crate::matrix::Matrix::<2>::identity();
+        // Warmup frame (initializes cached objects & shader)
+        unsafe {
+            present_renderbuffer_es2(&mut gles, 1, 0, (0, 0, 960, 640), rot, None, false);
+        }
+        assert_eq!(gles.program, 3);
+        assert_eq!(gles.array_buffer, 4);
+        assert_eq!(gles.elem_buffer, 5);
+        assert_eq!(gles.active_texture, gles2::TEXTURE0);
+        assert_eq!(gles.tex_bindings[0], 7);
+        assert_eq!(gles.framebuffer, 2);
+        assert_eq!(gles.viewport, [0, 0, 960, 640]);
+        assert_eq!(gles.clear_color, [0.1, 0.2, 0.3, 1.0]);
+        assert!(gles.depth_test);
+        assert!(!gles.stencil_test);
+        assert!(gles.cull_face);
+        assert!(!gles.blend);
+        assert!(!gles.scissor_test);
+        assert!(!gles.attribs_enabled[6]);
+        assert!(!gles.attribs_enabled[7]);
+
+        gles.reset_counts();
+        unsafe {
+            present_renderbuffer_es2(&mut gles, 1, 0, (0, 0, 960, 640), rot, None, false);
+        }
+        let q = gles.queries;
+        let m = gles.mutations;
+        let d = gles.draws_and_copies;
+
+        let t0 = Instant::now();
+        for _ in 0..50_000 {
+            unsafe {
+                present_renderbuffer_es2(&mut gles, 1, 0, (0, 0, 960, 640), rot, None, false);
+            }
+        }
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "PRESENT_ES2 BENCH: queries/frame={q} mutations/frame={m} draws_copies/frame={d} total_gl/frame={} | 50k frames={:.2} ms ({:.2} us/frame)",
+            q + m + d,
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / 50_000.0,
+        );
+    }
+}
