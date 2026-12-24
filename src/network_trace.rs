@@ -199,6 +199,7 @@ fn begin(
     })
 }
 
+#[inline(always)]
 pub fn objc_begin(
     env: &mut Environment,
     receiver: id,
@@ -208,6 +209,17 @@ pub fn objc_begin(
     if !env.options.network_trace {
         return None;
     }
+    objc_begin_slow(env, receiver, selector, class)
+}
+
+#[cold]
+#[inline(never)]
+fn objc_begin_slow(
+    env: &mut Environment,
+    receiver: id,
+    selector: SEL,
+    class: Option<Class>,
+) -> Option<Call> {
     let name = selector.as_str(&env.mem);
     let class = class
         .and_then(|c| env.objc.try_get_class_name(c))
@@ -230,10 +242,17 @@ pub fn objc_begin(
     begin(env, api, Some(name), details, event)
 }
 
+#[inline(always)]
 pub fn c_begin(env: &mut Environment, symbol: &str) -> Option<Call> {
     if !env.options.network_trace {
         return None;
     }
+    c_begin_slow(env, symbol)
+}
+
+#[cold]
+#[inline(never)]
+fn c_begin_slow(env: &mut Environment, symbol: &str) -> Option<Call> {
     let thread = env.current_thread;
     let nested = state(env)
         .active
@@ -251,8 +270,16 @@ pub fn c_begin(env: &mut Environment, symbol: &str) -> Option<Call> {
     )
 }
 
+#[inline(always)]
 pub fn end(env: &mut Environment, call: Option<Call>) {
-    let Some(call) = call else { return };
+    if let Some(call) = call {
+        end_slow(env, call);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn end_slow(env: &mut Environment, call: Call) {
     let returned = [env.cpu.regs()[0], env.cpu.regs()[1]];
     record(
         env,

@@ -5,7 +5,6 @@
  */
 //! Internal mutex interface.
 
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,14 +20,8 @@ use crate::parallel_jit::{
 /// threads.
 #[derive(Default)]
 pub struct MutexState {
-    // TODO?: Maybe this should be a Vec instead? It would be bad if there were
-    // many mutexes over the lifetime of an application, but it would perform
-    // better. Maybe it could also be a fixed size allocator? (although that
-    // seems a little overkill)
-    mutexes: HashMap<MutexId, Mutex>,
-    // Hopefully there will never be more than 2^64 mutexes in an application's
-    // lifetime :P
-    mutex_count: u64,
+    mutexes: Vec<Option<Mutex>>,
+    free_ids: Vec<usize>,
 }
 
 /// Unique identifier for mutexes, used for mutexes held by host objects and
@@ -95,23 +88,43 @@ impl TryFrom<i32> for MutexType {
 pub const PTHREAD_MUTEX_DEFAULT: MutexType = MutexType::PTHREAD_MUTEX_NORMAL;
 
 impl MutexState {
+    #[inline(always)]
+    fn get(&self, mutex_id: MutexId) -> Option<&Mutex> {
+        self.mutexes
+            .get(usize::try_from(mutex_id).ok()?)
+            .and_then(|slot| slot.as_ref())
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, mutex_id: MutexId) -> Option<&mut Mutex> {
+        self.mutexes
+            .get_mut(usize::try_from(mutex_id).ok()?)
+            .and_then(|slot| slot.as_mut())
+    }
+
     /// Initializes a mutex and returns a handle to it. Similar to
     /// `pthread_mutex_init`, but for host code.
     pub fn init_mutex(&mut self, mutex_type: MutexType) -> MutexId {
-        let mutex_id = self.mutex_count;
-        self.mutex_count = self.mutex_count.checked_add(1).unwrap();
-        self.mutexes.insert(
-            mutex_id,
-            Mutex {
-                type_: mutex_type,
-                waiting_count: 0,
-                trylock_contender: None,
-                lock: match usize::try_from(mutex_id) {
-                    Ok(index) if index < FAST_MUTEX_COUNT => &FAST_MUTEXES[index],
-                    _ => Box::leak(Box::new(AtomicU64::new(0))),
-                },
-            },
-        );
+        let index = if let Some(reused) = self.free_ids.pop() {
+            reused
+        } else {
+            let idx = self.mutexes.len();
+            self.mutexes.push(None);
+            idx
+        };
+        let mutex_id = index as MutexId;
+        let lock = if index < FAST_MUTEX_COUNT {
+            FAST_MUTEXES[index].store(0, Ordering::Release);
+            &FAST_MUTEXES[index]
+        } else {
+            Box::leak(Box::new(AtomicU64::new(0)))
+        };
+        self.mutexes[index] = Some(Mutex {
+            type_: mutex_type,
+            waiting_count: 0,
+            trylock_contender: None,
+            lock,
+        });
         set_fast_mutex_kind(
             mutex_id,
             true,
@@ -125,7 +138,8 @@ impl MutexState {
     /// `pthread_mutex_destroy`, but for host code. Note that the mutex is not
     /// destroyed on an Err return.
     pub fn destroy_mutex(&mut self, mutex_id: MutexId) -> Result<(), i32> {
-        let mutex = self.mutexes.get_mut(&mutex_id).unwrap();
+        let index = usize::try_from(mutex_id).unwrap();
+        let mutex = self.mutexes[index].as_mut().unwrap();
         if mutex.locked().is_some() {
             log_dbg!("Attempted to destroy currently locked mutex, returning EBUSY!");
             return Err(EBUSY);
@@ -133,34 +147,30 @@ impl MutexState {
             log_dbg!("Attempted to destroy mutex with waiting locks, returning EBUSY!");
             return Err(EBUSY);
         }
-        // TODO?: If we switch to a vec-based system, we should reuse destroyed
-        // ids if they are at the top of the stack.
-        self.mutexes.remove(&mutex_id);
+        self.mutexes[index] = None;
+        self.free_ids.push(index);
         set_fast_mutex_kind(mutex_id, false, false);
         Ok(())
     }
 
     /// Whether any thread is blocked waiting to lock the mutex.
     pub fn mutex_has_waiters(&self, mutex_id: MutexId) -> bool {
-        self.mutexes
-            .get(&mutex_id)
+        self.get(mutex_id)
             .is_some_and(|mutex| mutex.waiting_count > 0)
     }
 
     pub fn mutex_is_locked(&self, mutex_id: MutexId) -> bool {
-        self.mutexes
-            .get(&mutex_id)
+        self.get(mutex_id)
             .is_some_and(|mutex| mutex.locked().is_some())
     }
 
     pub fn mutex_is_recursive(&self, mutex_id: MutexId) -> bool {
-        self.mutexes
-            .get(&mutex_id)
+        self.get(mutex_id)
             .is_some_and(|mutex| mutex.type_ == MutexType::PTHREAD_MUTEX_RECURSIVE)
     }
 
     pub fn mutex_is_locked_by(&self, mutex_id: MutexId, thread: ThreadId) -> bool {
-        self.mutexes.get(&mutex_id).is_some_and(|mutex| {
+        self.get(mutex_id).is_some_and(|mutex| {
             if let Some((lock_thread, _)) = mutex.locked() {
                 lock_thread == thread
             } else {
@@ -172,7 +182,7 @@ impl MutexState {
     /// Remember that `thread` failed a non-blocking trylock because `mutex_id`
     /// is currently locked, so the next unlock can yield to it.
     pub fn note_mutex_trylock_failure(&mut self, mutex_id: MutexId, thread: ThreadId) {
-        if let Some(mutex) = self.mutexes.get_mut(&mutex_id) {
+        if let Some(mutex) = self.get_mut(mutex_id) {
             if mutex.locked().map(|(owner, _)| owner) != Some(thread) {
                 mutex.trylock_contender = Some(thread);
             }
@@ -189,7 +199,7 @@ impl Environment {
         thread_id: ThreadId,
         mutex_id: MutexId,
     ) -> bool {
-        let mutex: &mut _ = self.mutex_state.mutexes.get_mut(&mutex_id).unwrap();
+        let mutex: &mut _ = self.mutex_state.get_mut(mutex_id).unwrap();
         log_dbg!(
             "Relocking unblocked mutex {} for thread {}, waiting count {}",
             mutex_id,
@@ -208,7 +218,7 @@ impl Environment {
     /// to `pthread_mutex_lock`, but for host code.
     pub fn lock_mutex(&mut self, mutex_id: MutexId) -> Result<u32, i32> {
         let current_thread = self.current_thread;
-        let mutex: &mut _ = self.mutex_state.mutexes.get_mut(&mutex_id).unwrap();
+        let mutex: &mut _ = self.mutex_state.get_mut(mutex_id).unwrap();
 
         if mutex.try_lock(current_thread) {
             mutex.trylock_contender = None;
@@ -266,8 +276,7 @@ impl Environment {
     pub fn yield_if_mutex_contended(&mut self, mutex_id: MutexId) {
         let Some(contender) = self
             .mutex_state
-            .mutexes
-            .get(&mutex_id)
+            .get(mutex_id)
             .and_then(|mutex| mutex.trylock_contender)
         else {
             return;
@@ -286,7 +295,7 @@ impl Environment {
     /// Similar to `pthread_mutex_unlock`, but for host code.
     pub fn unlock_mutex(&mut self, mutex_id: MutexId) -> Result<u32, i32> {
         let current_thread = self.current_thread;
-        let mutex: &mut _ = self.mutex_state.mutexes.get_mut(&mutex_id).unwrap();
+        let mutex: &mut _ = self.mutex_state.get_mut(mutex_id).unwrap();
 
         let Some((locking_thread, lock_count)) = mutex.locked() else {
             match mutex.type_ {
