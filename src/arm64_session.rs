@@ -11755,6 +11755,28 @@ impl Arm64Session {
                     }
                 }
             }
+            "_task_threads" => {
+                // kern_return_t task_threads(task_t, thread_act_array_t *,
+                //     mach_msg_type_number_t *);
+                let act_list = self.cpu.reg(1);
+                let act_cnt = self.cpu.reg(2);
+                if act_list != 0 {
+                    let _ = self.mem.write_u64(act_list, 0);
+                }
+                if act_cnt != 0 {
+                    let _ = self.mem.write_u32(act_cnt, 0);
+                }
+                // KERN_FAILURE (5) so callers don't iterate an empty/uninit
+                // thread list.
+                self.cpu.set_reg(0, 5);
+            }
+            "_thread_info" | "_task_info" => {
+                let count_ptr = self.cpu.reg(3);
+                if count_ptr != 0 {
+                    let _ = self.mem.write_u32(count_ptr, 0);
+                }
+                self.cpu.set_reg(0, 5);
+            }
             "_mach_timebase_info" => {
                 // kern_return_t mach_timebase_info(mach_timebase_info_t info);
                 // The 32-bit runtime uses a 1:1 timebase; keep the same
@@ -20383,6 +20405,9 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | "_llround"
             | "_mach_absolute_time"
             | "_mach_timebase_info"
+            | "_task_threads"
+            | "_thread_info"
+            | "_task_info"
             | "_llroundf"
             | "_log"
             | "_log10"
