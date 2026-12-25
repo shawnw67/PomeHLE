@@ -277,7 +277,9 @@ impl Arm64Dyld {
             "_memcpy"
                 | "___memcpy_chk"
                 | "_memmove"
+                | "___memmove_chk"
                 | "_memset"
+                | "___memset_chk"
                 | "_bzero"
                 | "_memcmp"
                 | "_strlen"
@@ -295,7 +297,18 @@ impl Arm64Dyld {
                 | "_OSAtomicDecrement64"
                 | "_OSAtomicDecrement64Barrier"
         );
-        if (is_fast_tls && fast_tls) || (is_fast_libc && fast_stubs) {
+        let is_native_leaf = matches!(
+            name,
+            "_setjmp"
+                | "__setjmp"
+                | "___setjmp"
+                | "_sigsetjmp"
+                | "_longjmp"
+                | "__longjmp"
+                | "___longjmp"
+                | "_siglongjmp"
+        );
+        if (is_fast_tls && fast_tls) || (is_fast_libc && fast_stubs) || is_native_leaf {
             let page = self.arena_base + TRAMPOLINE_ARENA_SIZE;
             if !self.fast_tls_mapped {
                 Self::map_fast_stubs_page(mem, page)?;
@@ -306,8 +319,8 @@ impl Arm64Dyld {
                 "_pthread_self" => page + 0x100,
                 "_objc_unsafeClaimAutoreleasedReturnValue" => page + 0x200,
                 "_memcpy" | "___memcpy_chk" => page + 0x300,
-                "_memmove" => page + 0x380,
-                "_memset" => page + 0x400,
+                "_memmove" | "___memmove_chk" => page + 0x380,
+                "_memset" | "___memset_chk" => page + 0x400,
                 "_bzero" => page + 0x480,
                 "_memcmp" => page + 0x500,
                 "_strlen" => page + 0x580,
@@ -318,6 +331,8 @@ impl Arm64Dyld {
                 "_OSAtomicDecrement32" | "_OSAtomicDecrement32Barrier" => page + 0x9e0,
                 "_OSAtomicIncrement64" | "_OSAtomicIncrement64Barrier" => page + 0xa00,
                 "_OSAtomicDecrement64" | "_OSAtomicDecrement64Barrier" => page + 0xa20,
+                "_setjmp" | "__setjmp" | "___setjmp" | "_sigsetjmp" => page + 0xa80,
+                "_longjmp" | "__longjmp" | "___longjmp" | "_siglongjmp" => page + 0xb00,
                 _ => unreachable!(),
             };
             self.by_name.insert(name.to_string(), fast);
@@ -749,6 +764,53 @@ impl Arm64Dyld {
                 0xd65f_03c0,
             ],
         )?;
+        // +0xa80: _setjmp / _sigsetjmp(env=x0) -> 0
+        // Saves AAPCS64 callee-saved registers (x19..x30, sp, d8..d15) into
+        // the 192-byte Darwin arm64 `jmp_buf` (uses 176 bytes).
+        Self::write_arm64_insns(
+            mem,
+            page + 0xa80,
+            &[
+                0xa900_5013, // stp x19, x20, [x0, #0]
+                0xa901_5815, // stp x21, x22, [x0, #16]
+                0xa902_6017, // stp x23, x24, [x0, #32]
+                0xa903_6819, // stp x25, x26, [x0, #48]
+                0xa904_701b, // stp x27, x28, [x0, #64]
+                0xa905_781d, // stp x29, x30, [x0, #80]
+                0x9100_03e9, // mov x9, sp
+                0xf900_3009, // str x9, [x0, #96]
+                0x6d07_2408, // stp d8, d9, [x0, #112]
+                0x6d08_2c0a, // stp d10, d11, [x0, #128]
+                0x6d09_340c, // stp d12, d13, [x0, #144]
+                0x6d0a_3c0e, // stp d14, d15, [x0, #160]
+                0xd280_0000, // mov x0, #0
+                0xd65f_03c0, // ret
+            ],
+        )?;
+        // +0xb00: _longjmp / _siglongjmp(env=x0, val=w1) -> never returns here
+        // Restores x19..x30, sp, d8..d15 and returns `val == 0 ? 1 : val` to
+        // the saved `setjmp` caller.
+        Self::write_arm64_insns(
+            mem,
+            page + 0xb00,
+            &[
+                0xa940_5013, // ldp x19, x20, [x0, #0]
+                0xa941_5815, // ldp x21, x22, [x0, #16]
+                0xa942_6017, // ldp x23, x24, [x0, #32]
+                0xa943_6819, // ldp x25, x26, [x0, #48]
+                0xa944_701b, // ldp x27, x28, [x0, #64]
+                0xa945_781d, // ldp x29, x30, [x0, #80]
+                0xf940_3009, // ldr x9, [x0, #96]
+                0x9100_013f, // mov sp, x9
+                0x6d47_2408, // ldp d8, d9, [x0, #112]
+                0x6d48_2c0a, // ldp d10, d11, [x0, #128]
+                0x6d49_340c, // ldp d12, d13, [x0, #144]
+                0x6d4a_3c0e, // ldp d14, d15, [x0, #160]
+                0x7100_003f, // cmp w1, #0
+                0x1a9f_1420, // csinc w0, w1, wzr, ne
+                0xd65f_03c0, // ret
+            ],
+        )?;
         Ok(())
     }
 
@@ -898,9 +960,10 @@ impl Arm64Dyld {
         }
         if info.weak_bind_size > 0 {
             let stream = stream_at(bytes, info.weak_bind_off, info.weak_bind_size, "weak bind")?;
-            // Weak binds are applied like normal binds; a missing weak symbol
-            // should be zero, but reporting it as unresolved is more useful
-            // while the runtime is incomplete.
+            // A lazy slot may already have a host trampoline cached. Weak
+            // coalescing must still find definitions in this image, including
+            // C++ constructors reached only through stubs.
+            let exports = stream_at(bytes, info.export_off, info.export_size, "exports")?;
             let before = report.bound.len();
             bind_stream(
                 stream,
@@ -909,8 +972,25 @@ impl Arm64Dyld {
                 mem,
                 slide,
                 self,
-                resolve,
-                &mut resolved_cache,
+                &mut |name| {
+                    if let Some(offset) = regular_export(exports, name) {
+                        if let Some(address) = image.base_address.checked_add(offset) {
+                            if image.segments.iter().any(|s| {
+                                address
+                                    .checked_sub(slide)
+                                    .and_then(|v| v.checked_sub(s.vmaddr))
+                                    .is_some_and(|delta| delta < s.vmsize)
+                            }) {
+                                return SymbolResolution::Address(address);
+                            }
+                        }
+                    }
+                    resolved_cache
+                        .get(name)
+                        .copied()
+                        .unwrap_or_else(|| resolve(name))
+                },
+                &mut HashMap::new(),
                 &mut report,
             )?;
             report.weak_bound = report.bound.len() - before;
@@ -1478,6 +1558,43 @@ fn rebase_stream(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Look up a regular, image-relative definition. Every edge consumes
+/// input, so even a cyclic trie cannot loop indefinitely.
+fn regular_export(trie: &[u8], name: &str) -> Option<u64> {
+    let mut suffix = name.as_bytes();
+    let mut node = 0;
+    loop {
+        let mut r = Reader::new(trie.get(node..)?);
+        let size = usize::try_from(r.uleb().ok()?).ok()?;
+        let end = r.pos.checked_add(size)?;
+        let terminal = r.bytes.get(r.pos..end)?;
+        if suffix.is_empty() {
+            let mut entry = Reader::new(terminal);
+            let flags = entry.uleb().ok()?;
+            // Exclude thread locals, absolute values, re-exports and resolvers.
+            return if flags & 0x1b == 0 {
+                entry.uleb().ok()
+            } else {
+                None
+            };
+        }
+        r.pos = end;
+        let mut next = None;
+        for _ in 0..r.u8().ok()? {
+            let rest = r.bytes.get(r.pos..)?;
+            let label = &rest[..rest.iter().position(|&b| b == 0)?];
+            r.pos += label.len() + 1;
+            let child = usize::try_from(r.uleb().ok()?).ok()?;
+            if !label.is_empty() && suffix.starts_with(label) {
+                next = Some(child);
+                suffix = &suffix[label.len()..];
+                break;
+            }
+        }
+        node = next?;
+    }
+}
+
 fn bind_stream(
     stream: &[u8],
     lazy: bool,
@@ -1704,6 +1821,38 @@ mod tests {
     }
 
     #[test]
+    fn weak_definition_replaces_cached_lazy_trampoline() {
+        let mut bytes = image_with_lazy_bind();
+        let mut mem = Mem64::new();
+        let slide = 0x300000000;
+        let mut image = load_arm64_image(&bytes, &mut mem, slide, "weak").unwrap();
+        let info = image.dyld_info.as_mut().unwrap();
+        info.weak_bind_off = info.lazy_bind_off;
+        info.weak_bind_size = info.lazy_bind_size;
+        // Root -> _hle_test -> weak definition at offset 0x100.
+        let trie = b"\x00\x01_hle_test\x00\x0d\x03\x04\x80\x02\x00";
+        info.export_off = bytes.len() as u32;
+        info.export_size = trie.len() as u32;
+        bytes.extend_from_slice(trie);
+        let mut dyld = Arm64Dyld::new(&mut mem).unwrap();
+        let report = dyld
+            .bind_image(&bytes, &image, &mut mem, slide, &mut |_| {
+                SymbolResolution::Trampoline
+            })
+            .unwrap();
+        assert_eq!(report.weak_bound, 1);
+        assert!(!report.bound[0].direct);
+        assert!(report.bound[1].direct);
+        assert_eq!(
+            mem.read_u64(image.base_address + POINTER_OFFSET).unwrap(),
+            image.base_address + CODE_OFFSET
+        );
+        assert_eq!(regular_export(trie, "_hle"), None);
+        assert_eq!(regular_export(&trie[..16], "_hle_test"), None);
+        assert_eq!(regular_export(b"\x00\x01\x00\x00", "_hle_test"), None);
+    }
+
+    #[test]
     fn lazy_bind_points_stub_at_hle_trampoline() {
         let bytes = image_with_lazy_bind();
         let mut mem = Mem64::new();
@@ -1869,5 +2018,55 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.contains("exceeds segment"), "{err}");
+    }
+
+    #[test]
+    fn setjmp_and_longjmp_bind_to_native_leaf_stubs() {
+        let mut mem = Mem64::new();
+        let mut dyld = Arm64Dyld::new(&mut mem).unwrap();
+        let setjmp_addr = dyld.trampoline_for("_setjmp", &mut mem).unwrap();
+        let longjmp_addr = dyld.trampoline_for("_longjmp", &mut mem).unwrap();
+        assert_eq!(
+            dyld.trampoline_for("__setjmp", &mut mem).unwrap(),
+            setjmp_addr
+        );
+        assert_eq!(
+            dyld.trampoline_for("_sigsetjmp", &mut mem).unwrap(),
+            setjmp_addr
+        );
+        assert_eq!(
+            dyld.trampoline_for("__longjmp", &mut mem).unwrap(),
+            longjmp_addr
+        );
+        assert_eq!(
+            dyld.trampoline_for("_siglongjmp", &mut mem).unwrap(),
+            longjmp_addr
+        );
+        assert_eq!(longjmp_addr - setjmp_addr, 0x80);
+        // Verify first/last instructions of both stubs.
+        let read_u32 = |m: &Mem64, addr: u64| -> u32 {
+            u32::from_le_bytes(m.read_bytes(addr, 4).unwrap().try_into().unwrap())
+        };
+        assert_eq!(read_u32(&mem, setjmp_addr), 0xa900_5013);
+        assert_eq!(read_u32(&mem, setjmp_addr + 13 * 4), 0xd65f_03c0);
+        assert_eq!(read_u32(&mem, longjmp_addr), 0xa940_5013);
+        assert_eq!(read_u32(&mem, longjmp_addr + 14 * 4), 0xd65f_03c0);
+    }
+
+    #[test]
+    fn fortified_memory_chk_stubs_bind_to_base_native_stubs() {
+        let mut mem = Mem64::new();
+        let mut dyld = Arm64Dyld::new(&mut mem).unwrap();
+        for (base, chk) in [
+            ("_memcpy", "___memcpy_chk"),
+            ("_memmove", "___memmove_chk"),
+            ("_memset", "___memset_chk"),
+        ] {
+            assert_eq!(
+                dyld.trampoline_for(chk, &mut mem).unwrap(),
+                dyld.trampoline_for(base, &mut mem).unwrap(),
+                "{chk} must bind to the same native stub as {base}"
+            );
+        }
     }
 }

@@ -495,8 +495,9 @@ impl RawSessionLock {
             if res.timed_out() && self.locked.load(Ordering::Relaxed) && !warned {
                 warned = true;
                 log!(
-                    "[arm64-native] STALL >3s waiting on RawSessionLock tid={:#x}",
-                    get_current_guest_tid()
+                    "[arm64-native] STALL >3s waiting on RawSessionLock tid={:#x} self_deadlock={}",
+                    get_current_guest_tid(),
+                    self.is_held_by_current_thread()
                 );
             }
         }
@@ -518,6 +519,33 @@ impl RawSessionLock {
     #[inline]
     pub fn is_held_by_current_thread(&self) -> bool {
         OWNS_SESSION_LOCK.with(|c| c.get())
+    }
+
+    /// Temporarily release the session lock (if held by this thread) while
+    /// executing `f` (for example, invoking guest code or a host C library
+    /// such as `libz` that may call back into guest allocators/HLE), and
+    /// re-acquire it on exit even if `f` unwinds.
+    pub fn without_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Relock<'a> {
+            lock: &'a RawSessionLock,
+            was_held: bool,
+        }
+        impl Drop for Relock<'_> {
+            fn drop(&mut self) {
+                if self.was_held {
+                    self.lock.lock();
+                }
+            }
+        }
+        let was_held = self.is_held_by_current_thread();
+        if was_held {
+            self.unlock();
+        }
+        let _relock = Relock {
+            lock: self,
+            was_held,
+        };
+        f()
     }
 }
 
@@ -1229,5 +1257,25 @@ mod tests {
         eprintln!(
             "ARM64 NATIVE BENCH (20M iters): Native-1T={nat1_ms:.2} ms vs Native-4T={nat4_ms:.2} ms"
         );
+    }
+
+    #[test]
+    fn raw_session_lock_without_lock_allows_reentry() {
+        let lock = RawSessionLock::new();
+        lock.lock();
+        assert!(lock.is_held_by_current_thread());
+        let val = lock.without_lock(|| {
+            assert!(!lock.is_held_by_current_thread());
+            // Nested HLE callback re-acquiring the session lock on the same
+            // thread must not self-deadlock.
+            lock.lock();
+            assert!(lock.is_held_by_current_thread());
+            lock.unlock();
+            42
+        });
+        assert_eq!(val, 42);
+        assert!(lock.is_held_by_current_thread());
+        lock.unlock();
+        assert!(!lock.is_held_by_current_thread());
     }
 }

@@ -96,6 +96,65 @@ pub struct LoadedImage64 {
     pub chained_fixups: Option<DyldChainedFixups64>,
 }
 
+impl LoadedImage64 {
+    /// Read the initializer table after rebasing and binding the image.
+    /// Pointer entries are already slid. Offset entries are header-relative.
+    pub fn module_initializers(&self, mem: &Mem64, slide: u64) -> Result<Vec<u64>, String> {
+        let mut functions = Vec::new();
+        for section in &self.sections {
+            let width = match section.sectname.as_str() {
+                "__mod_init_func" => 8,
+                "__init_offsets" => 4,
+                _ => continue,
+            };
+            if section.size % width != 0 {
+                return Err(format!(
+                    "{}: malformed {} size {:#x}",
+                    self.name, section.sectname, section.size
+                ));
+            }
+            for index in 0..section.size / width {
+                let invalid =
+                    || format!("{}: invalid {} entry {index}", self.name, section.sectname);
+                let addr = section
+                    .addr
+                    .checked_add(index * width)
+                    .ok_or_else(invalid)?;
+                let function = if width == 8 {
+                    mem.read_u64(addr).ok_or_else(invalid)?
+                } else {
+                    let offset = mem.read_u32(addr).ok_or_else(invalid)?;
+                    if offset == 0 {
+                        continue;
+                    }
+                    self.base_address
+                        .checked_add(u64::from(offset))
+                        .ok_or_else(invalid)?
+                };
+                if function == 0 {
+                    continue;
+                }
+                let executable = self.segments.iter().any(|segment| {
+                    segment.initprot & 4 != 0
+                        && segment
+                            .vmaddr
+                            .checked_add(slide)
+                            .and_then(|start| function.checked_sub(start))
+                            .is_some_and(|offset| offset < segment.vmsize)
+                });
+                if function % 4 != 0 || !executable {
+                    return Err(format!(
+                        "{}: initializer {function:#x} outside executable code",
+                        invalid()
+                    ));
+                }
+                functions.push(function);
+            }
+        }
+        Ok(functions)
+    }
+}
+
 /// Load an ARM64 Mach-O (thin or FAT) into `mem`.
 pub fn load_arm64_image(
     bytes: &[u8],
@@ -418,6 +477,44 @@ mod tests {
 
         bytes[..header.len()].copy_from_slice(&header);
         bytes
+    }
+
+    #[test]
+    fn module_initializers_preserve_order_and_apply_slide_once() {
+        let bytes = minimal_arm64_image(&[0xd65f_03c0, 0xd65f_03c0]);
+        let mut mem = Mem64::new();
+        let slide = 0x3_0000_0000;
+        let mut image = load_arm64_image(&bytes, &mut mem, slide, "fixture").unwrap();
+        let base = image.base_address;
+        let table = base + 0x180;
+        let section = |name: &str, addr, size| Section64Info {
+            segname: "__TEXT".into(),
+            sectname: name.into(),
+            addr,
+            size,
+            offset: 0,
+        };
+        assert!(image.module_initializers(&mem, slide).unwrap().is_empty());
+        image.sections.push(section("__mod_init_func", table, 16));
+        image
+            .sections
+            .push(section("__init_offsets", table + 16, 4));
+        let entry = base + CODE_OFFSET;
+        mem.write_u64(table, entry + 4).unwrap();
+        mem.write_u64(table + 8, 0).unwrap();
+        mem.write_u32(table + 16, CODE_OFFSET as u32).unwrap();
+        assert_eq!(
+            image.module_initializers(&mem, slide).unwrap(),
+            [entry + 4, entry]
+        );
+        mem.write_u64(table, entry - slide).unwrap();
+        assert!(image.module_initializers(&mem, slide).is_err());
+        mem.write_u64(table, entry).unwrap();
+        image.sections[1].size = 3;
+        assert!(image.module_initializers(&mem, slide).is_err());
+        image.sections[1].size = 4;
+        image.segments[0].initprot = 3;
+        assert!(image.module_initializers(&mem, slide).is_err());
     }
 
     #[test]

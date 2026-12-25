@@ -145,6 +145,7 @@ pub enum NativeMethod {
     StringCopy,
     StringDescription,
     NumberBool,
+    NumberU32,
     NumberU64,
     NumberInt,
     NumberBoolValue,
@@ -153,7 +154,11 @@ pub enum NativeMethod {
     NumberFloatValue,
     NumberDoubleValue,
     NumberDescription,
+    NumberCompare,
+    NumberIsEqual,
+    NumberInitU32,
     NumberInitU64,
+    NumberInitInt,
     DictWithObjects,
     DictWithObjectsArrays,
     DictAddEntries,
@@ -163,13 +168,16 @@ pub enum NativeMethod {
     DictSetSafe,
     DefaultsRepresentation,
     DictEmpty,
+    DictWithContentsOfFile,
     DictGet,
     DictSet,
     DictRemove,
     DictRemoveAll,
     DictCount,
+    DictFileSize,
     DictAllKeys,
     ArrayEmpty,
+    ArrayWithContentsOfFile,
     ArrayCopy,
     ArrayCount,
     ArrayObjectAt,
@@ -192,6 +200,8 @@ pub enum NativeMethod {
     BundleLocalizedString,
     DefaultsStandard,
     DefaultsGet,
+    DefaultsBool,
+    DefaultsInteger,
     DefaultsSet,
     DefaultsRegister,
     DefaultsSync,
@@ -213,6 +223,15 @@ pub enum NativeMethod {
     FileContents,
     FileAttributes,
     FileCreateDirectory,
+    HandleOpen { read: bool, write: bool },
+    HandleRead,
+    HandleWrite,
+    HandleSeek,
+    HandleEnd,
+    HandleOffset,
+    HandleTruncate,
+    HandleClose,
+    HandleSync,
     UrlWithString,
     UrlFile,
     DateNow,
@@ -264,6 +283,8 @@ pub enum NativeMethod {
     LocalePreferredLanguages,
     LocaleObjectForKey,
     BundlePreferredLocalizations,
+    BundleMatchLanguages,
+    BundleLocalizations,
     ThreadCurrent,
     DateFormatterStringFromDate,
     JsonIsValidObject,
@@ -276,12 +297,17 @@ pub enum NativeMethod {
     DataWithUrl,
     DataLength,
     DataBytes,
+    DataGetAllBytes,
     DataGetBytes,
+    DataGetBytesRange,
+    DataWriteToFile,
+    FileRemoveItem,
     StringDataUsingEncoding,
     Hash,
     ContainsObject,
     CreateFile,
     StringIntValue,
+    StringCharacterAtIndex,
     StringSubstringFromIndex,
     ImageWithContents,
     ScannerWithString,
@@ -342,6 +368,9 @@ pub enum NativeMethod {
     StringLengthOfBytes,
     StringWithCStringEncoding,
     StringWithString,
+    StringLowercase,
+    StringUppercase,
+    StringGetCString,
     ThreadIsMainThread,
     DeviceSetBatteryMonitoring,
     DeviceIsBatteryMonitoring,
@@ -533,6 +562,36 @@ struct DisplayLink64 {
     active: bool,
 }
 
+fn matching_localizations(available: &[String], languages: &[String]) -> Vec<String> {
+    use crate::frameworks::foundation::ns_locale::lproj_names_for_language;
+    let mut result = Vec::new();
+    for lang in languages {
+        let candidates = std::iter::once(lang.clone()).chain(
+            lproj_names_for_language(lang)
+                .into_iter()
+                .map(|s| s.trim_end_matches(".lproj").to_owned()),
+        );
+        if let Some(found) = candidates
+            .filter_map(|code| available.iter().find(|s| s.eq_ignore_ascii_case(&code)))
+            .next()
+        {
+            if !result.contains(found) {
+                result.push(found.clone());
+            }
+        }
+    }
+    if result.is_empty() {
+        if let Some(default) = available
+            .iter()
+            .find(|s| matches!(s.as_str(), "English" | "en"))
+            .or_else(|| available.first())
+        {
+            result.push(default.clone());
+        }
+    }
+    result
+}
+
 pub struct Objc64Runtime {
     classes: HashMap<String, Class64>,
     class_by_address: HashMap<u64, String>,
@@ -581,6 +640,10 @@ pub struct Objc64Runtime {
     method_signatures: HashMap<u64, u64>,
     invocations: HashMap<u64, InvocationInfo>,
     urls: HashMap<u64, String>,
+    pub(crate) languages: Vec<String>,
+    pub(crate) region: Option<String>,
+    pub(crate) documents_root: Option<std::path::PathBuf>,
+    handles: HashMap<u64, std::fs::File>,
     bundle_path: Option<String>,
     /// Per-NSBundle-instance directory paths created by `bundleWithPath:`.
     bundle_paths: HashMap<u64, String>,
@@ -653,34 +716,26 @@ fn is_deep_foundation_method(method: NativeMethod) -> bool {
     matches!(
         method,
         NativeMethod::One
-            | NativeMethod::StringLengthOfBytes
-            | NativeMethod::StringWithCStringEncoding
-            | NativeMethod::StringWithString
             | NativeMethod::ThreadIsMainThread
             | NativeMethod::DeviceSetBatteryMonitoring
             | NativeMethod::DeviceIsBatteryMonitoring
             | NativeMethod::DeviceBatteryState
             | NativeMethod::UuidNew
             | NativeMethod::UuidString
-            | NativeMethod::TimeZoneLocal
             | NativeMethod::TimeZoneName
             | NativeMethod::DictInitWithObjectsForKeys
             | NativeMethod::DictInitWithDictionary
             | NativeMethod::CharSetIsSupersetOfSet
             | NativeMethod::DictWithObjectForKey
             | NativeMethod::DateDistantPast
-            | NativeMethod::DateIntervalSinceReferenceDate
             | NativeMethod::DateCopy
             | NativeMethod::ColorWithRGBA
             | NativeMethod::OperationQueueMain
             | NativeMethod::StringTrimCharactersInSet
             | NativeMethod::ApplicationState
-            | NativeMethod::ArrayWithArray
             | NativeMethod::ArrayEnumerateUsingBlock
-            | NativeMethod::StringInitDataEncoding
             | NativeMethod::ThreadDictionary
             | NativeMethod::FileManagerContentsOfURL
-            | NativeMethod::DictCopy
             | NativeMethod::DictSetValues
     )
 }
@@ -953,7 +1008,7 @@ pub fn defaults_set_double(
     value: f64,
 ) -> Result<(), String> {
     let number = runtime.alloc_number_float(mem, value)?;
-    runtime.dict_set(receiver, key, number);
+    runtime.dict_set(mem, receiver, key, number);
     Ok(())
 }
 
@@ -974,6 +1029,11 @@ pub fn defaults_double(
     }
     if let Some(value) = runtime.numbers.get(&object) {
         return Ok(*value as f64);
+    }
+    if let Ok(Some(text)) = runtime.read_string_object(mem, object) {
+        if let Ok(parsed) = text.trim().parse::<f64>() {
+            return Ok(parsed);
+        }
     }
     Ok(0.0)
 }
@@ -1025,6 +1085,10 @@ impl Objc64Runtime {
             method_signatures: HashMap::new(),
             invocations: HashMap::new(),
             urls: HashMap::new(),
+            languages: vec!["en-US".into()],
+            region: None,
+            documents_root: None,
+            handles: HashMap::new(),
             bundle_path: None,
             bundle_paths: HashMap::new(),
             strings_tables: HashMap::new(),
@@ -1172,6 +1236,7 @@ impl Objc64Runtime {
         self.numbers.remove(&object);
         self.number_floats.remove(&object);
         self.urls.remove(&object);
+        self.handles.remove(&object);
         self.images.remove(&object);
         self.fonts.remove(&object);
         self.text_fields.remove(&object);
@@ -1681,6 +1746,12 @@ impl Objc64Runtime {
                 );
                 self.install_native(
                     name,
+                    "makeKeyWindow",
+                    false,
+                    NativeMethod::MakeKeyAndVisible,
+                );
+                self.install_native(
+                    name,
                     "setRootViewController:",
                     false,
                     NativeMethod::SetRootViewController,
@@ -1763,12 +1834,6 @@ impl Objc64Runtime {
                 self.install_native(
                     name,
                     "stringWithUTF8String:",
-                    true,
-                    NativeMethod::StringWithUtf8,
-                );
-                self.install_native(
-                    name,
-                    "stringWithCString:encoding:",
                     true,
                     NativeMethod::StringWithUtf8,
                 );
@@ -1884,6 +1949,24 @@ impl Objc64Runtime {
                 self.install_native(name, "isEqual:", false, NativeMethod::StringEquals);
                 self.install_native(
                     name,
+                    "lowercaseString",
+                    false,
+                    NativeMethod::StringLowercase,
+                );
+                self.install_native(
+                    name,
+                    "uppercaseString",
+                    false,
+                    NativeMethod::StringUppercase,
+                );
+                self.install_native(
+                    name,
+                    "getCString:maxLength:encoding:",
+                    false,
+                    NativeMethod::StringGetCString,
+                );
+                self.install_native(
+                    name,
                     "stringByAppendingPathComponent:",
                     false,
                     NativeMethod::StringAppendPath,
@@ -1951,6 +2034,12 @@ impl Objc64Runtime {
                 self.install_native(name, "hash", false, NativeMethod::Hash);
                 self.install_native(
                     name,
+                    "characterAtIndex:",
+                    false,
+                    NativeMethod::StringCharacterAtIndex,
+                );
+                self.install_native(
+                    name,
                     "substringFromIndex:",
                     false,
                     NativeMethod::StringSubstringFromIndex,
@@ -1986,10 +2075,11 @@ impl Objc64Runtime {
                     "numberWithLong:",
                     "numberWithLongLong:",
                 ] {
-                    let method = if selector == "numberWithBool:" {
-                        NativeMethod::NumberBool
-                    } else {
-                        NativeMethod::NumberU64
+                    let method = match selector {
+                        "numberWithBool:" => NativeMethod::NumberBool,
+                        "numberWithInt:" => NativeMethod::NumberInt,
+                        "numberWithUnsignedInt:" => NativeMethod::NumberU32,
+                        _ => NativeMethod::NumberU64,
                     };
                     self.install_native(name, selector, true, method);
                 }
@@ -2024,10 +2114,17 @@ impl Objc64Runtime {
                     self.install_native(name, selector, false, NativeMethod::NumberIntValue);
                 }
                 self.install_native(name, "stringValue", false, NativeMethod::NumberDescription);
-                for selector in [
-                    "initWithInt:",
-                    "initWithInteger:",
+                self.install_native(name, "compare:", false, NativeMethod::NumberCompare);
+                self.install_native(name, "isEqualToNumber:", false, NativeMethod::NumberIsEqual);
+                self.install_native(
+                    name,
                     "initWithUnsignedInt:",
+                    false,
+                    NativeMethod::NumberInitU32,
+                );
+                self.install_native(name, "initWithInt:", false, NativeMethod::NumberInitInt);
+                for selector in [
+                    "initWithInteger:",
                     "initWithUnsignedInteger:",
                     "initWithLong:",
                     "initWithLongLong:",
@@ -2043,6 +2140,12 @@ impl Objc64Runtime {
                     name,
                     "dictionaryWithObjectsAndKeys:",
                     true,
+                    NativeMethod::DictWithObjects,
+                );
+                self.install_native(
+                    name,
+                    "initWithObjectsAndKeys:",
+                    false,
                     NativeMethod::DictWithObjects,
                 );
                 self.install_native(
@@ -2069,6 +2172,8 @@ impl Objc64Runtime {
                     false,
                     NativeMethod::DictSetSafe,
                 );
+                self.install_native(name, "copy", false, NativeMethod::DictCopy);
+                self.install_native(name, "mutableCopy", false, NativeMethod::DictCopy);
                 if self.deep_foundation {
                     self.install_native(
                         name,
@@ -2076,14 +2181,19 @@ impl Objc64Runtime {
                         false,
                         NativeMethod::DictSetValues,
                     );
-                    self.install_native(name, "copy", false, NativeMethod::DictCopy);
                 }
                 self.install_native(name, "dictionary", true, NativeMethod::DictEmpty);
                 self.install_native(
                     name,
                     "dictionaryWithContentsOfFile:",
                     true,
-                    NativeMethod::DictEmpty,
+                    NativeMethod::DictWithContentsOfFile,
+                );
+                self.install_native(
+                    name,
+                    "initWithContentsOfFile:",
+                    false,
+                    NativeMethod::DictWithContentsOfFile,
                 );
                 self.install_native(name, "objectForKey:", false, NativeMethod::DictGet);
                 self.install_native(name, "valueForKey:", false, NativeMethod::DictGet);
@@ -2102,6 +2212,7 @@ impl Objc64Runtime {
                     NativeMethod::DictSet,
                 );
                 self.install_native(name, "count", false, NativeMethod::DictCount);
+                self.install_native(name, "fileSize", false, NativeMethod::DictFileSize);
                 self.install_native(name, "allKeys", false, NativeMethod::DictAllKeys);
                 self.install_native(name, "removeObjectForKey:", false, NativeMethod::DictRemove);
                 self.install_native(name, "removeAllObjects", false, NativeMethod::DictRemoveAll);
@@ -2131,7 +2242,6 @@ impl Objc64Runtime {
                     false,
                     NativeMethod::DictInitWithDictionary,
                 );
-                self.install_native(name, "mutableCopy", false, NativeMethod::DictEmpty);
                 self.install_native(name, "resourceId", false, NativeMethod::Zero);
                 self.install_native(
                     name,
@@ -2190,6 +2300,18 @@ impl Objc64Runtime {
             "NSArray" | "NSMutableArray" => {
                 self.install_native(name, "array", true, NativeMethod::ArrayEmpty);
                 self.install_native(name, "arrayWithCapacity:", true, NativeMethod::ArrayEmpty);
+                self.install_native(
+                    name,
+                    "arrayWithContentsOfFile:",
+                    true,
+                    NativeMethod::ArrayWithContentsOfFile,
+                );
+                self.install_native(
+                    name,
+                    "initWithContentsOfFile:",
+                    false,
+                    NativeMethod::ArrayWithContentsOfFile,
+                );
                 self.install_native(name, "arrayWithObjects:", true, NativeMethod::ArrayAdd);
                 self.install_native(name, "arrayWithObject:", true, NativeMethod::ArrayAdd);
                 self.install_native(name, "count", false, NativeMethod::ArrayCount);
@@ -2364,6 +2486,24 @@ impl Objc64Runtime {
                 self.install_native(name, "size", false, NativeMethod::ImageSize);
             }
             "NSBundle" => {
+                self.install_native(
+                    name,
+                    "preferredLocalizations",
+                    false,
+                    NativeMethod::BundlePreferredLocalizations,
+                );
+                self.install_native(
+                    name,
+                    "localizations",
+                    false,
+                    NativeMethod::BundleLocalizations,
+                );
+                for sel in [
+                    "preferredLocalizationsFromArray:",
+                    "preferredLocalizationsFromArray:forPreferences:",
+                ] {
+                    self.install_native(name, sel, true, NativeMethod::BundleMatchLanguages);
+                }
                 self.install_native(name, "mainBundle", true, NativeMethod::BundleMain);
                 self.install_native(name, "bundleWithPath:", true, NativeMethod::BundleMain);
                 self.install_native(name, "bundleForClass:", true, NativeMethod::BundleMain);
@@ -2384,6 +2524,12 @@ impl Objc64Runtime {
                 self.install_native(
                     name,
                     "pathForResource:ofType:inDirectory:",
+                    false,
+                    NativeMethod::BundleResourcePath,
+                );
+                self.install_native(
+                    name,
+                    "pathForResource:ofType:inDirectory:forLocalization:",
                     false,
                     NativeMethod::BundleResourcePath,
                 );
@@ -2427,8 +2573,8 @@ impl Objc64Runtime {
                 );
                 // Key-value coding on defaults is a plain key lookup.
                 self.install_native(name, "valueForKey:", false, NativeMethod::DefaultsGet);
-                self.install_native(name, "boolForKey:", false, NativeMethod::NumberU64Value);
-                self.install_native(name, "integerForKey:", false, NativeMethod::NumberU64Value);
+                self.install_native(name, "boolForKey:", false, NativeMethod::DefaultsBool);
+                self.install_native(name, "integerForKey:", false, NativeMethod::DefaultsInteger);
                 self.install_native(name, "setObject:forKey:", false, NativeMethod::DefaultsSet);
                 self.install_native(name, "setInteger:forKey:", false, NativeMethod::SetInteger);
                 self.install_native(name, "setBool:forKey:", false, NativeMethod::SetInteger);
@@ -2537,12 +2683,44 @@ impl Objc64Runtime {
                     self.install_native(name, selector, false, NativeMethod::Zero);
                 }
             }
+            "NSFileHandle" => {
+                for (selector, read, write) in [
+                    ("fileHandleForReadingAtPath:", true, false),
+                    ("fileHandleForWritingAtPath:", false, true),
+                    ("fileHandleForUpdatingAtPath:", true, true),
+                ] {
+                    self.install_native(
+                        name,
+                        selector,
+                        true,
+                        NativeMethod::HandleOpen { read, write },
+                    );
+                }
+                for (selector, method) in [
+                    ("readDataOfLength:", NativeMethod::HandleRead),
+                    ("writeData:", NativeMethod::HandleWrite),
+                    ("seekToFileOffset:", NativeMethod::HandleSeek),
+                    ("seekToEndOfFile", NativeMethod::HandleEnd),
+                    ("offsetInFile", NativeMethod::HandleOffset),
+                    ("truncateFileAtOffset:", NativeMethod::HandleTruncate),
+                    ("closeFile", NativeMethod::HandleClose),
+                    ("synchronizeFile", NativeMethod::HandleSync),
+                ] {
+                    self.install_native(name, selector, false, method);
+                }
+            }
             "NSFileManager" => {
                 self.install_native(name, "defaultManager", true, NativeMethod::FileManager);
                 self.install_native(name, "fileExistsAtPath:", false, NativeMethod::FileExists);
                 self.install_native(
                     name,
                     "fileAttributesAtPath:traverseLink:",
+                    false,
+                    NativeMethod::FileAttributes,
+                );
+                self.install_native(
+                    name,
+                    "attributesOfItemAtPath:error:",
                     false,
                     NativeMethod::FileAttributes,
                 );
@@ -2564,6 +2742,12 @@ impl Objc64Runtime {
                     "createFileAtPath:contents:attributes:",
                     false,
                     NativeMethod::CreateFile,
+                );
+                self.install_native(
+                    name,
+                    "removeItemAtPath:error:",
+                    false,
+                    NativeMethod::FileRemoveItem,
                 );
             }
             "NSURL" => {
@@ -2786,14 +2970,12 @@ impl Objc64Runtime {
                     true,
                     NativeMethod::LocalePreferredLanguages,
                 );
-                if self.deep_foundation {
-                    self.install_native(
-                        name,
-                        "objectForKey:",
-                        false,
-                        NativeMethod::LocaleObjectForKey,
-                    );
-                }
+                self.install_native(
+                    name,
+                    "objectForKey:",
+                    false,
+                    NativeMethod::LocaleObjectForKey,
+                );
                 self.install_native(name, "initWithLocaleIdentifier:", false, NativeMethod::Init);
             }
             "NSData" => {
@@ -2816,8 +2998,32 @@ impl Objc64Runtime {
                 );
                 self.install_native(
                     name,
+                    "dataWithBytesNoCopy:length:",
+                    true,
+                    NativeMethod::DataWithBytesLength,
+                );
+                self.install_native(
+                    name,
+                    "dataWithBytesNoCopy:length:freeWhenDone:",
+                    true,
+                    NativeMethod::DataWithBytesLength,
+                );
+                self.install_native(
+                    name,
                     "dataWithContentsOfFile:",
                     true,
+                    NativeMethod::DataWithContents,
+                );
+                self.install_native(
+                    name,
+                    "initWithContentsOfFile:",
+                    false,
+                    NativeMethod::DataWithContents,
+                );
+                self.install_native(
+                    name,
+                    "initWithContentsOfFile:options:error:",
+                    false,
                     NativeMethod::DataWithContents,
                 );
                 self.install_native(
@@ -2834,12 +3040,25 @@ impl Objc64Runtime {
                 );
                 self.install_native(name, "length", false, NativeMethod::DataLength);
                 self.install_native(name, "bytes", false, NativeMethod::DataBytes);
+                self.install_native(name, "getBytes:", false, NativeMethod::DataGetAllBytes);
                 self.install_native(name, "getBytes:length:", false, NativeMethod::DataGetBytes);
+                self.install_native(
+                    name,
+                    "getBytes:range:",
+                    false,
+                    NativeMethod::DataGetBytesRange,
+                );
                 self.install_native(
                     name,
                     "writeToFile:atomically:",
                     false,
-                    NativeMethod::DefaultsSync,
+                    NativeMethod::DataWriteToFile,
+                );
+                self.install_native(
+                    name,
+                    "writeToFile:options:error:",
+                    false,
+                    NativeMethod::DataWriteToFile,
                 );
             }
             "NSMutableString" => {
@@ -3302,6 +3521,11 @@ impl Objc64Runtime {
             // the base HLE layer too, so its keys must always resolve to real
             // NSString constants instead of nil.
             for (symbol, value) in [
+                ("_NSLocaleIdentifier", "NSLocaleIdentifier"),
+                ("_NSLocaleCountryCode", "NSLocaleCountryCode"),
+                ("_NSLocaleLanguageCode", "NSLocaleLanguageCode"),
+                ("_NSLocaleCurrencyCode", "NSLocaleCurrencyCode"),
+                ("_kCFLocaleCountryCode", "NSLocaleCountryCode"),
                 ("_kCFBundleExecutableKey", "CFBundleExecutable"),
                 ("_kCFBundleIdentifierKey", "CFBundleIdentifier"),
                 ("_kCFBundleNameKey", "CFBundleName"),
@@ -4928,7 +5152,7 @@ impl Objc64Runtime {
 
     /// Current bytes of a guest NSData, honouring writes made through
     /// `mutableBytes` (the guest pointer is authoritative once handed out).
-    fn data_bytes_current(&self, mem: &Mem64, object: u64) -> Vec<u8> {
+    pub fn data_bytes_current(&self, mem: &Mem64, object: u64) -> Vec<u8> {
         let len = self.datas.get(&object).map_or(0, Vec::len);
         if len != 0 {
             if let Some(&pointer) = self.data_pointers.get(&object) {
@@ -5198,33 +5422,55 @@ impl Objc64Runtime {
         Ok(object)
     }
 
-    fn dict_lookup(&self, mem: &Mem64, dictionary: u64, key: u64) -> u64 {
-        let entries = self
-            .dictionaries
-            .get(&dictionary)
-            .cloned()
-            .unwrap_or_default();
-        let key_text = self.read_string_object(mem, key).ok().flatten();
-        for (entry_key, value) in entries {
-            if entry_key == key {
-                return value;
+    // Foundation compares keys by value even if the caller re-boxed a number.
+    // Avoid rounding distinct 64-bit integer keys through f64.
+    fn dictionary_index(&self, mem: &Mem64, dictionary: u64, key: u64) -> Option<usize> {
+        let entries = self.dictionaries.get(&dictionary)?;
+        let integer = self.numbers.get(&key).copied();
+        let real = self.number_floats.get(&key).copied();
+        let exact_integer = |v: f64| {
+            (v >= 0.0 && v < 18446744073709551616.0 && v.fract() == 0.0).then_some(v as u64)
+        };
+        let string = if integer.is_none() && real.is_none() {
+            self.read_string_object(mem, key).ok().flatten()
+        } else {
+            None
+        };
+        entries.iter().position(|&(other, _)| {
+            if key == other {
+                return true;
             }
-            if let (Some(left), Some(right)) = (
-                self.read_string_object(mem, entry_key).ok().flatten(),
-                key_text.clone(),
-            ) {
-                if left == right {
-                    return value;
-                }
+            if let Some(value) = integer {
+                return self.numbers.get(&other).copied().or_else(|| {
+                    self.number_floats
+                        .get(&other)
+                        .copied()
+                        .and_then(exact_integer)
+                }) == Some(value);
             }
-        }
-        0
+            if let Some(value) = real {
+                return self.number_floats.get(&other) == Some(&value)
+                    || self
+                        .numbers
+                        .get(&other)
+                        .is_some_and(|n| Some(*n) == exact_integer(value));
+            }
+            string.as_ref().is_some_and(|s| {
+                self.read_string_object(mem, other).ok().flatten().as_ref() == Some(s)
+            })
+        })
     }
 
-    fn dict_set(&mut self, dictionary: u64, key: u64, value: u64) {
+    fn dict_lookup(&self, mem: &Mem64, dictionary: u64, key: u64) -> u64 {
+        self.dictionary_index(mem, dictionary, key)
+            .map_or(0, |i| self.dictionaries[&dictionary][i].1)
+    }
+
+    fn dict_set(&mut self, mem: &Mem64, dictionary: u64, key: u64, value: u64) {
+        let index = self.dictionary_index(mem, dictionary, key);
         let entries = self.dictionaries.entry(dictionary).or_default();
-        if let Some(entry) = entries.iter_mut().find(|(existing, _)| *existing == key) {
-            entry.1 = value;
+        if let Some(i) = index {
+            entries[i].1 = value;
         } else {
             entries.push((key, value));
         }
@@ -5240,7 +5486,7 @@ impl Objc64Runtime {
     ) -> Result<u64, String> {
         let dictionary = self.alloc_dictionary(mem)?;
         for (key, value) in entries {
-            self.dict_set(dictionary, *key, *value);
+            self.dict_set(mem, dictionary, *key, *value);
         }
         Ok(dictionary)
     }
@@ -5248,6 +5494,49 @@ impl Objc64Runtime {
     /// Return the key/value pairs stored in a guest `NSDictionary`.
     pub fn dictionary_entries(&self, object: u64) -> Vec<(u64, u64)> {
         self.dictionaries.get(&object).cloned().unwrap_or_default()
+    }
+
+    /// Recursively convert a `plist::Value` into guest Foundation objects.
+    pub fn plist_value_to_guest(
+        &mut self,
+        mem: &mut Mem64,
+        value: &plist::Value,
+    ) -> Result<u64, String> {
+        if let Some(text) = value.as_string() {
+            return self.alloc_string(mem, text);
+        }
+        if let Some(flag) = value.as_boolean() {
+            return self.alloc_number(mem, flag as u64);
+        }
+        if let Some(int) = value.as_signed_integer() {
+            return self.alloc_number(mem, int as u64);
+        }
+        if let Some(uint) = value.as_unsigned_integer() {
+            return self.alloc_number(mem, uint);
+        }
+        if let Some(real) = value.as_real() {
+            return self.alloc_number_float(mem, real);
+        }
+        if let Some(items) = value.as_array() {
+            let mut objects = Vec::with_capacity(items.len());
+            for item in items {
+                objects.push(self.plist_value_to_guest(mem, item)?);
+            }
+            return self.alloc_array_from(mem, objects);
+        }
+        if let Some(dictionary) = value.as_dictionary() {
+            let mut entries = Vec::with_capacity(dictionary.len());
+            for (key, item) in dictionary.iter() {
+                let key_obj = self.alloc_string(mem, key)?;
+                let item_obj = self.plist_value_to_guest(mem, item)?;
+                entries.push((key_obj, item_obj));
+            }
+            return self.alloc_dictionary_from_objects(mem, &entries);
+        }
+        if let Some(data) = value.as_data() {
+            return self.alloc_data(mem, data.to_vec());
+        }
+        Ok(0)
     }
 
     /// Build an `NSMutableDictionary` from host-side string key/value pairs.
@@ -5260,7 +5549,7 @@ impl Objc64Runtime {
         for (key, value) in entries {
             let key = self.alloc_string(mem, key)?;
             let value = self.alloc_string(mem, value)?;
-            self.dict_set(dictionary, key, value);
+            self.dict_set(mem, dictionary, key, value);
         }
         Ok(dictionary)
     }
@@ -5526,6 +5815,28 @@ impl Objc64Runtime {
             output.push_str(&text);
         }
         output
+    }
+
+    fn handle_path(&self, path: &str, write: bool) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(path);
+        let resolved = match path.canonicalize() {
+            Ok(p) if p.is_file() => p,
+            Err(e) if write && e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                path.parent()?.canonicalize().ok()?.join(path.file_name()?)
+            }
+            _ => return None,
+        };
+        let allowed = |root: &std::path::Path| {
+            root.canonicalize()
+                .is_ok_and(|dir| resolved.starts_with(dir))
+        };
+        (self.documents_root.as_deref().is_some_and(allowed)
+            || (!write
+                && self
+                    .bundle_path
+                    .as_ref()
+                    .is_some_and(|p| allowed(p.as_ref()))))
+        .then_some(resolved)
     }
 
     fn bundle_path(&self) -> String {
@@ -6431,16 +6742,18 @@ impl Objc64Runtime {
                 let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
                 self.alloc_string(mem, &text)
             }
-            NativeMethod::NumberBool | NativeMethod::NumberU64 | NativeMethod::NumberInt => {
+            NativeMethod::NumberBool
+            | NativeMethod::NumberU32
+            | NativeMethod::NumberU64
+            | NativeMethod::NumberInt => {
                 let value = args.first().copied().unwrap_or(0);
-                self.alloc_number(
-                    mem,
-                    if matches!(method, NativeMethod::NumberBool) {
-                        (value != 0) as u64
-                    } else {
-                        value
-                    },
-                )
+                let normalized = match method {
+                    NativeMethod::NumberBool => ((value & 0xff) != 0) as u64,
+                    NativeMethod::NumberU32 => value as u32 as u64,
+                    NativeMethod::NumberInt => (value as i32) as i64 as u64,
+                    _ => value,
+                };
+                self.alloc_number(mem, normalized)
             }
             NativeMethod::NumberBoolValue
             | NativeMethod::NumberU64Value
@@ -6480,10 +6793,55 @@ impl Objc64Runtime {
             }
             NativeMethod::NumberDescription => {
                 let value = self.numbers.get(&receiver).copied().unwrap_or(0);
-                self.alloc_string(mem, &value.to_string())
+                self.alloc_string(mem, &(value as i64).to_string())
             }
-            NativeMethod::NumberInitU64 => {
-                let value = args.first().copied().unwrap_or(0);
+            NativeMethod::NumberCompare => {
+                let other = args.first().copied().unwrap_or(0);
+                let lhs = self
+                    .number_floats
+                    .get(&receiver)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        self.numbers.get(&receiver).copied().unwrap_or(0) as i64 as f64
+                    });
+                let rhs = self.number_floats.get(&other).copied().unwrap_or_else(|| {
+                    self.numbers.get(&other).copied().unwrap_or(0) as i64 as f64
+                });
+                let ord: i64 = if lhs < rhs {
+                    -1
+                } else if lhs > rhs {
+                    1
+                } else {
+                    0
+                };
+                Ok(ord as u64)
+            }
+            NativeMethod::NumberIsEqual => {
+                let other = args.first().copied().unwrap_or(0);
+                if other == 0 {
+                    return Ok(0);
+                }
+                let lhs = self
+                    .number_floats
+                    .get(&receiver)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        self.numbers.get(&receiver).copied().unwrap_or(0) as i64 as f64
+                    });
+                let rhs = self.number_floats.get(&other).copied().unwrap_or_else(|| {
+                    self.numbers.get(&other).copied().unwrap_or(0) as i64 as f64
+                });
+                Ok((lhs == rhs) as u64)
+            }
+            NativeMethod::NumberInitU32
+            | NativeMethod::NumberInitU64
+            | NativeMethod::NumberInitInt => {
+                let raw = args.first().copied().unwrap_or(0);
+                let value = match method {
+                    NativeMethod::NumberInitU32 => raw as u32 as u64,
+                    NativeMethod::NumberInitInt => raw as i32 as i64 as u64,
+                    _ => raw,
+                };
                 if receiver != 0 {
                     self.numbers.insert(receiver, value);
                     self.number_floats.remove(&receiver);
@@ -6496,7 +6854,7 @@ impl Objc64Runtime {
                     if pair.len() < 2 || pair[0] == 0 || pair[1] == 0 {
                         break;
                     }
-                    self.dict_set(dictionary, pair[1], pair[0]);
+                    self.dict_set(mem, dictionary, pair[1], pair[0]);
                 }
                 Ok(dictionary)
             }
@@ -6509,7 +6867,7 @@ impl Objc64Runtime {
                     let object = read_u64(mem, objects_ptr.wrapping_add(index * 8))?;
                     let key = read_u64(mem, keys_ptr.wrapping_add(index * 8))?;
                     if key != 0 && object != 0 {
-                        self.dict_set(dictionary, key, object);
+                        self.dict_set(mem, dictionary, key, object);
                     }
                 }
                 Ok(dictionary)
@@ -6518,7 +6876,7 @@ impl Objc64Runtime {
                 let source = args.first().copied().unwrap_or(0);
                 let entries = self.dictionaries.get(&source).cloned().unwrap_or_default();
                 for (key, value) in entries {
-                    self.dict_set(receiver, key, value);
+                    self.dict_set(mem, receiver, key, value);
                 }
                 Ok(0)
             }
@@ -6536,12 +6894,41 @@ impl Objc64Runtime {
                 Ok(copy)
             }
             NativeMethod::DictEmpty => self.alloc_dictionary(mem),
+            NativeMethod::DictWithContentsOfFile => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                if path.is_empty() {
+                    return Ok(0);
+                }
+                let Ok(plist) = plist::Value::from_file(&path) else {
+                    log!("NSDictionary contentsOfFile: {path:?} -> nil");
+                    return Ok(0);
+                };
+                let Some(dictionary) = plist.as_dictionary() else {
+                    return Ok(0);
+                };
+                let mut entries = Vec::with_capacity(dictionary.len());
+                for (key, item) in dictionary.iter() {
+                    let key_obj = self.alloc_string(mem, key)?;
+                    let item_obj = self.plist_value_to_guest(mem, item)?;
+                    entries.push((key_obj, item_obj));
+                }
+                if !class_method && receiver != 0 {
+                    for (key_obj, item_obj) in entries {
+                        self.dict_set(mem, receiver, key_obj, item_obj);
+                    }
+                    Ok(receiver)
+                } else {
+                    self.alloc_dictionary_from_objects(mem, &entries)
+                }
+            }
             NativeMethod::DictWithDictionary => {
                 let source = args.first().copied().unwrap_or(0);
                 let entries = self.dictionaries.get(&source).cloned().unwrap_or_default();
                 let dictionary = self.alloc_dictionary(mem)?;
                 for (key, value) in entries {
-                    self.dict_set(dictionary, key, value);
+                    self.dict_set(mem, dictionary, key, value);
                 }
                 Ok(dictionary)
             }
@@ -6549,7 +6936,7 @@ impl Objc64Runtime {
                 let value = args.first().copied().unwrap_or(0);
                 let key = args.get(1).copied().unwrap_or(0);
                 if value != 0 && key != 0 {
-                    self.dict_set(receiver, key, value);
+                    self.dict_set(mem, receiver, key, value);
                 }
                 Ok(0)
             }
@@ -6573,13 +6960,15 @@ impl Objc64Runtime {
             NativeMethod::DictSet => {
                 let value = args.first().copied().unwrap_or(0);
                 let key = args.get(1).copied().unwrap_or(0);
-                self.dict_set(receiver, key, value);
+                self.dict_set(mem, receiver, key, value);
                 Ok(0)
             }
             NativeMethod::DictRemove => {
                 let key = args.first().copied().unwrap_or(0);
-                if let Some(entries) = self.dictionaries.get_mut(&receiver) {
-                    entries.retain(|(existing, _)| *existing != key);
+                if let Some(i) = self.dictionary_index(mem, receiver, key) {
+                    if let Some(entries) = self.dictionaries.get_mut(&receiver) {
+                        entries.remove(i);
+                    }
                 }
                 Ok(0)
             }
@@ -6593,6 +6982,18 @@ impl Objc64Runtime {
                 .dictionaries
                 .get(&receiver)
                 .map_or(0, |entries| entries.len() as u64)),
+            NativeMethod::DictFileSize => {
+                let mut size = 0u64;
+                if let Some(entries) = self.dictionaries.get(&receiver).cloned() {
+                    for (k, v) in entries {
+                        if self.read_string_object(mem, k)?.as_deref() == Some("NSFileSize") {
+                            size = self.number_value(v).map_or(0, |n| n.max(0.0) as u64);
+                            break;
+                        }
+                    }
+                }
+                Ok(size)
+            }
             NativeMethod::DictAllKeys => {
                 let array = self.alloc_array(mem)?;
                 let keys: Vec<u64> = self
@@ -6640,6 +7041,32 @@ impl Objc64Runtime {
                 let object = self.alloc_for_class(mem, class)?;
                 self.write_string_object(mem, object, "")?;
                 Ok(object)
+            }
+            NativeMethod::StringLowercase => {
+                let text = self
+                    .read_string_object(mem, receiver)?
+                    .unwrap_or_default()
+                    .to_lowercase();
+                self.alloc_string(mem, &text)
+            }
+            NativeMethod::StringUppercase => {
+                let text = self
+                    .read_string_object(mem, receiver)?
+                    .unwrap_or_default()
+                    .to_uppercase();
+                self.alloc_string(mem, &text)
+            }
+            NativeMethod::StringGetCString => {
+                let buf = args.first().copied().unwrap_or(0);
+                let max_len = args.get(1).copied().unwrap_or(0) as usize;
+                let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
+                let bytes = text.as_bytes();
+                if buf == 0 || max_len == 0 || bytes.len() + 1 > max_len {
+                    return Ok(0);
+                }
+                mem.write_bytes(buf, bytes);
+                mem.write_bytes(buf + bytes.len() as u64, &[0]);
+                Ok(1)
             }
             NativeMethod::StringWithString => {
                 let text = self
@@ -6709,6 +7136,31 @@ impl Objc64Runtime {
                 Ok(theirs.chars().all(|value| mine.contains(value)) as u64)
             }
             NativeMethod::ArrayEmpty => self.alloc_array(mem),
+            NativeMethod::ArrayWithContentsOfFile => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                if path.is_empty() {
+                    return Ok(0);
+                }
+                let Ok(plist) = plist::Value::from_file(&path) else {
+                    log!("NSArray contentsOfFile: {path:?} -> nil");
+                    return Ok(0);
+                };
+                let Some(items) = plist.as_array() else {
+                    return Ok(0);
+                };
+                let mut objects = Vec::with_capacity(items.len());
+                for item in items {
+                    objects.push(self.plist_value_to_guest(mem, item)?);
+                }
+                if !class_method && receiver != 0 {
+                    self.arrays.insert(receiver, objects);
+                    Ok(receiver)
+                } else {
+                    self.alloc_array_from(mem, objects)
+                }
+            }
             NativeMethod::ArrayCount => Ok(self
                 .arrays
                 .get(&receiver)
@@ -6928,12 +7380,61 @@ impl Objc64Runtime {
                 Ok(object)
             }
             NativeMethod::DefaultsGet => {
-                Ok(self.dict_lookup(mem, receiver, args.first().copied().unwrap_or(0)))
+                let key = args.first().copied().unwrap_or(0);
+                let value = self.dict_lookup(mem, receiver, key);
+                if value == 0
+                    && self.read_string_object(mem, key)?.as_deref() == Some("AppleLanguages")
+                {
+                    return self.call_native(
+                        NativeMethod::LocalePreferredLanguages,
+                        mem,
+                        receiver,
+                        class_address,
+                        false,
+                        &[],
+                    );
+                }
+                Ok(value)
+            }
+            NativeMethod::DefaultsBool | NativeMethod::DefaultsInteger => {
+                let key = args.first().copied().unwrap_or(0);
+                let obj = self.dict_lookup(mem, receiver, key);
+                if obj == 0 {
+                    return Ok(0);
+                }
+                let raw = if let Some(&f) = self.number_floats.get(&obj) {
+                    if matches!(method, NativeMethod::DefaultsBool) {
+                        (f != 0.0) as u64
+                    } else {
+                        f as i64 as u64
+                    }
+                } else if let Some(&n) = self.numbers.get(&obj) {
+                    if matches!(method, NativeMethod::DefaultsBool) {
+                        (n != 0) as u64
+                    } else {
+                        n
+                    }
+                } else if let Some(text) = self.read_string_object(mem, obj)? {
+                    let trimmed = text.trim();
+                    if matches!(method, NativeMethod::DefaultsBool) {
+                        let lower = trimmed.to_ascii_lowercase();
+                        (lower == "yes"
+                            || lower == "true"
+                            || lower == "1"
+                            || trimmed.parse::<f64>().is_ok_and(|v| v != 0.0))
+                            as u64
+                    } else {
+                        trimmed.parse::<i64>().unwrap_or(0) as u64
+                    }
+                } else {
+                    0
+                };
+                Ok(raw)
             }
             NativeMethod::DefaultsSet => {
                 let value = args.first().copied().unwrap_or(0);
                 let key = args.get(1).copied().unwrap_or(0);
-                self.dict_set(receiver, key, value);
+                self.dict_set(mem, receiver, key, value);
                 Ok(0)
             }
             NativeMethod::DefaultsRegister => {
@@ -6945,7 +7446,7 @@ impl Objc64Runtime {
                     .unwrap_or_default();
                 for (key, value) in entries {
                     if self.dict_lookup(mem, receiver, key) == 0 {
-                        self.dict_set(receiver, key, value);
+                        self.dict_set(mem, receiver, key, value);
                     }
                 }
                 Ok(0)
@@ -7065,7 +7566,7 @@ impl Objc64Runtime {
                 let dictionary = self.alloc_dictionary(mem)?;
                 let key = self.alloc_string(mem, "NSFileSize")?;
                 let value = self.alloc_number(mem, size)?;
-                self.dict_set(dictionary, key, value);
+                self.dict_set(mem, dictionary, key, value);
                 log!("NSFileManager fileAttributesAtPath: {path} size={size}");
                 Ok(dictionary)
             }
@@ -7272,11 +7773,26 @@ impl Objc64Runtime {
                 let path = self
                     .read_string_object(mem, args.first().copied().unwrap_or(0))?
                     .unwrap_or_default();
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                if bytes.is_empty() {
-                    log!("NSData dataWithContentsOfFile: {path} -> empty");
+                let read = std::fs::read(&path);
+                if !class_method && receiver != 0 {
+                    match read {
+                        Ok(bytes) => {
+                            self.datas.insert(receiver, bytes);
+                            self.data_pointers.remove(&receiver);
+                            Ok(receiver)
+                        }
+                        Err(_) => {
+                            log!("NSData initWithContentsOfFile: {path} -> nil");
+                            Ok(0)
+                        }
+                    }
+                } else {
+                    let bytes = read.unwrap_or_default();
+                    if bytes.is_empty() {
+                        log!("NSData dataWithContentsOfFile: {path} -> empty");
+                    }
+                    self.alloc_data(mem, bytes)
                 }
-                self.alloc_data(mem, bytes)
             }
             NativeMethod::DataWithUrl => {
                 let url = args.first().copied().unwrap_or(0);
@@ -7368,6 +7884,40 @@ impl Objc64Runtime {
                 self.data_pointers.insert(receiver, pointer);
                 Ok(pointer)
             }
+            NativeMethod::DataWriteToFile => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                let Some(target) = self.handle_path(&path, true) else {
+                    log!("NSData writeToFile: unavailable {path}");
+                    return Ok(0);
+                };
+                let bytes = self.data_bytes_current(mem, receiver);
+                match std::fs::write(&target, &bytes) {
+                    Ok(()) => {
+                        log!("NSData writeToFile: {path} ({} bytes) -> YES", bytes.len());
+                        Ok(1)
+                    }
+                    Err(e) => {
+                        log!("NSData writeToFile: {path} failed ({e})");
+                        Ok(0)
+                    }
+                }
+            }
+            NativeMethod::FileRemoveItem => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                let Some(target) = self.handle_path(&path, true) else {
+                    return Ok(0);
+                };
+                let ok = if target.is_dir() {
+                    std::fs::remove_dir_all(&target).is_ok()
+                } else {
+                    std::fs::remove_file(&target).is_ok()
+                };
+                Ok(ok as u64)
+            }
             NativeMethod::DataAppendBytes => {
                 let pointer = args.first().copied().unwrap_or(0);
                 let length = args.get(1).copied().unwrap_or(0).min(0x1000000) as usize;
@@ -7409,6 +7959,17 @@ impl Objc64Runtime {
                 self.data_pointers.insert(receiver, pointer);
                 Ok(pointer)
             }
+            NativeMethod::DataGetAllBytes => {
+                let destination = args.first().copied().unwrap_or(0);
+                if destination != 0 {
+                    let bytes = self.data_bytes_current(mem, receiver);
+                    if !bytes.is_empty() {
+                        mem.write_bytes(destination, &bytes)
+                            .ok_or("Could not copy NSData getBytes:")?;
+                    }
+                }
+                Ok(0)
+            }
             NativeMethod::DataGetBytes => {
                 let destination = args.first().copied().unwrap_or(0);
                 let length = args.get(1).copied().unwrap_or(0) as usize;
@@ -7417,7 +7978,21 @@ impl Objc64Runtime {
                     let count = length.min(bytes.len());
                     if count != 0 {
                         mem.write_bytes(destination, &bytes[..count])
-                            .ok_or("Could not copy NSData getBytes")?;
+                            .ok_or("Could not copy NSData getBytes:length:")?;
+                    }
+                }
+                Ok(0)
+            }
+            NativeMethod::DataGetBytesRange => {
+                let destination = args.first().copied().unwrap_or(0);
+                let location = args.get(1).copied().unwrap_or(0) as usize;
+                let length = args.get(2).copied().unwrap_or(0) as usize;
+                if destination != 0 && length != 0 {
+                    let bytes = self.data_bytes_current(mem, receiver);
+                    if location < bytes.len() {
+                        let end = location.saturating_add(length).min(bytes.len());
+                        mem.write_bytes(destination, &bytes[location..end])
+                            .ok_or("Could not copy NSData getBytes:range:")?;
                     }
                 }
                 Ok(0)
@@ -7446,6 +8021,12 @@ impl Objc64Runtime {
                 let index = args.first().copied().unwrap_or(0) as usize;
                 let result: String = text.chars().take(index).collect();
                 self.alloc_string(mem, &result)
+            }
+            NativeMethod::StringCharacterAtIndex => {
+                let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
+                let index = args.first().copied().unwrap_or(0) as usize;
+                let unit = text.encode_utf16().nth(index).unwrap_or(0);
+                Ok(u64::from(unit))
             }
             NativeMethod::StringSubstringFromIndex => {
                 let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
@@ -7476,7 +8057,87 @@ impl Objc64Runtime {
                     .unwrap_or(false);
                 Ok(found as u64)
             }
-            NativeMethod::CreateFile => Ok(1),
+            NativeMethod::CreateFile | NativeMethod::HandleOpen { .. } => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                let (read, write, create) = match method {
+                    NativeMethod::HandleOpen { read, write } => (read, write, false),
+                    _ => (false, true, true),
+                };
+                let Some(target) = self.handle_path(&path, write) else {
+                    log!("File unavailable: {path} write={write}");
+                    return Ok(0);
+                };
+                #[cfg(unix)]
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut options = std::fs::OpenOptions::new();
+                options
+                    .read(read)
+                    .write(write)
+                    .create(create)
+                    .truncate(create);
+                #[cfg(unix)]
+                options.custom_flags(libc::O_NOFOLLOW);
+                let Ok(mut file) = options.open(target) else {
+                    return Ok(0);
+                };
+                if create {
+                    use std::io::Write;
+                    let data = args.get(1).copied().unwrap_or(0);
+                    return Ok((data == 0
+                        || file.write_all(&self.data_bytes_current(mem, data)).is_ok())
+                        as u64);
+                }
+                let handle = self.alloc_for_class(mem, receiver)?;
+                self.handles.insert(handle, file);
+                Ok(handle)
+            }
+            NativeMethod::HandleClose => {
+                self.handles.remove(&receiver);
+                Ok(0)
+            }
+            NativeMethod::HandleRead
+            | NativeMethod::HandleWrite
+            | NativeMethod::HandleSeek
+            | NativeMethod::HandleEnd
+            | NativeMethod::HandleOffset
+            | NativeMethod::HandleTruncate
+            | NativeMethod::HandleSync => {
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let arg = args.first().copied().unwrap_or(0);
+                let data = matches!(method, NativeMethod::HandleWrite)
+                    .then(|| self.data_bytes_current(mem, arg));
+                let file = self
+                    .handles
+                    .get_mut(&receiver)
+                    .ok_or("Closed NSFileHandle")?;
+                let fail = |e: std::io::Error| format!("NSFileHandle {method:?}: {e}");
+                match method {
+                    NativeMethod::HandleRead => {
+                        let mut bytes = Vec::new();
+                        file.take(arg.min(64 * 1024 * 1024))
+                            .read_to_end(&mut bytes)
+                            .map_err(fail)?;
+                        return self.alloc_data(mem, bytes);
+                    }
+                    NativeMethod::HandleWrite => file
+                        .write_all(data.as_deref().unwrap_or_default())
+                        .map_err(fail)?,
+                    NativeMethod::HandleSeek => {
+                        file.seek(SeekFrom::Start(arg)).map_err(fail)?;
+                    }
+                    NativeMethod::HandleTruncate => {
+                        file.set_len(arg).map_err(fail)?;
+                        file.seek(SeekFrom::Start(arg)).map_err(fail)?;
+                    }
+                    NativeMethod::HandleEnd => return file.seek(SeekFrom::End(0)).map_err(fail),
+                    NativeMethod::HandleOffset => return file.stream_position().map_err(fail),
+                    NativeMethod::HandleSync => file.sync_all().map_err(fail)?,
+                    _ => unreachable!(),
+                }
+                Ok(0)
+            }
             NativeMethod::Null => self.singleton(mem, "NSNull"),
             NativeMethod::Zero => Ok(0),
             NativeMethod::StringHasPrefix => {
@@ -7562,7 +8223,7 @@ impl Objc64Runtime {
                 let value = args.first().copied().unwrap_or(0);
                 let key = args.get(1).copied().unwrap_or(0);
                 let number = self.alloc_number(mem, value)?;
-                self.dict_set(receiver, key, number);
+                self.dict_set(mem, receiver, key, number);
                 Ok(0)
             }
             NativeMethod::SetRootViewController => {
@@ -7572,34 +8233,93 @@ impl Objc64Runtime {
                 Ok(0)
             }
             NativeMethod::CurrentLocale => self.singleton(mem, "NSLocale"),
-            NativeMethod::LocaleIdentifier => self.alloc_string(mem, "en_US"),
-            NativeMethod::LocalePreferredLanguages => {
-                // Foundation guarantees a non-empty array; Unity's locale
-                // setup dereferences the first language code directly.
-                let language = self.alloc_string(mem, "en-US")?;
-                self.alloc_array_from(mem, vec![language])
-            }
-            NativeMethod::LocaleObjectForKey => {
-                let key = self
-                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
-                    .unwrap_or_default();
-                let key_lower = key.to_lowercase();
-                let value = if key_lower.contains("language") {
-                    "en"
-                } else if key_lower.contains("country") {
-                    "US"
-                } else if key_lower.contains("identifier") || key_lower == "locale" {
-                    "en_US"
+            NativeMethod::LocaleIdentifier | NativeMethod::LocaleObjectForKey => {
+                let lang = &self.languages[0];
+                let key = if matches!(method, NativeMethod::LocaleIdentifier) {
+                    "identifier".to_owned()
                 } else {
-                    "en"
+                    self.read_string_object(mem, args.first().copied().unwrap_or(0))?
+                        .unwrap_or_default()
+                        .to_lowercase()
                 };
-                self.alloc_string(mem, value)
+                let value =
+                    if key.contains("language") {
+                        lang.split(['-', '_'])
+                            .next()
+                            .unwrap_or_default()
+                            .to_string()
+                    } else if key.contains("country") {
+                        let Some(region) = self.region.as_deref().or_else(|| {
+                            lang.split(['-', '_']).skip(1).find(|part| part.len() == 2)
+                        }) else {
+                            return Ok(0);
+                        };
+                        region.to_uppercase()
+                    } else if key.contains("identifier") || key == "locale" {
+                        lang.replace('-', "_")
+                    } else {
+                        return Ok(0);
+                    };
+                self.alloc_string(mem, &value)
             }
-            NativeMethod::BundlePreferredLocalizations => {
-                let localized = self.alloc_string(mem, "en")?;
-                let array = self.alloc_array(mem)?;
-                self.arrays.entry(array).or_default().push(localized);
-                Ok(array)
+            NativeMethod::LocalePreferredLanguages
+            | NativeMethod::BundleLocalizations
+            | NativeMethod::BundlePreferredLocalizations
+            | NativeMethod::BundleMatchLanguages => {
+                let strings = |array: u64| -> Result<Vec<String>, String> {
+                    let mut values = Vec::new();
+                    for &obj in self.arrays.get(&array).into_iter().flatten() {
+                        if let Some(value) = self.read_string_object(mem, obj)? {
+                            values.push(value);
+                        }
+                    }
+                    Ok(values)
+                };
+                let values = match method {
+                    NativeMethod::LocalePreferredLanguages => self.languages.clone(),
+                    NativeMethod::BundleMatchLanguages => {
+                        let available = strings(args.first().copied().unwrap_or(0))?;
+                        let preferences = strings(args.get(1).copied().unwrap_or(0))?;
+                        matching_localizations(
+                            &available,
+                            if preferences.is_empty() {
+                                &self.languages
+                            } else {
+                                &preferences
+                            },
+                        )
+                    }
+                    _ => {
+                        let dir = self
+                            .bundle_paths
+                            .get(&receiver)
+                            .cloned()
+                            .unwrap_or_else(|| self.bundle_path());
+                        let mut available: Vec<_> = std::fs::read_dir(dir)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter_map(|entry| {
+                                entry
+                                    .file_name()
+                                    .to_str()?
+                                    .strip_suffix(".lproj")
+                                    .map(str::to_owned)
+                            })
+                            .collect();
+                        available.sort();
+                        if matches!(method, NativeMethod::BundleLocalizations) {
+                            available
+                        } else {
+                            matching_localizations(&available, &self.languages)
+                        }
+                    }
+                };
+                let objects = values
+                    .iter()
+                    .map(|value| self.alloc_string(mem, value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.alloc_array_from(mem, objects)
             }
             NativeMethod::DateFormatterStringFromDate => {
                 let date = args.first().copied().unwrap_or(0);
@@ -8724,6 +9444,212 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_key_value_survives_reboxing() {
+        let mut mem = Mem64::new();
+        let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+        rt.register_hle_class("NSObject", None).unwrap();
+        for name in ["NSString", "NSNumber", "NSDictionary"] {
+            rt.register_hle_class(name, Some("NSObject")).unwrap();
+        }
+        let dict = rt.alloc_dictionary(&mut mem).unwrap();
+        let class = rt.class_address("NSNumber").unwrap();
+        let uint = rt
+            .intern_selector(&mut mem, "numberWithUnsignedInt:")
+            .unwrap();
+        let wide = rt
+            .intern_selector(&mut mem, "numberWithUnsignedInteger:")
+            .unwrap();
+        let init = rt
+            .intern_selector(&mut mem, "initWithUnsignedInt:")
+            .unwrap();
+        let raw = 0x6_0000_0025;
+        let key = rt.msg_send(&mut mem, class, uint, &[raw]).unwrap();
+        let other = rt.msg_send(&mut mem, class, uint, &[37]).unwrap();
+        let full = rt.msg_send(&mut mem, class, wide, &[raw]).unwrap();
+        assert_eq!(rt.numbers[&full], raw);
+        assert_eq!(rt.numbers[&key], 37);
+        let boxed = rt.alloc_number(&mut mem, 0).unwrap();
+        rt.msg_send(&mut mem, boxed, init, &[raw]).unwrap();
+        assert_eq!(rt.numbers[&boxed], 37);
+        assert_ne!(key, other);
+        let float = rt.alloc_number_float(&mut mem, 37.0).unwrap();
+        let text = rt.alloc_string(&mut mem, "37").unwrap();
+        rt.call_native(
+            NativeMethod::DictSet,
+            &mut mem,
+            dict,
+            0,
+            false,
+            &[text, key],
+        )
+        .unwrap();
+        assert_eq!(rt.dict_lookup(&mem, dict, other), text);
+        assert_eq!(rt.dict_lookup(&mem, dict, text), 0);
+        rt.call_native(
+            NativeMethod::DictSet,
+            &mut mem,
+            dict,
+            0,
+            false,
+            &[key, other],
+        )
+        .unwrap();
+        assert_eq!(rt.dictionary_entries(dict).len(), 1);
+        assert_eq!(rt.dict_lookup(&mem, dict, float), key);
+        rt.call_native(NativeMethod::DictRemove, &mut mem, dict, 0, false, &[other])
+            .unwrap();
+        assert!(rt.dictionary_entries(dict).is_empty());
+        let big = rt.alloc_number(&mut mem, 1 << 54).unwrap();
+        let adjacent = rt.alloc_number(&mut mem, (1 << 54) + 1).unwrap();
+        rt.call_native(
+            NativeMethod::DictSet,
+            &mut mem,
+            dict,
+            0,
+            false,
+            &[text, big],
+        )
+        .unwrap();
+        assert_eq!(rt.dict_lookup(&mem, dict, adjacent), 0);
+    }
+
+    #[test]
+    fn locale_country_and_apple_languages_are_independent() {
+        let mut mem = Mem64::new();
+        let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+        rt.register_hle_class("NSObject", None).unwrap();
+        for name in ["NSString", "NSArray", "NSUserDefaults", "NSLocale"] {
+            rt.register_hle_class(name, Some("NSObject")).unwrap();
+        }
+        rt.languages = vec!["zh-Hans".into()];
+        rt.region = Some("SG".into());
+        let key = rt.alloc_string(&mut mem, "NSLocaleCountryCode").unwrap();
+        let region = rt
+            .call_native(
+                NativeMethod::LocaleObjectForKey,
+                &mut mem,
+                0,
+                0,
+                false,
+                &[key],
+            )
+            .unwrap();
+        assert_eq!(
+            rt.read_string_object(&mem, region).unwrap().as_deref(),
+            Some("SG")
+        );
+        let key = rt.alloc_string(&mut mem, "AppleLanguages").unwrap();
+        let defaults = rt.singleton(&mut mem, "NSUserDefaults").unwrap();
+        let list = rt
+            .call_native(
+                NativeMethod::DefaultsGet,
+                &mut mem,
+                defaults,
+                0,
+                false,
+                &[key],
+            )
+            .unwrap();
+        let first = rt.arrays[&list][0];
+        assert_eq!(
+            rt.read_string_object(&mem, first).unwrap().as_deref(),
+            Some("zh-Hans")
+        );
+        rt.dict_set(&mem, defaults, key, region);
+        assert_eq!(
+            rt.call_native(
+                NativeMethod::DefaultsGet,
+                &mut mem,
+                defaults,
+                0,
+                false,
+                &[key]
+            )
+            .unwrap(),
+            region
+        );
+    }
+
+    #[test]
+    fn bundle_matches_chinese_script_and_falls_back_to_available_languages() {
+        let choices = vec!["English".to_string(), "zh-Hans".into(), "zh-Hant".into()];
+        assert_eq!(
+            matching_localizations(&choices, &["zh-CN".into()]),
+            ["zh-Hans"]
+        );
+        assert_eq!(
+            matching_localizations(&choices, &["zh-TW".into()]),
+            ["zh-Hant"]
+        );
+        assert_eq!(
+            matching_localizations(&choices, &["fr".into()]),
+            ["English"]
+        );
+        assert!(matching_localizations(&[], &["en".into()]).is_empty());
+    }
+
+    #[test]
+    fn file_handle_roundtrip_and_path_boundaries() {
+        use NativeMethod::*;
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).unwrap();
+        objc.register_hle_class("NSObject", None).unwrap();
+        for name in ["NSString", "NSData", "NSFileHandle", "NSFileManager"] {
+            objc.register_hle_class(name, Some("NSObject")).unwrap();
+        }
+        assert!(!is_deep_foundation_method(StringWithCStringEncoding));
+        let root = std::env::temp_dir().join(format!(
+            "pome-fh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let docs = root.join("Documents");
+        std::fs::create_dir(&docs).unwrap();
+        objc.documents_root = Some(docs.clone());
+        let outside = root.join("asset");
+        std::fs::write(&outside, b"test").unwrap();
+        assert!(objc
+            .handle_path(docs.join("../asset").to_str().unwrap(), true)
+            .is_none());
+        assert!(objc.handle_path(outside.to_str().unwrap(), false).is_none());
+        objc.set_bundle_path(root.to_string_lossy());
+        assert!(objc.handle_path(outside.to_str().unwrap(), false).is_some());
+        assert!(objc.handle_path(outside.to_str().unwrap(), true).is_none());
+        let path = objc
+            .alloc_string(&mut mem, docs.join("slot").to_str().unwrap())
+            .unwrap();
+        let data = objc.alloc_data(&mut mem, b"abc".to_vec()).unwrap();
+        let class = objc.class_address("NSFileHandle").unwrap();
+        let manager = objc.class_address("NSFileManager").unwrap();
+        let mut call = |m, recv, args: &[u64]| {
+            objc.call_native(m, &mut mem, recv, class, recv == class, args)
+                .unwrap()
+        };
+        let open = HandleOpen {
+            read: true,
+            write: true,
+        };
+        assert_eq!(call(open, class, &[path]), 0);
+        assert_eq!(call(CreateFile, manager, &[path, 0]), 1);
+        let h = call(open, class, &[path]);
+        assert_ne!(h, 0);
+        call(HandleWrite, h, &[data]);
+        assert_eq!(call(HandleOffset, h, &[]), 3);
+        call(HandleSeek, h, &[1]);
+        let read = call(HandleRead, h, &[10]);
+        call(HandleTruncate, h, &[1]);
+        assert_eq!(call(HandleEnd, h, &[]), 1);
+        call(HandleClose, h, &[]);
+        assert_eq!(objc.data_bytes_current(&mem, read), b"bc");
+        assert!(objc.handles.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn foundation_gap_selectors_report_real_values() {
         let mut mem = Mem64::new();
         map_strings(&mut mem, 0x1_0000_4000);
@@ -9325,6 +10251,184 @@ mod tests {
     }
 
     #[test]
+    fn nsnumber_signed_int_and_compare_preserve_negative_values() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        let number_class = objc.stub_class("NSNumber").expect("NSNumber");
+        // AArch64 callers pass `mov w2, #-1`, leaving the upper 32 bits zero.
+        let neg_one = objc
+            .call_native(
+                NativeMethod::NumberInt,
+                &mut mem,
+                number_class,
+                number_class,
+                true,
+                &[u32::MAX as u64],
+            )
+            .unwrap();
+        let int_val = objc
+            .call_native(
+                NativeMethod::NumberIntValue,
+                &mut mem,
+                neg_one,
+                number_class,
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(int_val as i64, -1);
+
+        let one = objc
+            .call_native(
+                NativeMethod::NumberInt,
+                &mut mem,
+                number_class,
+                number_class,
+                true,
+                &[1],
+            )
+            .unwrap();
+        let cmp = objc
+            .call_native(
+                NativeMethod::NumberCompare,
+                &mut mem,
+                neg_one,
+                number_class,
+                false,
+                &[one],
+            )
+            .unwrap();
+        assert_eq!(cmp as i64, -1);
+        let eq = objc
+            .call_native(
+                NativeMethod::NumberIsEqual,
+                &mut mem,
+                neg_one,
+                number_class,
+                false,
+                &[neg_one],
+            )
+            .unwrap();
+        assert_eq!(eq, 1);
+    }
+
+    #[test]
+    fn nsdata_get_bytes_variants_copy_full_prefix_and_range() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        let data_class = objc.stub_class("NSData").expect("NSData");
+        let data = objc.alloc_data(&mut mem, b"ABCDEF".to_vec()).unwrap();
+        let dst = objc.alloc(0x100, 8).expect("alloc");
+
+        objc.call_native(
+            NativeMethod::DataGetAllBytes,
+            &mut mem,
+            data,
+            data_class,
+            false,
+            &[dst],
+        )
+        .unwrap();
+        assert_eq!(mem.read_bytes(dst, 6).unwrap(), b"ABCDEF");
+
+        objc.call_native(
+            NativeMethod::DataGetBytes,
+            &mut mem,
+            data,
+            data_class,
+            false,
+            &[dst + 0x10, 3],
+        )
+        .unwrap();
+        assert_eq!(mem.read_bytes(dst + 0x10, 3).unwrap(), b"ABC");
+
+        objc.call_native(
+            NativeMethod::DataGetBytesRange,
+            &mut mem,
+            data,
+            data_class,
+            false,
+            &[dst + 0x20, 2, 3],
+        )
+        .unwrap();
+        assert_eq!(mem.read_bytes(dst + 0x20, 3).unwrap(), b"CDE");
+    }
+
+    #[test]
+    fn dictionary_and_array_with_contents_of_file_parse_plists() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        let _ = objc.stub_class("NSString").expect("NSString");
+        let dict_class = objc.stub_class("NSDictionary").expect("NSDictionary");
+        let array_class = objc.stub_class("NSArray").expect("NSArray");
+
+        let dir = std::env::temp_dir();
+        let dict_path = dir.join("pomehle_test_dict.plist");
+        let mut root = plist::Dictionary::new();
+        root.insert(
+            "Title".into(),
+            plist::Value::Array(vec![plist::Value::String("Hello".into())]),
+        );
+        plist::Value::Dictionary(root)
+            .to_file_binary(&dict_path)
+            .expect("write binary plist");
+
+        let path_obj = objc
+            .alloc_string(&mut mem, dict_path.to_str().unwrap())
+            .unwrap();
+        let dict = objc
+            .call_native(
+                NativeMethod::DictWithContentsOfFile,
+                &mut mem,
+                dict_class,
+                dict_class,
+                true,
+                &[path_obj],
+            )
+            .unwrap();
+        assert_ne!(dict, 0);
+        let key = objc.alloc_string(&mut mem, "Title").unwrap();
+        let title_arr = objc
+            .call_native(
+                NativeMethod::DictGet,
+                &mut mem,
+                dict,
+                dict_class,
+                false,
+                &[key],
+            )
+            .unwrap();
+        let items = objc.array_objects(title_arr).cloned().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            objc.read_string_object(&mem, items[0]).unwrap().as_deref(),
+            Some("Hello")
+        );
+
+        let arr_path = dir.join("pomehle_test_arr.plist");
+        plist::Value::Array(vec![plist::Value::String("Item1".into())])
+            .to_file_xml(&arr_path)
+            .expect("write xml plist");
+        let arr_path_obj = objc
+            .alloc_string(&mut mem, arr_path.to_str().unwrap())
+            .unwrap();
+        let arr = objc
+            .call_native(
+                NativeMethod::ArrayWithContentsOfFile,
+                &mut mem,
+                array_class,
+                array_class,
+                true,
+                &[arr_path_obj],
+            )
+            .unwrap();
+        assert_eq!(objc.array_objects(arr).unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(&dict_path);
+        let _ = std::fs::remove_file(&arr_path);
+    }
+
+    #[test]
     fn image_without_objc_classlist_loads_zero_classes() {
         let mut mem = Mem64::new();
         let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
@@ -9343,5 +10447,155 @@ mod tests {
             chained_fixups: None,
         };
         assert_eq!(objc.load_image(&image, &mem).unwrap(), 0);
+    }
+
+    #[test]
+    fn user_defaults_bool_integer_and_float_for_key_read_registered_and_set_values() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        for name in [
+            "NSObject",
+            "NSString",
+            "NSNumber",
+            "NSDictionary",
+            "NSUserDefaults",
+        ] {
+            let _ = objc.stub_class(name).unwrap();
+        }
+        let defaults_cls = objc.class_address("NSUserDefaults").unwrap();
+        let defaults = objc
+            .call_native(
+                NativeMethod::DefaultsStandard,
+                &mut mem,
+                defaults_cls,
+                defaults_cls,
+                true,
+                &[],
+            )
+            .unwrap();
+        let k_sound = objc.alloc_string(&mut mem, "soundEnabled").unwrap();
+        let k_level = objc.alloc_string(&mut mem, "difficulty").unwrap();
+        let k_vol = objc.alloc_string(&mut mem, "musicVolume").unwrap();
+
+        // Missing keys default to 0 / 0.0.
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::DefaultsBool,
+                &mut mem,
+                defaults,
+                defaults_cls,
+                false,
+                &[k_sound]
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::DefaultsInteger,
+                &mut mem,
+                defaults,
+                defaults_cls,
+                false,
+                &[k_level]
+            )
+            .unwrap(),
+            0
+        );
+
+        // Register defaults via dictionary (like Fieldrunners audio settings).
+        let reg = objc.alloc_dictionary(&mut mem).unwrap();
+        let yes_num = objc.alloc_number(&mut mem, 1).unwrap();
+        let level_num = objc.alloc_number(&mut mem, 3).unwrap();
+        let vol_num = objc.alloc_number_float(&mut mem, 0.75).unwrap();
+        objc.dict_set(&mut mem, reg, k_sound, yes_num);
+        objc.dict_set(&mut mem, reg, k_level, level_num);
+        objc.dict_set(&mut mem, reg, k_vol, vol_num);
+        objc.call_native(
+            NativeMethod::DefaultsRegister,
+            &mut mem,
+            defaults,
+            defaults_cls,
+            false,
+            &[reg],
+        )
+        .unwrap();
+
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::DefaultsBool,
+                &mut mem,
+                defaults,
+                defaults_cls,
+                false,
+                &[k_sound]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::DefaultsInteger,
+                &mut mem,
+                defaults,
+                defaults_cls,
+                false,
+                &[k_level]
+            )
+            .unwrap(),
+            3
+        );
+        assert!((defaults_double(&objc, &mem, defaults, k_vol).unwrap() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nsdata_write_to_file_and_remove_item_roundtrip() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        for name in ["NSString", "NSData", "NSMutableData", "NSFileManager"] {
+            let _ = objc.stub_class(name).unwrap();
+        }
+        let dir = std::env::temp_dir().join("pomehle_nsdata_write_test");
+        let _ = std::fs::create_dir_all(&dir);
+        objc.documents_root = Some(dir.clone());
+        let file_path = dir.join("test_save.sav");
+        let _ = std::fs::remove_file(&file_path);
+
+        let payload = b"FIELDRUNNERS_SAVE_V1".to_vec();
+        let data = objc.alloc_data(&mut mem, payload.clone()).unwrap();
+        let path_obj = objc
+            .alloc_string(&mut mem, file_path.to_str().unwrap())
+            .unwrap();
+        let data_cls = objc.class_address("NSData").unwrap();
+        let fm_cls = objc.class_address("NSFileManager").unwrap();
+
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::DataWriteToFile,
+                &mut mem,
+                data,
+                data_cls,
+                false,
+                &[path_obj, 1],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::FileRemoveItem,
+                &mut mem,
+                fm_cls,
+                fm_cls,
+                false,
+                &[path_obj, 0],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(!file_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

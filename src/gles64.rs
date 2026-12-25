@@ -21,7 +21,8 @@ use PomeHLE_gl_bindings::gl21compat as gl;
 #[cfg(target_os = "android")]
 use PomeHLE_gl_bindings::gles11 as gl;
 
-const STRING_ARENA_BASE: u64 = 0x5000_0000;
+// Native mappings must stay above the 4 GiB Mach-O __PAGEZERO guard.
+const STRING_ARENA_BASE: u64 = 0x5_1000_0000;
 const STRING_ARENA_SIZE: u64 = 0x1_0000;
 
 const GL_COLOR_ATTACHMENT0_OES: u32 = 0x8ce0;
@@ -62,14 +63,30 @@ const GL_TRIANGLE_STRIP: u32 = 0x0005;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_FLOAT: u32 = 0x1406;
 
-#[derive(Clone, Copy, Default)]
+const GL_VERTEX_ARRAY_POINTER: u32 = 0x808e;
+const GL_NORMAL_ARRAY_POINTER: u32 = 0x808f;
+const GL_COLOR_ARRAY_POINTER: u32 = 0x8090;
+const GL_TEXTURE_COORD_ARRAY_POINTER: u32 = 0x8092;
+
+#[derive(Clone, Copy)]
 struct ClientPtr {
     size: i32,
     kind: u32,
     stride: i32,
     ptr: u64,
     vbo: u32,
-    valid: bool,
+}
+
+impl Default for ClientPtr {
+    fn default() -> Self {
+        Self {
+            size: 4,
+            kind: GL_FLOAT,
+            stride: 0,
+            ptr: 0,
+            vbo: 0,
+        }
+    }
 }
 
 pub struct Gles64 {
@@ -97,6 +114,8 @@ pub struct Gles64 {
     color_array_enabled: bool,
     normal_array_enabled: bool,
     vertex_ptr: ClientPtr,
+    normal_ptr: u64,
+    color_ptr: u64,
     texcoord_ptr: [ClientPtr; 8],
     present_fb: u32,
     present_rb: u32,
@@ -139,6 +158,8 @@ impl Gles64 {
             color_array_enabled: false,
             normal_array_enabled: false,
             vertex_ptr: ClientPtr::default(),
+            normal_ptr: 0,
+            color_ptr: 0,
             texcoord_ptr: [ClientPtr::default(); 8],
             present_fb: 0,
             present_rb: 0,
@@ -235,6 +256,14 @@ impl Gles64 {
             gl::Disable(GL_SCISSOR_TEST);
             gl::Disable(GL_CULL_FACE);
             gl::Disable(GL_ALPHA_TEST);
+            let lighting_was_on = gl::IsEnabled(0x0B50) != 0;
+            let fog_was_on = gl::IsEnabled(0x0B60) != 0;
+            if lighting_was_on {
+                gl::Disable(0x0B50);
+            }
+            if fog_was_on {
+                gl::Disable(0x0B60);
+            }
             gl::ColorMask(1, 1, 1, 1);
             gl::Viewport(0, 0, drawable.0, drawable.1);
             gl::ClearColor(0.0, 0.0, 0.0, 1.0);
@@ -284,26 +313,21 @@ impl Gles64 {
             gl::ActiveTexture(GL_TEXTURE0 + self.active_texture_unit as u32);
             gl::ClientActiveTexture(GL_TEXTURE0 + self.client_active_unit as u32);
 
-            if self.vertex_ptr.valid {
-                gl::BindBuffer(GL_ARRAY_BUFFER, self.vertex_ptr.vbo);
-                gl::VertexPointer(
-                    self.vertex_ptr.size,
-                    self.vertex_ptr.kind,
-                    self.vertex_ptr.stride,
-                    self.vertex_ptr.ptr as *const c_void,
-                );
-            }
-            if self.texcoord_ptr[0].valid {
-                gl::ClientActiveTexture(GL_TEXTURE0);
-                gl::BindBuffer(GL_ARRAY_BUFFER, self.texcoord_ptr[0].vbo);
-                gl::TexCoordPointer(
-                    self.texcoord_ptr[0].size,
-                    self.texcoord_ptr[0].kind,
-                    self.texcoord_ptr[0].stride,
-                    self.texcoord_ptr[0].ptr as *const c_void,
-                );
-                gl::ClientActiveTexture(GL_TEXTURE0 + self.client_active_unit as u32);
-            }
+            // Restore even the initial null arrays. Never leave pointers
+            // into this presentation frame on the host GL context.
+            let vertex = self.vertex_ptr;
+            gl::BindBuffer(GL_ARRAY_BUFFER, vertex.vbo);
+            gl::VertexPointer(
+                vertex.size,
+                vertex.kind,
+                vertex.stride,
+                vertex.ptr as *const c_void,
+            );
+            let uv = self.texcoord_ptr[0];
+            gl::ClientActiveTexture(GL_TEXTURE0);
+            gl::BindBuffer(GL_ARRAY_BUFFER, uv.vbo);
+            gl::TexCoordPointer(uv.size, uv.kind, uv.stride, uv.ptr as *const c_void);
+            gl::ClientActiveTexture(GL_TEXTURE0 + self.client_active_unit as u32);
             gl::BindBuffer(GL_ARRAY_BUFFER, self.bound_array_buffer);
 
             if !self.vertex_array_enabled {
@@ -334,6 +358,12 @@ impl Gles64 {
             }
             if self.alpha_test_enabled {
                 gl::Enable(GL_ALPHA_TEST);
+            }
+            if lighting_was_on {
+                gl::Enable(0x0B50);
+            }
+            if fog_was_on {
+                gl::Enable(0x0B60);
             }
             gl::ClearColor(
                 self.clear_color[0],
@@ -386,6 +416,104 @@ impl Gles64 {
         let u32_at = |i: usize| a(i) as u32;
         let i32_at = |i: usize| a(i) as i32;
 
+        // Guest client array state is independent of the temporary arrays
+        // used when presenting the window. A pointer can also be a VBO byte
+        // offset. Preserve all 64 bits without dereferencing or translating it.
+        match name {
+            "glGetPointerv" => {
+                let pointer = match u32_at(0) {
+                    GL_VERTEX_ARRAY_POINTER => self.vertex_ptr.ptr,
+                    GL_NORMAL_ARRAY_POINTER => self.normal_ptr,
+                    GL_COLOR_ARRAY_POINTER => self.color_ptr,
+                    GL_TEXTURE_COORD_ARRAY_POINTER => {
+                        self.texcoord_ptr[self.client_active_unit].ptr
+                    }
+                    _ => {
+                        // Let the driver set the GL error for invalid queries.
+                        #[cfg(any(target_os = "android", target_os = "macos"))]
+                        if self.native_ready {
+                            let mut unused = std::ptr::null_mut();
+                            unsafe { gl::GetPointerv(u32_at(0), &raw mut unused) };
+                        }
+                        return Ok(0);
+                    }
+                };
+                if a(1) != 0 {
+                    mem.write_u64(a(1), pointer)
+                        .ok_or_else(|| format!("glGetPointerv: unmapped output {:#x}", a(1)))?;
+                }
+                return Ok(0);
+            }
+            "glClientActiveTexture" => {
+                let unit = u32_at(0).wrapping_sub(GL_TEXTURE0) as usize;
+                if unit < self.texcoord_ptr.len() {
+                    self.client_active_unit = unit;
+                }
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                if self.native_ready {
+                    unsafe { gl::ClientActiveTexture(u32_at(0)) };
+                }
+                return Ok(0);
+            }
+            "glBindBuffer" => {
+                match u32_at(0) {
+                    GL_ARRAY_BUFFER => self.bound_array_buffer = u32_at(1),
+                    GL_ELEMENT_ARRAY_BUFFER => self.bound_element_buffer = u32_at(1),
+                    _ => {}
+                }
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                if self.native_ready {
+                    unsafe { gl::BindBuffer(u32_at(0), u32_at(1)) };
+                }
+                return Ok(0);
+            }
+            "glVertexPointer" | "glTexCoordPointer" | "glColorPointer" | "glNormalPointer" => {
+                let first = usize::from(name != "glNormalPointer");
+                let size = if first == 0 { 3 } else { i32_at(0) };
+                let kind = u32_at(first);
+                let stride = i32_at(first + 1);
+                let ptr = a(first + 2);
+                // Invalid setters leave the previous pointer intact.
+                const GL_BYTE: u32 = 0x1400;
+                const GL_SHORT: u32 = 0x1402;
+                const GL_FIXED: u32 = 0x140c;
+                let valid = if name == "glColorPointer" {
+                    size == 4 && matches!(kind, GL_UNSIGNED_BYTE | GL_FLOAT | GL_FIXED)
+                } else {
+                    (2..=4).contains(&size)
+                        && matches!(kind, GL_BYTE | GL_SHORT | GL_FLOAT | GL_FIXED)
+                };
+                if valid && stride >= 0 {
+                    let array = ClientPtr {
+                        size,
+                        kind,
+                        stride,
+                        ptr,
+                        vbo: self.bound_array_buffer,
+                    };
+                    match name {
+                        "glVertexPointer" => self.vertex_ptr = array,
+                        "glTexCoordPointer" => self.texcoord_ptr[self.client_active_unit] = array,
+                        "glColorPointer" => self.color_ptr = ptr,
+                        _ => self.normal_ptr = ptr,
+                    }
+                }
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                if self.native_ready {
+                    let p = ptr as *const c_void;
+                    unsafe {
+                        match name {
+                            "glVertexPointer" => gl::VertexPointer(size, kind, stride, p),
+                            "glTexCoordPointer" => gl::TexCoordPointer(size, kind, stride, p),
+                            "glColorPointer" => gl::ColorPointer(size, kind, stride, p),
+                            _ => gl::NormalPointer(kind, stride, p),
+                        }
+                    }
+                }
+                return Ok(0);
+            }
+            _ => {}
+        }
         if name == "glGetString" {
             let text = match u32_at(0) {
                 0x1f00 => "Imagination Technologies",
@@ -609,17 +737,7 @@ impl Gles64 {
                     }
                     Ok(0)
                 }
-                "glBindBuffer" => {
-                    let target = u32_at(0);
-                    let buf = u32_at(1);
-                    if target == GL_ARRAY_BUFFER {
-                        self.bound_array_buffer = buf;
-                    } else if target == GL_ELEMENT_ARRAY_BUFFER {
-                        self.bound_element_buffer = buf;
-                    }
-                    gl::BindBuffer(target, buf);
-                    Ok(0)
-                }
+
                 "glBufferData" => {
                     gl::BufferData(u32_at(0), a(1) as isize, a(2) as *const c_void, u32_at(3));
                     Ok(0)
@@ -663,14 +781,7 @@ impl Gles64 {
                     gl::ActiveTexture(u32_at(0));
                     Ok(0)
                 }
-                "glClientActiveTexture" => {
-                    let unit = u32_at(0).saturating_sub(GL_TEXTURE0) as usize;
-                    if unit < self.texcoord_ptr.len() {
-                        self.client_active_unit = unit;
-                    }
-                    gl::ClientActiveTexture(u32_at(0));
-                    Ok(0)
-                }
+
                 "glTexImage2D" => {
                     let target = u32_at(0);
                     let level = i32_at(1);
@@ -969,15 +1080,6 @@ impl Gles64 {
                 "glViewport" => {
                     let (x, y, w, h) = (i32_at(0), i32_at(1), i32_at(2), i32_at(3));
                     self.viewport = (x, y, w, h);
-                    if self.bound_framebuffer == self.present_fb
-                        && self.present_tex != 0
-                        && w > 0
-                        && h > 0
-                        && (w as u32, h as u32) != self.present_size
-                    {
-                        self.ensure_present_texture(w as u32, h as u32);
-                        self.renderbuffer_size = (w, h);
-                    }
                     gl::Viewport(x, y, w, h);
                     Ok(0)
                 }
@@ -1122,38 +1224,6 @@ impl Gles64 {
                 }
 
                 // ----- Vertex Arrays & Draw Calls -----
-                "glVertexPointer" => {
-                    self.vertex_ptr = ClientPtr {
-                        size: i32_at(0),
-                        kind: u32_at(1),
-                        stride: i32_at(2),
-                        ptr: a(3),
-                        vbo: self.bound_array_buffer,
-                        valid: true,
-                    };
-                    gl::VertexPointer(i32_at(0), u32_at(1), i32_at(2), a(3) as *const c_void);
-                    Ok(0)
-                }
-                "glTexCoordPointer" => {
-                    self.texcoord_ptr[self.client_active_unit] = ClientPtr {
-                        size: i32_at(0),
-                        kind: u32_at(1),
-                        stride: i32_at(2),
-                        ptr: a(3),
-                        vbo: self.bound_array_buffer,
-                        valid: true,
-                    };
-                    gl::TexCoordPointer(i32_at(0), u32_at(1), i32_at(2), a(3) as *const c_void);
-                    Ok(0)
-                }
-                "glColorPointer" => {
-                    gl::ColorPointer(i32_at(0), u32_at(1), i32_at(2), a(3) as *const c_void);
-                    Ok(0)
-                }
-                "glNormalPointer" => {
-                    gl::NormalPointer(u32_at(0), i32_at(1), a(2) as *const c_void);
-                    Ok(0)
-                }
                 "glDrawArrays" => {
                     if self.first_draw.is_none() {
                         self.first_draw = Some(format!(
@@ -1200,9 +1270,533 @@ impl Gles64 {
                     Ok(0)
                 }
                 "glIsEnabled" => Ok(gl::IsEnabled(u32_at(0)) as u64),
+                "glCopyTexImage2D" => {
+                    gl::CopyTexImage2D(
+                        u32_at(0),
+                        i32_at(1),
+                        u32_at(2),
+                        i32_at(3),
+                        i32_at(4),
+                        i32_at(5),
+                        i32_at(6),
+                        i32_at(7),
+                    );
+                    Ok(0)
+                }
+                "glCopyTexSubImage2D" => {
+                    gl::CopyTexSubImage2D(
+                        u32_at(0),
+                        i32_at(1),
+                        i32_at(2),
+                        i32_at(3),
+                        i32_at(4),
+                        i32_at(5),
+                        i32_at(6),
+                        i32_at(7),
+                    );
+                    Ok(0)
+                }
+
+                // ----- OpenGL ES 1.1 Fixed-Point (16.16 GLfixed) -----
+                "glClearColorx" => {
+                    let (r, g, b, al) = (
+                        fixed_to_f32(i32_at(0)),
+                        fixed_to_f32(i32_at(1)),
+                        fixed_to_f32(i32_at(2)),
+                        fixed_to_f32(i32_at(3)),
+                    );
+                    self.clear_color = [r, g, b, al];
+                    #[cfg(target_os = "android")]
+                    gl::ClearColorx(i32_at(0), i32_at(1), i32_at(2), i32_at(3));
+                    #[cfg(not(target_os = "android"))]
+                    gl::ClearColor(r, g, b, al);
+                    Ok(0)
+                }
+                "glClearDepthx" => {
+                    #[cfg(target_os = "android")]
+                    gl::ClearDepthx(i32_at(0));
+                    #[cfg(not(target_os = "android"))]
+                    gl::ClearDepth(fixed_to_f32(i32_at(0)) as f64);
+                    Ok(0)
+                }
+                "glColor4x" => {
+                    #[cfg(target_os = "android")]
+                    gl::Color4x(i32_at(0), i32_at(1), i32_at(2), i32_at(3));
+                    #[cfg(not(target_os = "android"))]
+                    gl::Color4f(
+                        fixed_to_f32(i32_at(0)),
+                        fixed_to_f32(i32_at(1)),
+                        fixed_to_f32(i32_at(2)),
+                        fixed_to_f32(i32_at(3)),
+                    );
+                    Ok(0)
+                }
+                "glAlphaFuncx" => {
+                    #[cfg(target_os = "android")]
+                    gl::AlphaFuncx(u32_at(0), i32_at(1));
+                    #[cfg(not(target_os = "android"))]
+                    gl::AlphaFunc(u32_at(0), fixed_to_f32(i32_at(1)));
+                    Ok(0)
+                }
+                "glDepthRangex" => {
+                    #[cfg(target_os = "android")]
+                    gl::DepthRangex(i32_at(0), i32_at(1));
+                    #[cfg(not(target_os = "android"))]
+                    gl::DepthRange(
+                        fixed_to_f32(i32_at(0)) as f64,
+                        fixed_to_f32(i32_at(1)) as f64,
+                    );
+                    Ok(0)
+                }
+                "glOrthox" => {
+                    #[cfg(target_os = "android")]
+                    gl::Orthox(
+                        i32_at(0),
+                        i32_at(1),
+                        i32_at(2),
+                        i32_at(3),
+                        i32_at(4),
+                        i32_at(5),
+                    );
+                    #[cfg(not(target_os = "android"))]
+                    gl::Ortho(
+                        fixed_to_f32(i32_at(0)) as f64,
+                        fixed_to_f32(i32_at(1)) as f64,
+                        fixed_to_f32(i32_at(2)) as f64,
+                        fixed_to_f32(i32_at(3)) as f64,
+                        fixed_to_f32(i32_at(4)) as f64,
+                        fixed_to_f32(i32_at(5)) as f64,
+                    );
+                    Ok(0)
+                }
+                "glFrustumx" => {
+                    #[cfg(target_os = "android")]
+                    gl::Frustumx(
+                        i32_at(0),
+                        i32_at(1),
+                        i32_at(2),
+                        i32_at(3),
+                        i32_at(4),
+                        i32_at(5),
+                    );
+                    #[cfg(not(target_os = "android"))]
+                    gl::Frustum(
+                        fixed_to_f32(i32_at(0)) as f64,
+                        fixed_to_f32(i32_at(1)) as f64,
+                        fixed_to_f32(i32_at(2)) as f64,
+                        fixed_to_f32(i32_at(3)) as f64,
+                        fixed_to_f32(i32_at(4)) as f64,
+                        fixed_to_f32(i32_at(5)) as f64,
+                    );
+                    Ok(0)
+                }
+                "glTranslatex" => {
+                    #[cfg(target_os = "android")]
+                    gl::Translatex(i32_at(0), i32_at(1), i32_at(2));
+                    #[cfg(not(target_os = "android"))]
+                    gl::Translatef(
+                        fixed_to_f32(i32_at(0)),
+                        fixed_to_f32(i32_at(1)),
+                        fixed_to_f32(i32_at(2)),
+                    );
+                    Ok(0)
+                }
+                "glScalex" => {
+                    #[cfg(target_os = "android")]
+                    gl::Scalex(i32_at(0), i32_at(1), i32_at(2));
+                    #[cfg(not(target_os = "android"))]
+                    gl::Scalef(
+                        fixed_to_f32(i32_at(0)),
+                        fixed_to_f32(i32_at(1)),
+                        fixed_to_f32(i32_at(2)),
+                    );
+                    Ok(0)
+                }
+                "glRotatex" => {
+                    #[cfg(target_os = "android")]
+                    gl::Rotatex(i32_at(0), i32_at(1), i32_at(2), i32_at(3));
+                    #[cfg(not(target_os = "android"))]
+                    gl::Rotatef(
+                        fixed_to_f32(i32_at(0)),
+                        fixed_to_f32(i32_at(1)),
+                        fixed_to_f32(i32_at(2)),
+                        fixed_to_f32(i32_at(3)),
+                    );
+                    Ok(0)
+                }
+                "glLoadMatrixx" => {
+                    if a(0) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::LoadMatrixx(a(0) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(0) as *const i32, 16);
+                            let mat: [f32; 16] = std::array::from_fn(|i| fixed_to_f32(src[i]));
+                            gl::LoadMatrixf(mat.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glMultMatrixx" => {
+                    if a(0) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::MultMatrixx(a(0) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(0) as *const i32, 16);
+                            let mat: [f32; 16] = std::array::from_fn(|i| fixed_to_f32(src[i]));
+                            gl::MultMatrixf(mat.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glTexParameterx" => {
+                    #[cfg(target_os = "android")]
+                    gl::TexParameterx(u32_at(0), u32_at(1), i32_at(2));
+                    #[cfg(not(target_os = "android"))]
+                    gl::TexParameteri(u32_at(0), u32_at(1), i32_at(2));
+                    Ok(0)
+                }
+                "glTexParameterxv" => {
+                    if a(2) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::TexParameterxv(u32_at(0), u32_at(1), a(2) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        gl::TexParameteriv(u32_at(0), u32_at(1), a(2) as *const i32);
+                    }
+                    Ok(0)
+                }
+                "glTexEnvx" => {
+                    #[cfg(target_os = "android")]
+                    gl::TexEnvx(u32_at(0), u32_at(1), i32_at(2));
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let pname = u32_at(1);
+                        if matches!(pname, 0x8573 | 0x0D1C) {
+                            gl::TexEnvf(u32_at(0), pname, fixed_to_f32(i32_at(2)));
+                        } else {
+                            gl::TexEnvi(u32_at(0), pname, i32_at(2));
+                        }
+                    }
+                    Ok(0)
+                }
+                "glTexEnvxv" => {
+                    if a(2) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::TexEnvxv(u32_at(0), u32_at(1), a(2) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let pname = u32_at(1);
+                            if pname == 0x2201 {
+                                let src = std::slice::from_raw_parts(a(2) as *const i32, 4);
+                                let v: [f32; 4] = std::array::from_fn(|i| fixed_to_f32(src[i]));
+                                gl::TexEnvfv(u32_at(0), pname, v.as_ptr());
+                            } else {
+                                gl::TexEnviv(u32_at(0), pname, a(2) as *const i32);
+                            }
+                        }
+                    }
+                    Ok(0)
+                }
+                "glLightx" => {
+                    #[cfg(target_os = "android")]
+                    gl::Lightx(u32_at(0), u32_at(1), i32_at(2));
+                    #[cfg(not(target_os = "android"))]
+                    gl::Lightf(u32_at(0), u32_at(1), fixed_to_f32(i32_at(2)));
+                    Ok(0)
+                }
+                "glLightxv" => {
+                    if a(2) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::Lightxv(u32_at(0), u32_at(1), a(2) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(2) as *const i32, 4);
+                            let v: [f32; 4] = std::array::from_fn(|i| fixed_to_f32(src[i]));
+                            gl::Lightfv(u32_at(0), u32_at(1), v.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glLightModelx" => {
+                    #[cfg(target_os = "android")]
+                    gl::LightModelx(u32_at(0), i32_at(1));
+                    #[cfg(not(target_os = "android"))]
+                    gl::LightModelf(u32_at(0), fixed_to_f32(i32_at(1)));
+                    Ok(0)
+                }
+                "glLightModelxv" => {
+                    if a(1) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::LightModelxv(u32_at(0), a(1) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(1) as *const i32, 4);
+                            let v: [f32; 4] = std::array::from_fn(|i| fixed_to_f32(src[i]));
+                            gl::LightModelfv(u32_at(0), v.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glMaterialx" => {
+                    #[cfg(target_os = "android")]
+                    gl::Materialx(u32_at(0), u32_at(1), i32_at(2));
+                    #[cfg(not(target_os = "android"))]
+                    gl::Materialf(u32_at(0), u32_at(1), fixed_to_f32(i32_at(2)));
+                    Ok(0)
+                }
+                "glMaterialxv" => {
+                    if a(2) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::Materialxv(u32_at(0), u32_at(1), a(2) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(2) as *const i32, 4);
+                            let v: [f32; 4] = std::array::from_fn(|i| fixed_to_f32(src[i]));
+                            gl::Materialfv(u32_at(0), u32_at(1), v.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glFogx" => {
+                    #[cfg(target_os = "android")]
+                    gl::Fogx(u32_at(0), i32_at(1));
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if u32_at(0) == 0x0B65 {
+                            gl::Fogi(u32_at(0), i32_at(1));
+                        } else {
+                            gl::Fogf(u32_at(0), fixed_to_f32(i32_at(1)));
+                        }
+                    }
+                    Ok(0)
+                }
+                "glFogxv" => {
+                    if a(1) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::Fogxv(u32_at(0), a(1) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(1) as *const i32, 4);
+                            let v: [f32; 4] = std::array::from_fn(|i| fixed_to_f32(src[i]));
+                            gl::Fogfv(u32_at(0), v.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glLineWidthx" => {
+                    #[cfg(target_os = "android")]
+                    gl::LineWidthx(i32_at(0));
+                    #[cfg(not(target_os = "android"))]
+                    gl::LineWidth(fixed_to_f32(i32_at(0)));
+                    Ok(0)
+                }
+                "glPointSizex" => {
+                    #[cfg(target_os = "android")]
+                    gl::PointSizex(i32_at(0));
+                    #[cfg(not(target_os = "android"))]
+                    gl::PointSize(fixed_to_f32(i32_at(0)));
+                    Ok(0)
+                }
+                "glPointParameterx" => {
+                    #[cfg(target_os = "android")]
+                    gl::PointParameterx(u32_at(0), i32_at(1));
+                    #[cfg(not(target_os = "android"))]
+                    gl::PointParameterf(u32_at(0), fixed_to_f32(i32_at(1)));
+                    Ok(0)
+                }
+                "glPointParameterxv" => {
+                    if a(1) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::PointParameterxv(u32_at(0), a(1) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(1) as *const i32, 3);
+                            let v: [f32; 3] = std::array::from_fn(|i| fixed_to_f32(src[i]));
+                            gl::PointParameterfv(u32_at(0), v.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glPolygonOffsetx" => {
+                    #[cfg(target_os = "android")]
+                    gl::PolygonOffsetx(i32_at(0), i32_at(1));
+                    #[cfg(not(target_os = "android"))]
+                    gl::PolygonOffset(fixed_to_f32(i32_at(0)), fixed_to_f32(i32_at(1)));
+                    Ok(0)
+                }
+                "glNormal3x" => {
+                    #[cfg(target_os = "android")]
+                    gl::Normal3x(i32_at(0), i32_at(1), i32_at(2));
+                    #[cfg(not(target_os = "android"))]
+                    gl::Normal3f(
+                        fixed_to_f32(i32_at(0)),
+                        fixed_to_f32(i32_at(1)),
+                        fixed_to_f32(i32_at(2)),
+                    );
+                    Ok(0)
+                }
+                "glMultiTexCoord4x" => {
+                    #[cfg(target_os = "android")]
+                    gl::MultiTexCoord4x(u32_at(0), i32_at(1), i32_at(2), i32_at(3), i32_at(4));
+                    #[cfg(not(target_os = "android"))]
+                    gl::MultiTexCoord4f(
+                        u32_at(0),
+                        fixed_to_f32(i32_at(1)),
+                        fixed_to_f32(i32_at(2)),
+                        fixed_to_f32(i32_at(3)),
+                        fixed_to_f32(i32_at(4)),
+                    );
+                    Ok(0)
+                }
+                "glSampleCoveragex" => {
+                    #[cfg(target_os = "android")]
+                    gl::SampleCoveragex(i32_at(0), u32_at(1) as u8);
+                    #[cfg(not(target_os = "android"))]
+                    gl::SampleCoverage(fixed_to_f32(i32_at(0)), u32_at(1) as u8);
+                    Ok(0)
+                }
+                "glClipPlanef" => {
+                    if a(1) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::ClipPlanef(u32_at(0), a(1) as *const f32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(1) as *const f32, 4);
+                            let eq: [f64; 4] = std::array::from_fn(|i| src[i] as f64);
+                            gl::ClipPlane(u32_at(0), eq.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glClipPlanex" => {
+                    if a(1) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::ClipPlanex(u32_at(0), a(1) as *const i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let src = std::slice::from_raw_parts(a(1) as *const i32, 4);
+                            let eq: [f64; 4] = std::array::from_fn(|i| fixed_to_f32(src[i]) as f64);
+                            gl::ClipPlane(u32_at(0), eq.as_ptr());
+                        }
+                    }
+                    Ok(0)
+                }
+                "glGetFixedv" => {
+                    if a(1) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::GetFixedv(u32_at(0), a(1) as *mut i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let mut buf = [0.0f32; 16];
+                            let n = gl_get_param_count(u32_at(0));
+                            gl::GetFloatv(u32_at(0), buf.as_mut_ptr());
+                            let dst = std::slice::from_raw_parts_mut(a(1) as *mut i32, n);
+                            for i in 0..n {
+                                dst[i] = f32_to_fixed(buf[i]);
+                            }
+                        }
+                    }
+                    Ok(0)
+                }
+                "glGetLightfv" => {
+                    if a(2) != 0 {
+                        gl::GetLightfv(u32_at(0), u32_at(1), a(2) as *mut f32);
+                    }
+                    Ok(0)
+                }
+                "glGetLightxv" => {
+                    if a(2) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::GetLightxv(u32_at(0), u32_at(1), a(2) as *mut i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let mut buf = [0.0f32; 4];
+                            gl::GetLightfv(u32_at(0), u32_at(1), buf.as_mut_ptr());
+                            let n = if matches!(u32_at(1), 0x1200..=0x1203) {
+                                4
+                            } else if u32_at(1) == 0x1204 {
+                                3
+                            } else {
+                                1
+                            };
+                            let dst = std::slice::from_raw_parts_mut(a(2) as *mut i32, n);
+                            for i in 0..n {
+                                dst[i] = f32_to_fixed(buf[i]);
+                            }
+                        }
+                    }
+                    Ok(0)
+                }
+                "glGetMaterialfv" => {
+                    if a(2) != 0 {
+                        gl::GetMaterialfv(u32_at(0), u32_at(1), a(2) as *mut f32);
+                    }
+                    Ok(0)
+                }
+                "glGetMaterialxv" => {
+                    if a(2) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::GetMaterialxv(u32_at(0), u32_at(1), a(2) as *mut i32);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let mut buf = [0.0f32; 4];
+                            gl::GetMaterialfv(u32_at(0), u32_at(1), buf.as_mut_ptr());
+                            let n = if u32_at(1) == 0x1601 { 1 } else { 4 };
+                            let dst = std::slice::from_raw_parts_mut(a(2) as *mut i32, n);
+                            for i in 0..n {
+                                dst[i] = f32_to_fixed(buf[i]);
+                            }
+                        }
+                    }
+                    Ok(0)
+                }
+                "glGetTexEnviv" => {
+                    if a(2) != 0 {
+                        gl::GetTexEnviv(u32_at(0), u32_at(1), a(2) as *mut i32);
+                    }
+                    Ok(0)
+                }
+                "glGetTexEnvfv" => {
+                    if a(2) != 0 {
+                        gl::GetTexEnvfv(u32_at(0), u32_at(1), a(2) as *mut f32);
+                    }
+                    Ok(0)
+                }
+                "glGetTexEnvxv" => {
+                    if a(2) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::GetTexEnvxv(u32_at(0), u32_at(1), a(2) as *mut i32);
+                        #[cfg(not(target_os = "android"))]
+                        gl::GetTexEnviv(u32_at(0), u32_at(1), a(2) as *mut i32);
+                    }
+                    Ok(0)
+                }
+                "glGetTexParameteriv" => {
+                    if a(2) != 0 {
+                        gl::GetTexParameteriv(u32_at(0), u32_at(1), a(2) as *mut i32);
+                    }
+                    Ok(0)
+                }
+                "glGetTexParameterfv" => {
+                    if a(2) != 0 {
+                        gl::GetTexParameterfv(u32_at(0), u32_at(1), a(2) as *mut f32);
+                    }
+                    Ok(0)
+                }
+                "glGetTexParameterxv" => {
+                    if a(2) != 0 {
+                        #[cfg(target_os = "android")]
+                        gl::GetTexParameterxv(u32_at(0), u32_at(1), a(2) as *mut i32);
+                        #[cfg(not(target_os = "android"))]
+                        gl::GetTexParameteriv(u32_at(0), u32_at(1), a(2) as *mut i32);
+                    }
+                    Ok(0)
+                }
 
                 _ if name.starts_with("gl") => {
                     if !self.unknown.iter().any(|k| k == name) {
+                        log!("[arm64-gles] WARNING: unimplemented GL call {name}");
                         self.unknown.push(name.to_string());
                     }
                     Ok(0)
@@ -1253,5 +1847,119 @@ impl Gles64 {
 
     pub fn save_png(&self, _path: &str) -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[inline]
+fn fixed_to_f32(v: i32) -> f32 {
+    v as f32 / 65536.0
+}
+
+#[cfg(all(not(target_os = "android"), target_os = "macos"))]
+#[inline]
+fn f32_to_fixed(v: f32) -> i32 {
+    (v * 65536.0)
+        .round()
+        .clamp(i32::MIN as f32, i32::MAX as f32) as i32
+}
+
+#[cfg(all(not(target_os = "android"), target_os = "macos"))]
+fn gl_get_param_count(pname: u32) -> usize {
+    match pname {
+        0x0BA6 | 0x0BA7 | 0x0BA8 => 16, // MODELVIEW / PROJECTION / TEXTURE matrix
+        0x0B00 | 0x0C22 | 0x0BA2 | 0x0C10 | 0x0B66 | 0x0B53 => 4,
+        0x0B02 => 3,
+        0x0B70 | 0x846D | 0x846E | 0x0D3A => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OUTPUT: u64 = 0x1_0040_0000;
+
+    fn setup() -> (Gles64, Mem64) {
+        let mut mem = Mem64::new();
+        mem.map_zeroed_range(OUTPUT, 0x10000).unwrap();
+        (Gles64::new(&mut mem).unwrap(), mem)
+    }
+
+    fn call(gles: &mut Gles64, mem: &mut Mem64, name: &str, args: &[u64]) {
+        gles.handle(name, args, &[], &[], mem).unwrap();
+    }
+
+    fn query(gles: &mut Gles64, mem: &mut Mem64, pname: u32) -> u64 {
+        mem.write_u64(OUTPUT, u64::MAX).unwrap();
+        mem.write_u64(OUTPUT + 8, 123).unwrap();
+        call(gles, mem, "glGetPointerv", &[pname.into(), OUTPUT]);
+        assert_eq!(mem.read_u64(OUTPUT + 8), Some(123));
+        mem.read_u64(OUTPUT).unwrap()
+    }
+
+    #[test]
+    fn client_pointer_save_restore_replaces_uninitialized_output() {
+        let (mut g, mut m) = setup();
+        let vertex = 0x4_001c_dd98;
+        let uv = 0x72_390e_0b08;
+        assert_eq!(query(&mut g, &mut m, GL_VERTEX_ARRAY_POINTER), 0);
+        call(&mut g, &mut m, "glVertexPointer", &[2, 0x1406, 0, vertex]);
+        call(&mut g, &mut m, "glTexCoordPointer", &[2, 0x1406, 0, uv]);
+        call(
+            &mut g,
+            &mut m,
+            "glColorPointer",
+            &[4, 0x1401, 0, 0x6_0000_0030],
+        );
+        call(
+            &mut g,
+            &mut m,
+            "glNormalPointer",
+            &[0x1406, 12, 0x6_0000_0040],
+        );
+        let saved = query(&mut g, &mut m, GL_VERTEX_ARRAY_POINTER);
+        assert_eq!(saved, vertex);
+        assert_eq!(query(&mut g, &mut m, GL_TEXTURE_COORD_ARRAY_POINTER), uv);
+        assert_eq!(query(&mut g, &mut m, GL_COLOR_ARRAY_POINTER), 0x6_0000_0030);
+        assert_eq!(
+            query(&mut g, &mut m, GL_NORMAL_ARRAY_POINTER),
+            0x6_0000_0040
+        );
+        call(&mut g, &mut m, "glVertexPointer", &[2, 0x1406, 0, saved]);
+        assert_eq!(g.vertex_ptr.ptr, vertex);
+    }
+
+    #[test]
+    fn client_units_keep_independent_vbo_offsets() {
+        let (mut g, mut m) = setup();
+        call(&mut g, &mut m, "glBindBuffer", &[0x8892, 7]);
+        call(&mut g, &mut m, "glTexCoordPointer", &[2, 0x1406, 16, 32]);
+        call(&mut g, &mut m, "glClientActiveTexture", &[0x84c1]);
+        call(&mut g, &mut m, "glTexCoordPointer", &[2, 0x1406, 16, 64]);
+        call(&mut g, &mut m, "glBindBuffer", &[0x8892, 0]);
+        assert_eq!(query(&mut g, &mut m, GL_TEXTURE_COORD_ARRAY_POINTER), 64);
+        call(&mut g, &mut m, "glClientActiveTexture", &[0x84c0]);
+        call(&mut g, &mut m, "glTexCoordPointer", &[1, 0x1406, 16, 99]);
+        assert_eq!(query(&mut g, &mut m, GL_TEXTURE_COORD_ARRAY_POINTER), 32);
+        assert_eq!(g.texcoord_ptr[0].vbo, 7);
+        assert_eq!(query(&mut g, &mut m, 0xffff), u64::MAX);
+        assert!(g
+            .handle("glGetPointerv", &[0x808e, 1], &[], &[], &mut m)
+            .is_err());
+    }
+
+    #[test]
+    fn gles11_fixed_point_conversion_roundtrips() {
+        assert!((fixed_to_f32(65536) - 1.0).abs() < 1e-6);
+        assert!((fixed_to_f32(-65536) - (-1.0)).abs() < 1e-6);
+        assert!((fixed_to_f32(32768) - 0.5).abs() < 1e-6);
+        assert!((fixed_to_f32(0)).abs() < 1e-6);
+        #[cfg(all(not(target_os = "android"), target_os = "macos"))]
+        {
+            assert_eq!(f32_to_fixed(1.0), 65536);
+            assert_eq!(f32_to_fixed(-2.5), -163840);
+            assert_eq!(gl_get_param_count(0x0BA6), 16);
+        }
     }
 }

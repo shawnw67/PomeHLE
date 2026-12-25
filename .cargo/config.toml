@@ -1,3 +1,6 @@
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = { value = "3.5", force = false }
+
 [build]
 # the documentation for the PomeHLE crate is intended to include private items
 # alas this isn't scoped to that crate!

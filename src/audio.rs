@@ -15,7 +15,7 @@
 mod ima4;
 pub mod mic;
 pub mod openal;
-mod symphonia_formats;
+pub mod symphonia_formats;
 
 pub use ima4::decode_ima4;
 pub use symphonia_formats::FrameDecoder;

@@ -14,9 +14,14 @@
 
 use crate::arch::GuestArch;
 use crate::audio::openal::{
-    OpenALContext, OpenALManager, AL_BUFFERS_PROCESSED, AL_FORMAT_STEREO16, AL_PLAYING,
-    AL_SOURCE_STATE,
+    OpenALContext, OpenALManager, AL_BUFFER, AL_BUFFERS_PROCESSED, AL_FORMAT_MONO16,
+    AL_FORMAT_STEREO16, AL_GAIN, AL_PLAYING, AL_SOURCE_STATE,
 };
+
+const AL_LOOPING: i32 = 0x1007;
+const AL_SEC_OFFSET: i32 = 0x1024;
+const AL_FALSE: i32 = 0;
+const AL_TRUE: i32 = 1;
 use crate::cpu::arm64::Cpu64;
 use crate::cpu::CpuState;
 use crate::dyld64::{Arm64Dyld, SymbolResolution};
@@ -652,6 +657,24 @@ fn libc_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| env_present("POMEHLE_ARM64_LIBC_TRACE"))
 }
 
+fn touch_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_present("POMEHLE_ARM64_TOUCH_TRACE"))
+}
+
+fn msg_trace_any_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env_present("POMEHLE_ARM64_MSG_TRACE")
+            || env_present("POMEHLE_ARM64_SELECTOR_TRACE")
+            || env_present("POMEHLE_ARM64_TOUCH_TRACE")
+            || env_present("POMEHLE_ARM64_TOWER_TRACE")
+            || env_present("POMEHLE_ARM64_COUNTDOWN_TRACE")
+            || env_present("POMEHLE_ARM64_STORE_TRACE")
+            || env_present("POMEHLE_ARM64_BAD_RECEIVER_TRACE")
+    })
+}
+
 /// `libc_trace!` checks the cached switch before evaluating `detail`, so the
 /// hot `_memcpy`/`_memset` paths do not build format strings when tracing is
 /// off.
@@ -837,22 +860,39 @@ fn swift_small_string_words(text: &str) -> (u64, u64) {
 /// string runtime functions operate on arbitrary bytes (serialized data,
 /// hashes, binary blobs), so UTF-8 validation must not turn them into errors.
 fn read_cbytes(mem: &Mem64, address: u64, limit: u64) -> Result<Vec<u8>, String> {
+    let bytes = read_c_prefix(mem, address, limit)?;
+    if bytes.len() as u64 == limit {
+        return Err(format!(
+            "C string at {address:#x} is not NUL-terminated within {limit} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Bounded C operations stop at NUL or n bytes, whichever comes first.
+/// The byte after the prefix may be outside the mapping.
+fn read_c_prefix(mem: &Mem64, address: u64, limit: u64) -> Result<Vec<u8>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     if address == 0 {
         return Err("C string pointer is null".into());
     }
     let mut bytes = Vec::new();
     for offset in 0..limit {
         let byte = mem
-            .read_u8(address + offset)
+            .read_u8(
+                address
+                    .checked_add(offset)
+                    .ok_or("C string address overflow")?,
+            )
             .ok_or_else(|| format!("C string at {address:#x} is unmapped"))?;
         if byte == 0 {
             return Ok(bytes);
         }
         bytes.push(byte);
     }
-    Err(format!(
-        "C string at {address:#x} is not NUL-terminated within {limit} bytes"
-    ))
+    Ok(bytes)
 }
 
 /// Diagnostic helper: read a 32-bit integer out of guest memory.
@@ -1107,6 +1147,26 @@ struct GuestFile {
     pos: usize,
     writable: bool,
     is_urandom: bool,
+    eof: bool,
+}
+
+impl GuestFile {
+    fn read_into(&mut self, mem: &mut Mem64, ptr: u64, requested: usize) -> Result<usize, String> {
+        let take = requested.min(self.data.len().saturating_sub(self.pos));
+        if take != 0 {
+            mem.write_bytes(ptr, &self.data[self.pos..self.pos + take])
+                .ok_or("fread could not write guest memory")?;
+            self.pos += take;
+        }
+        // EOF is a sticky stream indicator, not a comparison of offset and size.
+        self.eof |= take < requested;
+        Ok(take)
+    }
+
+    fn reposition(&mut self, position: usize) {
+        self.pos = position;
+        self.eof = false;
+    }
 }
 
 /// Host stream backing a guest socket. TCP sockets and `pipe()` pairs share
@@ -1706,6 +1766,24 @@ struct Il2cppProbeCache {
     igk_button_cls: u64,
 }
 
+struct CfRunLoopTimer64 {
+    handle: u64,
+    fire_date: f64,
+    interval: f64,
+    callout: u64,
+    info: u64,
+    added: bool,
+    valid: bool,
+}
+
+fn cf_absolute_time_now() -> f64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or(0.0);
+    unix - 978_307_200.0
+}
+
 pub struct Arm64Session {
     pub cpu: Cpu64,
     pub mem: Mem64,
@@ -1716,14 +1794,17 @@ pub struct Arm64Session {
     /// portrait 320x480; the experimental window updates this from Info.plist
     /// orientation before booting the guest.
     screen_size: (u32, u32),
-    /// `UIScreen.scale` / `nativeScale` / `contentScaleFactor` as seen by the
-    /// guest. Kept separate from the point size because Unity derives its
-    /// pixel resolution (Screen.width/height and the Metal drawable size)
-    /// from bounds * scale.
+    /// `UIScreen.scale` / `nativeScale` as seen by the guest.
     screen_scale: f64,
+    /// Explicit scale set by the guest via `setContentScaleFactor:` or
+    /// `setContentsScale:`. On real iOS, `CAEAGLLayer` defaults to `1.0` until
+    /// a Retina-aware OpenGL ES app opts in with `setContentScaleFactor:`;
+    /// Metal/Unity views default to `screen_scale`.
+    drawable_scale: Option<f64>,
     pub trace: Vec<String>,
     stack_top: u64,
     entry_point: u64,
+    main_initializers: Option<Vec<u64>>,
     image_stats: (usize, usize, usize, usize, usize),
     app: Option<u64>,
     delegate: Option<u64>,
@@ -1792,6 +1873,16 @@ pub struct Arm64Session {
     /// Descriptor table for guest `open(2)`/`read(2)`/`write(2)` calls.
     open_files: HashMap<i32, std::fs::File>,
     open_sockets: HashMap<i32, GuestSocket>,
+    /// Guest OpenAL handles (`ALCdevice*` / `ALCcontext*`) backed by host OpenAL Soft.
+    guest_al_devices: HashMap<u64, usize>,
+    guest_al_contexts: HashMap<u64, usize>,
+    guest_al_current_context: usize,
+    next_al_handle: u64,
+    /// Decoded `AudioFileID` handles (WAV/CAF/IMA4/MP3/M4A -> 16-bit LPCM).
+    guest_audio_files: HashMap<u64, GuestAudioFile>,
+    next_audio_file_handle: u64,
+    /// Streaming `AudioQueueRef` handles backed by host OpenAL Soft sources.
+    guest_audio_queues: HashMap<u64, GuestAudioQueue>,
     next_open_fd: i32,
     /// Directory handles returned by `opendir`; each holds materialized
     /// entries so `readdir` can hand the guest a stable Darwin `struct dirent`.
@@ -1831,6 +1922,8 @@ pub struct Arm64Session {
     metal: crate::arm64_metal::HostMetal,
     uses_metal: bool,
     timers: Vec<GuestTimer>,
+    cf_timers: Vec<CfRunLoopTimer64>,
+    next_cf_timer: u64,
     timer_epoch: std::time::Instant,
     /// Tests can replace the monotonic clock with a controllable one.
     timer_clock_override: Option<f64>,
@@ -1936,6 +2029,8 @@ pub struct Arm64Session {
     /// Stack of exceptions currently inside a catch block (`__cxa_begin_catch`
     /// pushed, `__cxa_end_catch` popped).
     cpp_caught_exceptions: Vec<u64>,
+    audio_reported: u8,
+    audio_session: audio_session64::Session,
     arm64_audio_format: Option<Arm64AudioFormat>,
     arm64_audio_callback: u64,
     arm64_audio_refcon: u64,
@@ -1946,6 +2041,16 @@ pub struct Arm64Session {
     arm64_audio_flags: u64,
     arm64_audio_timestamp: u64,
     arm64_audio_output: Option<Arm64AudioOutput>,
+    av_audio_players: HashMap<u64, AvAudioPlayerState>,
+}
+
+struct AvAudioPlayerState {
+    source: u32,
+    buffer: u32,
+    volume: f32,
+    loops: i64,
+    duration: f64,
+    delegate: u64,
 }
 
 #[derive(Clone, Default)]
@@ -2043,6 +2148,8 @@ fn perform_arm64_http(task: u64, request: Arm64HttpRequest) -> Arm64HttpResult {
     }
 }
 
+mod audio_session64;
+
 #[derive(Clone, Copy, Debug)]
 struct Arm64AudioFormat {
     sample_rate: f64,
@@ -2050,6 +2157,24 @@ struct Arm64AudioFormat {
     bytes_per_frame: u32,
     bits_per_channel: u32,
     format_flags: u32,
+}
+
+struct GuestAudioFile {
+    pcm: Vec<u8>,
+    sample_rate: u32,
+    channels: u32,
+}
+
+struct GuestAudioQueue {
+    callback: u64,
+    user_data: u64,
+    sample_rate: u32,
+    channels: u32,
+    gain: f32,
+    running: bool,
+    al_source: u32,
+    in_flight: VecDeque<(u32, u64)>,
+    free_al_buffers: Vec<u32>,
 }
 
 struct Arm64AudioOutput {
@@ -2258,6 +2383,7 @@ impl Arm64Session {
                 ("NSBundle", Some("NSObject")),
                 ("NSUserDefaults", Some("NSObject")),
                 ("NSFileManager", Some("NSObject")),
+                ("NSFileHandle", Some("NSObject")),
                 ("NSProcessInfo", Some("NSObject")),
                 ("AVAudioSession", Some("NSObject")),
                 ("NSURL", Some("NSObject")),
@@ -2337,6 +2463,24 @@ impl Arm64Session {
             // which would hide its real ivars and class hierarchy.
             objc.install_native(
                 "NSMutableString",
+                "stringWithCapacity:",
+                true,
+                crate::objc64::NativeMethod::StringEmpty,
+            );
+            objc.install_native(
+                "NSMutableString",
+                "initWithCapacity:",
+                false,
+                crate::objc64::NativeMethod::StringInitEmpty,
+            );
+            objc.install_native(
+                "NSMutableString",
+                "stringWithString:",
+                true,
+                crate::objc64::NativeMethod::StringWithString,
+            );
+            objc.install_native(
+                "NSMutableString",
                 "appendString:",
                 false,
                 crate::objc64::NativeMethod::StringAppendTo,
@@ -2378,10 +2522,16 @@ impl Arm64Session {
             cpu.set_pstate(0);
             cpu.invalidate_cache_range(image.entry_point, 0x1000);
 
+            let main_initializers = image.module_initializers(&mem, main_slide)?;
             let main_image_end = image
                 .all_segments
                 .iter()
-                .map(|segment| segment.vmaddr.saturating_add(segment.vmsize))
+                .map(|segment| {
+                    segment
+                        .vmaddr
+                        .saturating_add(main_slide)
+                        .saturating_add(segment.vmsize)
+                })
                 .max()
                 .unwrap_or(image.base_address);
             let (main_unwind_addr, main_unwind_size) = unwind_section_of(&image);
@@ -2394,9 +2544,11 @@ impl Arm64Session {
                 gles,
                 screen_size: (320, 480),
                 screen_scale: 1.0,
+                drawable_scale: None,
                 trace: Vec::new(),
                 stack_top,
                 entry_point: image.entry_point,
+                main_initializers: Some(main_initializers),
                 image_stats: (
                     image.segments.len(),
                     image.sections.len(),
@@ -2442,6 +2594,13 @@ impl Arm64Session {
                 next_file: 0x0f00_0000_0000,
                 open_files: HashMap::new(),
                 open_sockets: HashMap::new(),
+                guest_al_devices: HashMap::new(),
+                guest_al_contexts: HashMap::new(),
+                guest_al_current_context: 0,
+                next_al_handle: 0x7000_0000,
+                guest_audio_files: HashMap::new(),
+                next_audio_file_handle: 0x7100_0000,
+                guest_audio_queues: HashMap::new(),
                 next_open_fd: 3,
                 open_dirs: PtrMap::default(),
                 next_dir_handle: 1,
@@ -2463,6 +2622,8 @@ impl Arm64Session {
                 metal: crate::arm64_metal::HostMetal::new(),
                 uses_metal: image.dylibs.iter().any(|d| d.contains("Metal")),
                 timers: Vec::new(),
+                cf_timers: Vec::new(),
+                next_cf_timer: 0x0cf0_0000_0001,
                 timer_epoch: std::time::Instant::now(),
                 timer_clock_override: None,
                 last_timer_fire: None,
@@ -2528,6 +2689,8 @@ impl Arm64Session {
                 cpp_trace_image: None,
                 cpp_exceptions: PtrMap::default(),
                 cpp_caught_exceptions: Vec::new(),
+                audio_reported: 0,
+                audio_session: Default::default(),
                 arm64_audio_format: None,
                 arm64_audio_callback: 0,
                 arm64_audio_refcon: 0,
@@ -2538,6 +2701,7 @@ impl Arm64Session {
                 arm64_audio_flags: 0,
                 arm64_audio_timestamp: 0,
                 arm64_audio_output: None,
+                av_audio_players: HashMap::new(),
             };
             session.pthread_self = session.alloc_heap(Self::GUEST_PTHREAD_SIZE, 16)?;
             let thread_pointer = session.pthread_self;
@@ -2606,6 +2770,7 @@ impl Arm64Session {
         let mut session = Self::boot(&slice)?;
         let bundle_text = bundle_path.to_string_lossy().into_owned();
         session.objc.set_bundle_path(bundle_text.clone());
+        session.objc.documents_root = Some(Self::arm64_documents_dir().into());
         session.main_bundle_path = Some(bundle_text);
         let executable_text = bundle_path.join(executable).to_string_lossy().into_owned();
         if let Some(record) = session.image_records.first_mut() {
@@ -2777,18 +2942,29 @@ impl Arm64Session {
         args: &[u64],
     ) -> Option<u64> {
         if is_class {
-            if selector != "bundleWithPath:" {
-                return None;
-            }
-            let path_object = args.first().copied().unwrap_or(0);
-            let Some(path) = self
-                .objc
-                .read_string_object(&self.mem, path_object)
-                .ok()
-                .flatten()
-            else {
-                log!("[NSBundle] +bundleWithPath: failed: argument is not an NSString");
-                return Some(0);
+            let path = match selector {
+                "bundleWithPath:" => {
+                    let path_object = args.first().copied().unwrap_or(0);
+                    let Some(path) = self
+                        .objc
+                        .read_string_object(&self.mem, path_object)
+                        .ok()
+                        .flatten()
+                    else {
+                        log!("[NSBundle] +bundleWithPath: failed: argument is not an NSString");
+                        return Some(0);
+                    };
+                    path
+                }
+                "bundleWithURL:" => {
+                    let url_object = args.first().copied().unwrap_or(0);
+                    let Some(raw) = self.objc.url_string(url_object) else {
+                        log!("[NSBundle] +bundleWithURL: failed: argument is not an NSURL");
+                        return Some(0);
+                    };
+                    raw.strip_prefix("file://").unwrap_or(&raw).to_string()
+                }
+                _ => return None,
             };
             let candidate = Path::new(&path);
             // Hosted system frameworks (Metal, GameKit, ...) are emulated by
@@ -2799,42 +2975,30 @@ impl Arm64Session {
                 match std::fs::metadata(candidate) {
                     Ok(meta) if meta.is_dir() => {}
                     Ok(_) => {
-                        log!(
-                            "[NSBundle] +bundleWithPath: {path:?} failed: path is not a directory"
-                        );
+                        log!("[NSBundle] +{selector} {path:?} failed: path is not a directory");
                         return Some(0);
                     }
                     Err(e) => {
-                        log!("[NSBundle] +bundleWithPath: {path:?} failed: {e}");
+                        log!("[NSBundle] +{selector} {path:?} failed: {e}");
                         return Some(0);
                     }
                 }
             }
-            let has_info_plist = hosted_system_framework
-                || candidate.join("Info.plist").is_file()
-                || candidate
-                    .join("Versions/Current/Resources/Info.plist")
-                    .is_file()
-                || candidate.join("Resources/Info.plist").is_file();
-            if !has_info_plist {
-                log!("[NSBundle] +bundleWithPath: {path:?} failed: missing Info.plist");
-                return Some(0);
-            }
             let key = Self::framework_key(candidate);
             if let Some(object) = self.framework_bundles.get(&key) {
-                log!("[NSBundle] +bundleWithPath: {path:?} -> cached bundle object {object:#x}");
+                log!("[NSBundle] +{selector} {path:?} -> cached bundle object {object:#x}");
                 return Some(*object);
             }
             match self.objc.register_bundle_object(&mut self.mem, &key) {
                 Ok(object) => {
                     self.framework_bundles.insert(key.clone(), object);
                     log!(
-                        "[NSBundle] +bundleWithPath: {path:?} -> bundle object {object:#x} path={key:?}"
+                        "[NSBundle] +{selector} {path:?} -> bundle object {object:#x} path={key:?}"
                     );
                     Some(object)
                 }
                 Err(e) => {
-                    log!("[NSBundle] +bundleWithPath: {path:?} failed to allocate NSBundle: {e}");
+                    log!("[NSBundle] +{selector} {path:?} failed to allocate NSBundle: {e}");
                     Some(0)
                 }
             }
@@ -2893,7 +3057,9 @@ impl Arm64Session {
                         Some(0)
                     }
                 },
-                "pathForResource:ofType:" | "pathForResource:ofType:inDirectory:" => {
+                "pathForResource:ofType:"
+                | "pathForResource:ofType:inDirectory:"
+                | "pathForResource:ofType:inDirectory:forLocalization:" => {
                     let Some(base) = self.bundle_path_for_receiver(receiver) else {
                         log!("[NSBundle] -{selector} receiver={receiver:#x} has no path -> nil");
                         return Some(0);
@@ -2910,7 +3076,7 @@ impl Arm64Session {
                         .ok()
                         .flatten()
                         .unwrap_or_default();
-                    let subdirectory = if selector.ends_with("inDirectory:") {
+                    let subdirectory = if selector.contains("inDirectory:") {
                         self.objc
                             .read_string_object(&self.mem, args.get(2).copied().unwrap_or(0))
                             .ok()
@@ -2984,7 +3150,7 @@ impl Arm64Session {
                     };
                     let candidate =
                         Self::bundle_resource_path(&base, &resource, &extension, &subdirectory);
-                    if !candidate.is_file() {
+                    if !candidate.exists() {
                         log!(
                             "[NSBundle] -{selector} {resource:?} .{extension:?} subdir={subdirectory:?} in {base:?} -> nil (missing {})",
                             candidate.display()
@@ -3367,54 +3533,41 @@ impl Arm64Session {
             }
         }
 
-        let mut initializer_functions = Vec::new();
-        for section in &image.sections {
-            if section.sectname == "__mod_init_func" {
-                if section.size % 8 != 0 {
-                    return Err(format!(
-                        "framework {} __mod_init_func size {:#x} is not a multiple of 8",
-                        info.bundle_path.display(),
-                        section.size
-                    ));
-                }
-                for index in 0..section.size / 8 {
-                    let function = read_u64(&self.mem, section.addr + index * 8)?;
-                    if function != 0 {
-                        initializer_functions.push(function);
-                    }
-                }
-            } else if section.sectname == "__init_offsets" {
-                // Modern Mach-O emits S_INIT_FUNC_OFFSETS: 32-bit signed
-                // offsets from the Mach-O header (dylib base) to initializer
-                // functions, used instead of __mod_init_func.
-                if section.size % 4 != 0 {
-                    return Err(format!(
-                        "framework {} __init_offsets size {:#x} is not a multiple of 4",
-                        info.bundle_path.display(),
-                        section.size
-                    ));
-                }
-                for index in 0..section.size / 4 {
-                    let offset = self.mem.read_u32(section.addr + index * 4).ok_or_else(|| {
-                        format!(
-                            "framework {} could not read __init_offsets entry {index}",
-                            info.bundle_path.display()
-                        )
-                    })? as u64;
-                    if offset != 0 {
-                        initializer_functions.push(load_address.wrapping_add(offset));
-                    }
-                }
-            }
+        let functions = image.module_initializers(&self.mem, slide)?;
+        let module_initializers =
+            self.run_initializers(&functions, &executable_text, image.base_address, end, &[])?;
+        if let Some(record) = partial.as_mut() {
+            record.module_initializers = module_initializers;
+            record.load_methods = load_methods;
         }
+        log!(
+            "[arm64-image] loaded framework path={key} load_address={load_address:#x} slide={slide:#x} rebased={rebased} objc_classes={} bound={} direct={} first_missing={first_missing:?} +load={load_methods} module_initializers={module_initializers} principal={principal_name:?}@{principal_class:#x}",
+            partial.as_ref().map_or(0, |record| record.objc_classes),
+            partial.as_ref().map_or(0, |record| record.bound_symbols),
+            direct_bindings
+        );
+        Ok(LoadedFrameworkImage {
+            principal_class,
+            principal_name,
+        })
+    }
+
+    fn run_initializers(
+        &mut self,
+        initializer_functions: &[u64],
+        executable_text: &str,
+        load_address: u64,
+        end: u64,
+        args: &[u64],
+    ) -> Result<usize, String> {
         let mut module_initializers = 0usize;
         let cpp_trace = self.cpp_trace_enabled();
         let previous_trace_image = self.cpp_trace_image.take();
-        self.cpp_trace_image = Some((executable_text.clone(), load_address, end));
+        self.cpp_trace_image = Some((executable_text.to_owned(), load_address, end));
         let mut initializer_result: Result<(), String> = Ok(());
         for (index, function) in initializer_functions.iter().enumerate() {
             log!(
-                "[arm64-image] running module initializer #{} at {function:#x} for {key}",
+                "[arm64-image] running module initializer #{} at {function:#x} for {executable_text}",
                 index + 1
             );
             if cpp_trace {
@@ -3431,7 +3584,7 @@ impl Arm64Session {
                     self.cpu.sp()
                 );
             }
-            match self.call_guest(*function, &[]) {
+            match self.call_guest(*function, args) {
                 Ok(value) => {
                     if cpp_trace {
                         log!(
@@ -3451,8 +3604,7 @@ impl Arm64Session {
                         );
                     }
                     initializer_result = Err(format!(
-                        "framework {} module initializer #{} at {function:#x} failed: {error}",
-                        info.bundle_path.display(),
+                        "image {executable_text} module initializer #{} at {function:#x} failed: {error}",
                         index + 1
                     ));
                     break;
@@ -3462,20 +3614,7 @@ impl Arm64Session {
         self.cpp_trace_image = previous_trace_image;
         initializer_result?;
 
-        if let Some(record) = partial.as_mut() {
-            record.module_initializers = module_initializers;
-            record.load_methods = load_methods;
-        }
-        log!(
-            "[arm64-image] loaded framework path={key} load_address={load_address:#x} slide={slide:#x} rebased={rebased} objc_classes={} bound={} direct={} first_missing={first_missing:?} +load={load_methods} module_initializers={module_initializers} principal={principal_name:?}@{principal_class:#x}",
-            partial.as_ref().map_or(0, |record| record.objc_classes),
-            partial.as_ref().map_or(0, |record| record.bound_symbols),
-            direct_bindings
-        );
-        Ok(LoadedFrameworkImage {
-            principal_class,
-            principal_name,
-        })
+        Ok(module_initializers)
     }
 
     fn resolve_package_dependency(
@@ -3776,6 +3915,22 @@ impl Arm64Session {
             .write_bytes(argv + 8, &0u64.to_le_bytes())
             .ok_or("could not terminate argv")?;
         self.objc.set_process_arguments(vec![executable.clone()]);
+        // Run C/C++ constructors once, after process arguments and bundled
+        // dependencies are ready but before handing control to main.
+        let functions = self
+            .main_initializers
+            .take()
+            .ok_or("main already started")?;
+        let base = self.image_records[0].load_address;
+        let end = self.image_records[0].load_end;
+        let count = self.run_initializers(
+            &functions,
+            &executable,
+            base,
+            end,
+            &[1, argv, argv + 8, argv + 8],
+        )?;
+        self.image_records[0].module_initializers = count;
         let result = self.call_guest(self.entry_point, &[1, argv])?;
         self.trace.push(format!("main returned {result}"));
         Ok(result)
@@ -3973,6 +4128,47 @@ impl Arm64Session {
                 .push_back((task.completion, vec![data_object, response_object, 0]));
         }
         Ok(())
+    }
+
+    fn guest_object_to_json(&self, object: u64, depth: usize) -> serde_json::Value {
+        if object == 0 || depth > 32 {
+            return serde_json::Value::Null;
+        }
+        if let Some(items) = self.objc.array_objects(object) {
+            return serde_json::Value::Array(
+                items
+                    .iter()
+                    .map(|&item| self.guest_object_to_json(item, depth + 1))
+                    .collect(),
+            );
+        }
+        let entries = self.objc.dictionary_entries(object);
+        if !entries.is_empty()
+            || matches!(
+                self.objc.object_class(object),
+                Some("NSDictionary" | "NSMutableDictionary")
+            )
+        {
+            let mut map = serde_json::Map::new();
+            for (k, v) in entries {
+                if let Ok(Some(key)) = self.objc.read_string_object(&self.mem, k) {
+                    map.insert(key, self.guest_object_to_json(v, depth + 1));
+                }
+            }
+            return serde_json::Value::Object(map);
+        }
+        if let Some(num) = self.objc.number_value(object) {
+            if num.fract() == 0.0 && num >= (i64::MIN as f64) && num <= (i64::MAX as f64) {
+                return serde_json::Value::Number((num as i64).into());
+            }
+            if let Some(n) = serde_json::Number::from_f64(num) {
+                return serde_json::Value::Number(n);
+            }
+        }
+        if let Ok(Some(text)) = self.objc.read_string_object(&self.mem, object) {
+            return serde_json::Value::String(text);
+        }
+        serde_json::Value::Null
     }
 
     fn json_value_to_guest(&mut self, value: &serde_json::Value) -> Result<u64, String> {
@@ -4409,11 +4605,747 @@ impl Arm64Session {
         Ok(due.len())
     }
 
+    /// Decode an audio file buffer (WAV, CAF, IMA4, MP3, AAC, M4A, OGG) into
+    /// interleaved 16-bit little-endian PCM suitable for OpenAL playback.
+    fn decode_av_audio_bytes(bytes: Vec<u8>) -> Option<(Vec<u8>, u32, u32)> {
+        if let Ok(decoded) = crate::audio::symphonia_formats::decode_symphonia_to_pcm(
+            std::io::Cursor::new(bytes.clone()),
+        ) {
+            if !decoded.bytes.is_empty() && decoded.sample_rate > 0 {
+                return Some((
+                    decoded.bytes,
+                    decoded.sample_rate,
+                    decoded.channels.clamp(1, 2),
+                ));
+            }
+        }
+        let mut audio_file = crate::audio::AudioFile::read_from_vec(bytes).ok()?;
+        let desc = audio_file.audio_description();
+        let channels = desc.channels_per_frame.clamp(1, 2);
+        let sample_rate = (desc.sample_rate.round() as u32).max(1);
+        let byte_count = audio_file.byte_count() as usize;
+        if byte_count == 0 || byte_count > 64 * 1024 * 1024 {
+            return None;
+        }
+        let mut raw = vec![0u8; byte_count];
+        let read = audio_file.read_bytes(0, &mut raw).ok()?;
+        raw.truncate(read);
+        let (is_float, is_le) = match desc.format {
+            crate::audio::AudioFormat::LinearPcm {
+                is_float,
+                is_little_endian,
+            } => (is_float, is_little_endian),
+            _ => return None,
+        };
+        let pcm = match (is_float, desc.bits_per_channel, is_le) {
+            (false, 16, true) => raw,
+            (false, 16, false) => {
+                let mut out = Vec::with_capacity(raw.len());
+                for chunk in raw.chunks_exact(2) {
+                    out.push(chunk[1]);
+                    out.push(chunk[0]);
+                }
+                out
+            }
+            (false, 8, _) => {
+                let mut out = Vec::with_capacity(raw.len() * 2);
+                for &sample in &raw {
+                    let s16 = ((sample as i16) - 128) << 8;
+                    out.extend_from_slice(&s16.to_le_bytes());
+                }
+                out
+            }
+            (true, 32, true) => {
+                let mut out = Vec::with_capacity(raw.len() / 2);
+                for chunk in raw.chunks_exact(4) {
+                    let v = f32::from_le_bytes(chunk.try_into().unwrap());
+                    let s16 = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    out.extend_from_slice(&s16.to_le_bytes());
+                }
+                out
+            }
+            (false, 32, true) => {
+                let mut out = Vec::with_capacity(raw.len() / 2);
+                for chunk in raw.chunks_exact(4) {
+                    let v = i32::from_le_bytes(chunk.try_into().unwrap());
+                    out.extend_from_slice(&((v >> 16) as i16).to_le_bytes());
+                }
+                out
+            }
+            _ => return None,
+        };
+        Some((pcm, sample_rate, channels))
+    }
+
+    fn init_av_audio_player(&mut self, receiver: u64, bytes: Vec<u8>) -> u64 {
+        let Some((pcm, sample_rate, channels)) = Self::decode_av_audio_bytes(bytes) else {
+            log!("[AVAudioPlayer] failed to decode audio data for {receiver:#x}");
+            return 0;
+        };
+        if self.arm64_audio_output.is_none() {
+            match Arm64AudioOutput::new() {
+                Ok(output) => self.arm64_audio_output = Some(output),
+                Err(error) => {
+                    log!("[AVAudioPlayer] OpenAL init failed: {error}");
+                    return 0;
+                }
+            }
+        }
+        let duration = pcm.len() as f64 / (sample_rate as f64 * channels as f64 * 2.0);
+        let format = if channels == 1 {
+            AL_FORMAT_MONO16
+        } else {
+            AL_FORMAT_STEREO16
+        };
+        let mut source: u32 = 0;
+        let mut buffer: u32 = 0;
+        if let Some(output) = self.arm64_audio_output.as_mut() {
+            let al = output.context.make_current(&mut output.manager);
+            unsafe {
+                al.GenSources(1, &mut source);
+                al.GenBuffers(1, &mut buffer);
+                al.BufferData(
+                    buffer,
+                    format,
+                    pcm.as_ptr().cast(),
+                    pcm.len() as i32,
+                    sample_rate as i32,
+                );
+                al.Sourcei(source, AL_BUFFER, buffer as i32);
+                al.Sourcef(source, AL_GAIN, 1.0);
+            }
+        }
+        if let Some(old) = self.av_audio_players.insert(
+            receiver,
+            AvAudioPlayerState {
+                source,
+                buffer,
+                volume: 1.0,
+                loops: 0,
+                duration,
+                delegate: 0,
+            },
+        ) {
+            self.release_av_audio_player_handles(old);
+        }
+        receiver
+    }
+
+    fn release_av_audio_player_handles(&mut self, player: AvAudioPlayerState) {
+        if let Some(output) = self.arm64_audio_output.as_mut() {
+            let al = output.context.make_current(&mut output.manager);
+            unsafe {
+                if player.source != 0 {
+                    al.SourceStop(player.source);
+                    al.Sourcei(player.source, AL_BUFFER, 0);
+                    al.DeleteSources(1, &player.source);
+                }
+                if player.buffer != 0 {
+                    al.DeleteBuffers(1, &player.buffer);
+                }
+            }
+        }
+    }
+
+    fn dispatch_av_audio_player(
+        &mut self,
+        receiver: u64,
+        selector: &str,
+        args: &[u64],
+    ) -> Result<Option<u64>, String> {
+        match selector {
+            "initWithData:error:" | "initWithData:fileTypeHint:error:" => {
+                let data_obj = args.first().copied().unwrap_or(0);
+                let bytes = self.objc.data_bytes_current(&self.mem, data_obj);
+                if bytes.is_empty() {
+                    return Ok(Some(0));
+                }
+                Ok(Some(self.init_av_audio_player(receiver, bytes)))
+            }
+            "initWithContentsOfURL:error:" | "initWithContentsOfURL:fileTypeHint:error:" => {
+                let url_obj = args.first().copied().unwrap_or(0);
+                let Some(raw) = self.objc.url_string(url_obj) else {
+                    return Ok(Some(0));
+                };
+                let path = raw.strip_prefix("file://").unwrap_or(&raw);
+                let Ok(bytes) = std::fs::read(path) else {
+                    log!("[AVAudioPlayer] could not read {path:?}");
+                    return Ok(Some(0));
+                };
+                Ok(Some(self.init_av_audio_player(receiver, bytes)))
+            }
+            "prepareToPlay" => Ok(Some(self.av_audio_players.contains_key(&receiver) as u64)),
+            "play" | "playAtTime:" => {
+                let Some(player) = self.av_audio_players.get(&receiver) else {
+                    return Ok(Some(0));
+                };
+                let (source, volume, loops) = (player.source, player.volume, player.loops);
+                if let Some(output) = self.arm64_audio_output.as_mut() {
+                    let al = output.context.make_current(&mut output.manager);
+                    unsafe {
+                        al.Sourcei(
+                            source,
+                            AL_LOOPING,
+                            if loops < 0 { AL_TRUE } else { AL_FALSE } as i32,
+                        );
+                        al.Sourcef(source, AL_GAIN, volume);
+                        al.SourcePlay(source);
+                    }
+                }
+                Ok(Some(1))
+            }
+            "pause" => {
+                if let Some(player) = self.av_audio_players.get(&receiver) {
+                    let source = player.source;
+                    if let Some(output) = self.arm64_audio_output.as_mut() {
+                        let al = output.context.make_current(&mut output.manager);
+                        unsafe {
+                            al.SourcePause(source);
+                        }
+                    }
+                }
+                Ok(Some(0))
+            }
+            "stop" => {
+                if let Some(player) = self.av_audio_players.get(&receiver) {
+                    let source = player.source;
+                    if let Some(output) = self.arm64_audio_output.as_mut() {
+                        let al = output.context.make_current(&mut output.manager);
+                        unsafe {
+                            al.SourceStop(source);
+                            al.SourceRewind(source);
+                        }
+                    }
+                }
+                Ok(Some(0))
+            }
+            "isPlaying" => {
+                let Some(player) = self.av_audio_players.get(&receiver) else {
+                    return Ok(Some(0));
+                };
+                let source = player.source;
+                let mut state: i32 = 0;
+                if let Some(output) = self.arm64_audio_output.as_mut() {
+                    let al = output.context.make_current(&mut output.manager);
+                    unsafe {
+                        al.GetSourcei(source, AL_SOURCE_STATE, &mut state);
+                    }
+                }
+                Ok(Some((state == AL_PLAYING) as u64))
+            }
+            "setVolume:" => {
+                let volume = f32::from_bits(self.guest_call_vectors[0][0] as u32).clamp(0.0, 1.0);
+                if let Some(player) = self.av_audio_players.get_mut(&receiver) {
+                    player.volume = volume;
+                    let source = player.source;
+                    if let Some(output) = self.arm64_audio_output.as_mut() {
+                        let al = output.context.make_current(&mut output.manager);
+                        unsafe {
+                            al.Sourcef(source, AL_GAIN, volume);
+                        }
+                    }
+                }
+                Ok(Some(0))
+            }
+            "volume" => {
+                let volume = self
+                    .av_audio_players
+                    .get(&receiver)
+                    .map(|p| p.volume)
+                    .unwrap_or(1.0);
+                self.cpu.set_vector_reg(0, [volume.to_bits() as u64, 0]);
+                Ok(Some(0))
+            }
+            "setNumberOfLoops:" => {
+                let loops = args.first().copied().unwrap_or(0) as i64;
+                if let Some(player) = self.av_audio_players.get_mut(&receiver) {
+                    player.loops = loops;
+                    let source = player.source;
+                    if let Some(output) = self.arm64_audio_output.as_mut() {
+                        let al = output.context.make_current(&mut output.manager);
+                        unsafe {
+                            al.Sourcei(
+                                source,
+                                AL_LOOPING,
+                                if loops < 0 { AL_TRUE } else { AL_FALSE } as i32,
+                            );
+                        }
+                    }
+                }
+                Ok(Some(0))
+            }
+            "numberOfLoops" => {
+                let loops = self
+                    .av_audio_players
+                    .get(&receiver)
+                    .map(|p| p.loops as u64)
+                    .unwrap_or(0);
+                Ok(Some(loops))
+            }
+            "duration" => {
+                let duration = self
+                    .av_audio_players
+                    .get(&receiver)
+                    .map(|p| p.duration)
+                    .unwrap_or(0.0);
+                self.cpu.set_vector_reg(0, [duration.to_bits(), 0]);
+                Ok(Some(0))
+            }
+            "currentTime" => {
+                let mut seconds: f32 = 0.0;
+                if let Some(player) = self.av_audio_players.get(&receiver) {
+                    let source = player.source;
+                    if let Some(output) = self.arm64_audio_output.as_mut() {
+                        let al = output.context.make_current(&mut output.manager);
+                        unsafe {
+                            al.GetSourcef(source, AL_SEC_OFFSET, &mut seconds);
+                        }
+                    }
+                }
+                self.cpu.set_vector_reg(0, [(seconds as f64).to_bits(), 0]);
+                Ok(Some(0))
+            }
+            "setCurrentTime:" => {
+                let seconds = f64::from_bits(self.guest_call_vectors[0][0]).max(0.0);
+                if let Some(player) = self.av_audio_players.get(&receiver) {
+                    let source = player.source;
+                    if let Some(output) = self.arm64_audio_output.as_mut() {
+                        let al = output.context.make_current(&mut output.manager);
+                        unsafe {
+                            al.Sourcef(source, AL_SEC_OFFSET, seconds as f32);
+                        }
+                    }
+                }
+                Ok(Some(0))
+            }
+            "setDelegate:" => {
+                let delegate = args.first().copied().unwrap_or(0);
+                if let Some(player) = self.av_audio_players.get_mut(&receiver) {
+                    player.delegate = delegate;
+                }
+                Ok(Some(0))
+            }
+            "delegate" => Ok(Some(
+                self.av_audio_players
+                    .get(&receiver)
+                    .map(|p| p.delegate)
+                    .unwrap_or(0),
+            )),
+            "dealloc" => {
+                if let Some(player) = self.av_audio_players.remove(&receiver) {
+                    self.release_av_audio_player_handles(player);
+                }
+                Ok(Some(0))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn restore_guest_al_context(&self) {
+        if self.guest_al_current_context != 0 {
+            unsafe {
+                PomeHLE_openal_soft_wrapper::alcMakeContextCurrent(
+                    self.guest_al_current_context as *mut _,
+                );
+            }
+        }
+    }
+
+    fn ensure_arm64_audio_output(&mut self) -> bool {
+        if self.arm64_audio_output.is_none() {
+            match Arm64AudioOutput::new() {
+                Ok(output) => self.arm64_audio_output = Some(output),
+                Err(error) => {
+                    log!("[arm64-audio] OpenAL output unavailable: {error}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn pump_audio_queues(&mut self) -> Result<(), String> {
+        if self.guest_audio_queues.is_empty() {
+            return Ok(());
+        }
+        let mut callbacks: Vec<(u64, u64, u64, u64)> = Vec::new();
+        if let Some(output) = self.arm64_audio_output.as_mut() {
+            let al = output.context.make_current(&mut output.manager);
+            for (&aq, queue) in self.guest_audio_queues.iter_mut() {
+                if !queue.running || queue.al_source == 0 || queue.in_flight.is_empty() {
+                    continue;
+                }
+                let mut processed: i32 = 0;
+                unsafe {
+                    al.GetSourcei(queue.al_source, AL_BUFFERS_PROCESSED, &mut processed);
+                }
+                for _ in 0..processed.max(0) {
+                    let mut al_buf: u32 = 0;
+                    unsafe {
+                        al.SourceUnqueueBuffers(queue.al_source, 1, &mut al_buf);
+                    }
+                    if al_buf != 0 {
+                        queue.free_al_buffers.push(al_buf);
+                    }
+                    if let Some((_, guest_buf)) = queue.in_flight.pop_front() {
+                        if queue.callback != 0 {
+                            callbacks.push((queue.callback, queue.user_data, aq, guest_buf));
+                        }
+                    }
+                }
+                let mut state: i32 = 0;
+                unsafe {
+                    al.GetSourcei(queue.al_source, AL_SOURCE_STATE, &mut state);
+                    if state != AL_PLAYING as i32 && !queue.in_flight.is_empty() {
+                        al.SourcePlay(queue.al_source);
+                    }
+                }
+            }
+        }
+        self.restore_guest_al_context();
+        for (callback, user_data, aq, guest_buf) in callbacks {
+            let _ = self.call_guest(callback, &[user_data, aq, guest_buf]);
+        }
+        Ok(())
+    }
+
+    fn dispatch_arm64_openal(&mut self, name: &str) -> Result<bool, String> {
+        use PomeHLE_openal_soft_wrapper as al_sys;
+        match name {
+            "_alcOpenDevice" => {
+                let dev = unsafe { al_sys::alcOpenDevice(std::ptr::null()) };
+                let handle = if dev.is_null() {
+                    0
+                } else {
+                    crate::audio::openal::register_device(dev);
+                    let h = self.next_al_handle;
+                    self.next_al_handle += 0x10;
+                    self.guest_al_devices.insert(h, dev as usize);
+                    h
+                };
+                log!("[arm64-al] alcOpenDevice -> {handle:#x} (ptr={dev:?})");
+                self.cpu.set_reg(0, handle);
+            }
+            "_alcCloseDevice" => {
+                let handle = self.cpu.reg(0);
+                let ok = if let Some(dev) = self.guest_al_devices.remove(&handle) {
+                    let dev_ptr = dev as *mut al_sys::alc_types::ALCdevice;
+                    crate::audio::openal::unregister_device(dev_ptr);
+                    unsafe { al_sys::alcCloseDevice(dev_ptr) as u64 }
+                } else {
+                    1
+                };
+                self.cpu.set_reg(0, ok);
+            }
+            "_alcCreateContext" => {
+                let dev_handle = self.cpu.reg(0);
+                let handle = if let Some(&dev) = self.guest_al_devices.get(&dev_handle) {
+                    let ctx = unsafe {
+                        al_sys::alcCreateContext(
+                            dev as *mut al_sys::alc_types::ALCdevice,
+                            std::ptr::null(),
+                        )
+                    };
+                    if ctx.is_null() {
+                        0
+                    } else {
+                        let h = self.next_al_handle;
+                        self.next_al_handle += 0x10;
+                        self.guest_al_contexts.insert(h, ctx as usize);
+                        h
+                    }
+                } else {
+                    0
+                };
+                self.cpu.set_reg(0, handle);
+            }
+            "_alcDestroyContext" => {
+                let handle = self.cpu.reg(0);
+                if let Some(ctx) = self.guest_al_contexts.remove(&handle) {
+                    if self.guest_al_current_context == ctx {
+                        self.guest_al_current_context = 0;
+                        unsafe {
+                            al_sys::alcMakeContextCurrent(std::ptr::null_mut());
+                        }
+                    }
+                    unsafe {
+                        al_sys::alcDestroyContext(ctx as *mut al_sys::alc_types::ALCcontext);
+                    }
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_alcMakeContextCurrent" => {
+                let handle = self.cpu.reg(0);
+                let ctx = if handle == 0 {
+                    0
+                } else {
+                    self.guest_al_contexts.get(&handle).copied().unwrap_or(0)
+                };
+                let ok = unsafe {
+                    al_sys::alcMakeContextCurrent(ctx as *mut al_sys::alc_types::ALCcontext)
+                };
+                if ok != 0 {
+                    self.guest_al_current_context = ctx;
+                }
+                self.cpu.set_reg(0, ok as u64);
+            }
+            "_alcProcessContext" => {
+                let handle = self.cpu.reg(0);
+                if let Some(&ctx) = self.guest_al_contexts.get(&handle) {
+                    unsafe {
+                        al_sys::alcProcessContext(ctx as *mut al_sys::alc_types::ALCcontext);
+                    }
+                }
+            }
+            "_alcSuspendContext" => {
+                let handle = self.cpu.reg(0);
+                if let Some(&ctx) = self.guest_al_contexts.get(&handle) {
+                    unsafe {
+                        al_sys::alcSuspendContext(ctx as *mut al_sys::alc_types::ALCcontext);
+                    }
+                }
+            }
+            "_alcGetProcAddress" => {
+                let proc_name = read_cstr(&self.mem, self.cpu.reg(1)).unwrap_or_default();
+                let ptr = if proc_name == "alBufferDataStatic" {
+                    self.dyld
+                        .trampoline_for("_alBufferDataStatic", &mut self.mem)?
+                } else {
+                    0
+                };
+                log!("[arm64-al] alcGetProcAddress({proc_name:?}) -> {ptr:#x}");
+                self.cpu.set_reg(0, ptr);
+            }
+            "_alGenBuffers" | "_alGenSources" => {
+                self.restore_guest_al_context();
+                let n = (self.cpu.reg(0) as i32).clamp(0, 4096) as usize;
+                let out_ptr = self.cpu.reg(1);
+                if n > 0 && out_ptr != 0 {
+                    let mut ids = vec![0u32; n];
+                    unsafe {
+                        if name == "_alGenBuffers" {
+                            al_sys::alGenBuffers(n as i32, ids.as_mut_ptr());
+                        } else {
+                            al_sys::alGenSources(n as i32, ids.as_mut_ptr());
+                        }
+                    }
+                    let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+                    let _ = self.mem.write_bytes(out_ptr, &bytes);
+                }
+            }
+            "_alDeleteBuffers" | "_alDeleteSources" => {
+                self.restore_guest_al_context();
+                let n = (self.cpu.reg(0) as i32).clamp(0, 4096) as usize;
+                let ptr = self.cpu.reg(1);
+                if n > 0 && ptr != 0 {
+                    if let Some(bytes) = self.mem.read_bytes(ptr, n * 4) {
+                        let ids: Vec<u32> = bytes
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                            .collect();
+                        unsafe {
+                            if name == "_alDeleteBuffers" {
+                                al_sys::alDeleteBuffers(n as i32, ids.as_ptr());
+                            } else {
+                                al_sys::alDeleteSources(n as i32, ids.as_ptr());
+                            }
+                        }
+                    }
+                }
+            }
+            "_alBufferData" | "_alBufferDataStatic" => {
+                self.restore_guest_al_context();
+                let bid = self.cpu.reg(0) as u32;
+                let format = self.cpu.reg(1) as i32;
+                let data_ptr = self.cpu.reg(2);
+                let size = (self.cpu.reg(3) as i32).clamp(0, 64 * 1024 * 1024) as usize;
+                let freq = self.cpu.reg(4) as i32;
+                if data_ptr != 0 && size > 0 {
+                    if let Some(bytes) = self.mem.read_bytes(data_ptr, size) {
+                        unsafe {
+                            al_sys::alBufferData(
+                                bid,
+                                format,
+                                bytes.as_ptr().cast(),
+                                bytes.len() as i32,
+                                freq,
+                            );
+                        }
+                        static BUF_LOGS: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if BUF_LOGS.fetch_add(1, Ordering::Relaxed) < 3 {
+                            let peak = bytes
+                                .chunks_exact(2)
+                                .map(|c| (i16::from_le_bytes([c[0], c[1]]) as i32).abs())
+                                .max()
+                                .unwrap_or(0);
+                            let err = unsafe { al_sys::alGetError() };
+                            log!("[arm64-al] {name} bid={bid} fmt={format:#x} size={size} freq={freq} peak={peak} err={err:#x}");
+                        }
+                    }
+                }
+            }
+            "_alSourcei" => {
+                self.restore_guest_al_context();
+                unsafe {
+                    al_sys::alSourcei(
+                        self.cpu.reg(0) as u32,
+                        self.cpu.reg(1) as i32,
+                        self.cpu.reg(2) as i32,
+                    );
+                }
+            }
+            "_alSourcef" => {
+                self.restore_guest_al_context();
+                let v = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
+                unsafe {
+                    al_sys::alSourcef(self.cpu.reg(0) as u32, self.cpu.reg(1) as i32, v);
+                }
+            }
+            "_alSource3f" => {
+                self.restore_guest_al_context();
+                let v1 = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
+                let v2 = f32::from_bits(self.cpu.vector_reg(1)[0] as u32);
+                let v3 = f32::from_bits(self.cpu.vector_reg(2)[0] as u32);
+                unsafe {
+                    al_sys::alSource3f(self.cpu.reg(0) as u32, self.cpu.reg(1) as i32, v1, v2, v3);
+                }
+            }
+            "_alSourcefv" => {
+                self.restore_guest_al_context();
+                let ptr = self.cpu.reg(2);
+                if let Some(bytes) = self.mem.read_bytes(ptr, 12) {
+                    let vals = [
+                        f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                        f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                        f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                    ];
+                    unsafe {
+                        al_sys::alSourcefv(
+                            self.cpu.reg(0) as u32,
+                            self.cpu.reg(1) as i32,
+                            vals.as_ptr(),
+                        );
+                    }
+                }
+            }
+            "_alSourcePlay" => {
+                self.restore_guest_al_context();
+                let sid = self.cpu.reg(0) as u32;
+                unsafe { al_sys::alSourcePlay(sid) };
+                static PLAY_LOGS: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if PLAY_LOGS.fetch_add(1, Ordering::Relaxed) < 5 {
+                    let mut state: i32 = 0;
+                    let mut buf: i32 = 0;
+                    let mut gain: f32 = 0.0;
+                    unsafe {
+                        al_sys::alGetSourcei(sid, AL_SOURCE_STATE, &mut state);
+                        al_sys::alGetSourcei(sid, crate::audio::openal::AL_BUFFER, &mut buf);
+                        al_sys::alGetSourcef(sid, AL_GAIN, &mut gain);
+                    }
+                    log!("[arm64-al] alSourcePlay sid={sid} buf={buf} gain={gain:.2} state={state:#x}");
+                }
+            }
+            "_alSourcePause" => {
+                self.restore_guest_al_context();
+                unsafe { al_sys::alSourcePause(self.cpu.reg(0) as u32) };
+            }
+            "_alSourceStop" => {
+                self.restore_guest_al_context();
+                unsafe { al_sys::alSourceStop(self.cpu.reg(0) as u32) };
+            }
+            "_alSourceRewind" => {
+                self.restore_guest_al_context();
+                unsafe { al_sys::alSourceRewind(self.cpu.reg(0) as u32) };
+            }
+            "_alGetSourcei" => {
+                self.restore_guest_al_context();
+                let out_ptr = self.cpu.reg(2);
+                let mut val: i32 = 0;
+                unsafe {
+                    al_sys::alGetSourcei(self.cpu.reg(0) as u32, self.cpu.reg(1) as i32, &mut val);
+                }
+                if out_ptr != 0 {
+                    let _ = self.mem.write_bytes(out_ptr, &val.to_le_bytes());
+                }
+            }
+            "_alSourceQueueBuffers" | "_alSourceUnqueueBuffers" => {
+                self.restore_guest_al_context();
+                let sid = self.cpu.reg(0) as u32;
+                let n = (self.cpu.reg(1) as i32).clamp(0, 4096) as usize;
+                let ptr = self.cpu.reg(2);
+                if n > 0 && ptr != 0 {
+                    if name == "_alSourceQueueBuffers" {
+                        if let Some(bytes) = self.mem.read_bytes(ptr, n * 4) {
+                            let ids: Vec<u32> = bytes
+                                .chunks_exact(4)
+                                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                                .collect();
+                            unsafe {
+                                al_sys::alSourceQueueBuffers(sid, n as i32, ids.as_ptr());
+                            }
+                        }
+                    } else {
+                        let mut ids = vec![0u32; n];
+                        unsafe {
+                            al_sys::alSourceUnqueueBuffers(sid, n as i32, ids.as_mut_ptr());
+                        }
+                        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+                        let _ = self.mem.write_bytes(ptr, &bytes);
+                    }
+                }
+            }
+            "_alListener3f" => {
+                self.restore_guest_al_context();
+                let v1 = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
+                let v2 = f32::from_bits(self.cpu.vector_reg(1)[0] as u32);
+                let v3 = f32::from_bits(self.cpu.vector_reg(2)[0] as u32);
+                unsafe { al_sys::alListener3f(self.cpu.reg(0) as i32, v1, v2, v3) };
+            }
+            "_alListenerf" => {
+                self.restore_guest_al_context();
+                let v = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
+                unsafe { al_sys::alListenerf(self.cpu.reg(0) as i32, v) };
+            }
+            "_alListenerfv" => {
+                self.restore_guest_al_context();
+                let param = self.cpu.reg(0) as i32;
+                let ptr = self.cpu.reg(1);
+                let count = if param == 0x100F {
+                    // AL_ORIENTATION
+                    6
+                } else {
+                    3
+                };
+                if let Some(bytes) = self.mem.read_bytes(ptr, count * 4) {
+                    let vals: Vec<f32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    unsafe { al_sys::alListenerfv(param, vals.as_ptr()) };
+                }
+            }
+            "_alGetError" => {
+                self.restore_guest_al_context();
+                let err = unsafe { al_sys::alGetError() };
+                self.cpu.set_reg(0, err as u64);
+            }
+            "_alDistanceModel" => {
+                self.restore_guest_al_context();
+                unsafe { al_sys::alDistanceModel(self.cpu.reg(0) as i32) };
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     /// Pull PCM from the guest's AudioUnit render callback and stream it into
     /// the host OpenAL device. FMOD/Unity only produce audio when this
     /// CoreAudio callback is invoked; leaving it idle yields a silent game.
     fn arm64_audio_pump(&mut self) -> Result<(), String> {
-        if !self.arm64_audio_active || self.arm64_audio_callback == 0 {
+        if !self.audio_session.active || !self.arm64_audio_active || self.arm64_audio_callback == 0
+        {
             return Ok(());
         }
         let Some(format) = self.arm64_audio_format else {
@@ -4424,15 +5356,18 @@ impl Arm64Session {
         let block_duration =
             std::time::Duration::from_secs_f64(frames as f64 / format.sample_rate.max(1.0));
         let mut deadline = match self.arm64_audio_next_pump {
-            // After a long main-thread stall (world loading, debugger, etc.)
-            // restart the clock instead of producing a catch-up burst.
-            Some(previous) if now.saturating_duration_since(previous) < block_duration * 3 => {
+            // On cold start or after a long main-thread stall (world loading,
+            // debugger, etc.), pre-fill 3 blocks (~64 ms at 24 kHz) so OpenAL
+            // keeps a steady jitter cushion against frame hitches, without
+            // relying on OpenAL queue-depth counters that can stall if a source
+            // stops.
+            Some(previous) if now.saturating_duration_since(previous) < block_duration * 4 => {
                 previous
             }
-            _ => now + block_duration,
+            _ => now.checked_sub(block_duration * 2).unwrap_or(now),
         };
         let mut produced = 0;
-        while now >= deadline && produced < 3 {
+        while now >= deadline && produced < 4 {
             if let Err(error) = self.arm64_audio_render_block(&format, frames) {
                 eprintln!("[arm64-audio] render callback failed: {error}");
                 self.arm64_audio_active = false;
@@ -4592,6 +5527,15 @@ impl Arm64Session {
         }
         if let Some(output) = self.arm64_audio_output.as_mut() {
             output.push_pcm(&pcm, format.sample_rate.round() as u32)?;
+            if self.audio_reported == 0 && pcm.iter().any(|&sample| sample != 0) {
+                self.audio_reported = 1;
+                log!(
+                    "[arm64-audio] first non-silent block submitted at {} Hz ({} ch, {} samples)",
+                    format.sample_rate,
+                    format.channels,
+                    pcm.len()
+                );
+            }
         }
         Ok(())
     }
@@ -4599,6 +5543,32 @@ impl Arm64Session {
     /// Drive one production run-loop tick: queued guest threads and due timers.
     /// It deliberately does not call `updateView` directly; Fieldrunners
     /// schedules its own update/render timers.
+    pub fn fire_due_cf_timers(&mut self) -> Result<usize, String> {
+        let now = cf_absolute_time_now();
+        let due: Vec<(u64, u64, u64)> = {
+            let mut list = Vec::new();
+            for timer in &mut self.cf_timers {
+                if timer.valid && timer.added && timer.fire_date <= now {
+                    if timer.interval > 0.0 {
+                        timer.fire_date = now + timer.interval;
+                    } else {
+                        timer.valid = false;
+                        timer.added = false;
+                    }
+                    list.push((timer.handle, timer.callout, timer.info));
+                }
+            }
+            list
+        };
+        let count = due.len();
+        for (handle, callout, info) in due {
+            if callout != 0 {
+                self.call_guest(callout, &[handle, info])?;
+            }
+        }
+        Ok(count)
+    }
+
     pub fn tick(&mut self) -> Result<(), String> {
         let prof = tick_profile_enabled();
         let tick_started = prof.then(std::time::Instant::now);
@@ -4607,7 +5577,9 @@ impl Arm64Session {
         self.run_pending_blocks()?;
         self.fire_due_performs()?;
         self.fire_due_timers()?;
+        self.fire_due_cf_timers()?;
         self.arm64_audio_pump()?;
+        self.pump_audio_queues()?;
         let links = self.objc.active_display_links();
         let link_started = prof.then(std::time::Instant::now);
         for (link, target, selector) in links {
@@ -7394,14 +8366,40 @@ impl Arm64Session {
         self.objc.set_status_bar_orientation(orientation);
     }
 
+    fn effective_drawable_scale(&self) -> f64 {
+        self.drawable_scale.unwrap_or_else(|| {
+            if self.uses_metal() {
+                self.screen_scale
+            } else {
+                1.0
+            }
+        })
+    }
+
+    fn backing_pixel_size(&self) -> (u32, u32) {
+        let scale = self.effective_drawable_scale();
+        (
+            ((self.screen_size.0 as f64) * scale).round().max(1.0) as u32,
+            ((self.screen_size.1 as f64) * scale).round().max(1.0) as u32,
+        )
+    }
+
     pub fn set_screen_scale(&mut self, scale: f64) {
         self.screen_scale = scale.max(1.0);
-        log!("[arm64-session] screen scale -> {}", self.screen_scale);
+        let (w, h) = self.backing_pixel_size();
+        self.gles.resize(w, h);
+        log!(
+            "[arm64-session] screen scale -> {} (backing {}x{})",
+            self.screen_scale,
+            w,
+            h
+        );
     }
 
     pub fn set_screen_size(&mut self, size: (u32, u32)) {
         self.screen_size = size;
-        self.gles.resize(size.0, size.1);
+        let (w, h) = self.backing_pixel_size();
+        self.gles.resize(w, h);
         self.objc.set_drawable_size(size);
         // iOS reports landscape as UIInterfaceOrientationLandscapeLeft (3) /
         // Right (4); portrait is 1. This selector is what most iPhone OS 3-4
@@ -7959,16 +8957,7 @@ impl Arm64Session {
             TouchPhase::Up => "touchesEnded:withEvent:",
         };
         let selector = self.objc.intern_selector(&mut self.mem, selector_name)?;
-        if phase == TouchPhase::Up {
-            let isa = read_u64(&self.mem, view).unwrap_or(0);
-            println!(
-                "touch debug: view={view:#x} isa={isa:#x} class={:?} responds={}",
-                self.objc.class_name_for_address(isa),
-                self.objc
-                    .responds_to_selector(&self.mem, view, selector_name)?
-            );
-        }
-        if env_present("POMEHLE_ARM64_TOUCH_TRACE") {
+        if touch_trace_enabled() {
             let isa = read_u64(&self.mem, view).unwrap_or(0);
             eprintln!(
                 "[touch] dispatch {selector_name} view={view:#x} class={:?} at ({:.2},{:.2}) responds={}",
@@ -7978,30 +8967,10 @@ impl Arm64Session {
                 self.objc.responds_to_selector(&self.mem, view, selector_name)?
             );
         }
-        {
-            static LAST: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
-                std::sync::OnceLock::new();
-            *LAST
-                .get_or_init(|| std::sync::Mutex::new(None))
-                .lock()
-                .unwrap() = Some(std::time::Instant::now());
-        }
-        let isa = read_u64(&self.mem, view).unwrap_or(0);
-        log!(
-            "[touch] dispatch {selector_name} view={view:#x} class={:?} loc=({:.2},{:.2}) touch={touch:#x} responds={}",
-            self.objc.class_name_for_address(isa),
-            location.0,
-            location.1,
-            self.objc.responds_to_selector(&self.mem, view, selector_name)?
-        );
         self.send(view, selector, &[set, event])?;
         if phase == TouchPhase::Up {
             self.active_touch = None;
         }
-        self.trace.push(format!(
-            "touch {selector_name} at ({:.2},{:.2}) view={view:#x}",
-            location.0, location.1
-        ));
         Ok(())
     }
 
@@ -8106,43 +9075,7 @@ impl Arm64Session {
                 });
             log!("[xdsdk-trace] {selector_name} recv={receiver:#x} class={cls:?} args={args:x?}");
         }
-        if matches!(
-            selector_name.as_str(),
-            "contentScaleFactor"
-                | "scale"
-                | "nativeScale"
-                | "bounds"
-                | "frame"
-                | "center"
-                | "transform"
-                | "convertPoint:toView:"
-                | "convertPoint:fromView:"
-                | "convertRect:toView:"
-                | "hitTest:withEvent:"
-                | "pointInside:withEvent:"
-                | "window"
-                | "superview"
-                | "interfaceOrientation"
-                | "statusBarOrientation"
-                | "_screenDimensions"
-                | "isMultipleTouchEnabled"
-                | "isUserInteractionEnabled"
-        ) {
-            static LAST: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
-                std::sync::OnceLock::new();
-            let active = LAST
-                .get_or_init(|| std::sync::Mutex::new(None))
-                .lock()
-                .ok()
-                .and_then(|g| *g)
-                .is_some_and(|t| t.elapsed().as_secs_f64() < 1.5);
-            if active {
-                let isa = read_u64(&self.mem, receiver).unwrap_or(0);
-                let class = self.objc.class_name_for_address(isa);
-                log!("[uikit] {class:?} {selector_name} recv={receiver:#x} args={args:x?}");
-            }
-        }
-        if std::env::var_os("POMEHLE_ARM64_TOUCH_TRACE").is_some()
+        if touch_trace_enabled()
             && (self.objc.touch_timestamp(receiver).is_some()
                 || self.objc.event_touch_set(receiver).is_some())
         {
@@ -8153,53 +9086,57 @@ impl Arm64Session {
         // can fire several ticks later (especially with the async Vulkan
         // frame ring), after the caller's stack frame is gone. Metal copies
         // the block at enqueue time, so take the heap copy right here.
-        let completed_block_args =
-            if selector_name == "addCompletedHandler:" && !args.is_empty() && args[0] != 0 {
-                let flags =
-                    crate::objc64::read_u32(&self.mem, args[0].wrapping_add(8)).unwrap_or(0);
-                if flags & (1 << 24) == 0 && flags & (1 << 28) == 0 {
-                    let copy = self.copy_block(args[0])?;
-                    let mut owned = args.to_vec();
-                    owned[0] = copy;
-                    Some(owned)
-                } else {
-                    None
-                }
+        let completed_block_args = if self.uses_metal()
+            && selector_name == "addCompletedHandler:"
+            && !args.is_empty()
+            && args[0] != 0
+        {
+            let flags = crate::objc64::read_u32(&self.mem, args[0].wrapping_add(8)).unwrap_or(0);
+            if flags & (1 << 24) == 0 && flags & (1 << 28) == 0 {
+                let copy = self.copy_block(args[0])?;
+                let mut owned = args.to_vec();
+                owned[0] = copy;
+                Some(owned)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         let args = completed_block_args.as_deref().unwrap_or(args);
-        if let Some(reply) = unsafe {
-            crate::arm64_metal::HostMetal::try_dispatch(
-                &mut self.metal,
-                &mut self.objc,
-                &mut self.mem,
-                receiver,
-                &selector_name,
-                args,
-                &self.guest_call_vectors,
-                stack_sp,
-            )
-        } {
-            let reply = reply?;
-            for block in self.metal.take_completed_blocks() {
-                let copy = self.copy_block(block)?;
-                self.pending_blocks.push_back(copy);
-            }
-            if let Some(bytes) = reply.sret {
-                let pointer = self.cpu.reg(8);
-                if pointer != 0 {
-                    self.mem
-                        .write_bytes(pointer, &bytes)
-                        .ok_or("could not write Metal sret result")?;
+        if self.uses_metal() {
+            if let Some(reply) = unsafe {
+                crate::arm64_metal::HostMetal::try_dispatch(
+                    &mut self.metal,
+                    &mut self.objc,
+                    &mut self.mem,
+                    receiver,
+                    &selector_name,
+                    args,
+                    &self.guest_call_vectors,
+                    stack_sp,
+                )
+            } {
+                let reply = reply?;
+                for block in self.metal.take_completed_blocks() {
+                    let copy = self.copy_block(block)?;
+                    self.pending_blocks.push_back(copy);
                 }
-            }
-            if reply.has_vectors {
-                for index in 0..4 {
-                    self.cpu.set_vector_reg(index, [reply.vectors[index], 0]);
+                if let Some(bytes) = reply.sret {
+                    let pointer = self.cpu.reg(8);
+                    if pointer != 0 {
+                        self.mem
+                            .write_bytes(pointer, &bytes)
+                            .ok_or("could not write Metal sret result")?;
+                    }
                 }
+                if reply.has_vectors {
+                    for index in 0..4 {
+                        self.cpu.set_vector_reg(index, [reply.vectors[index], 0]);
+                    }
+                }
+                return Ok(reply.x0);
             }
-            return Ok(reply.x0);
         }
         if receiver >= 0x100000000
             && self.mem.read_bytes(receiver, 8).is_none()
@@ -8245,7 +9182,8 @@ impl Arm64Session {
                 return Ok(result);
             }
         }
-        if env_present("POMEHLE_ARM64_MSG_TRACE") {
+        let any_trace = msg_trace_any_enabled();
+        if any_trace && env_present("POMEHLE_ARM64_MSG_TRACE") {
             let mut print = true;
             if let Ok(filter) = std::env::var("POMEHLE_ARM64_MSG_TRACE_FILTER") {
                 if !filter.is_empty() {
@@ -8271,7 +9209,7 @@ impl Arm64Session {
                 );
             }
         }
-        if env_present("POMEHLE_ARM64_SELECTOR_TRACE") {
+        if any_trace && env_present("POMEHLE_ARM64_SELECTOR_TRACE") {
             let class = self
                 .objc
                 .object_class(receiver)
@@ -8286,7 +9224,9 @@ impl Arm64Session {
         self.objc.set_native_stack_pointer(self.cpu.sp());
         let watch = self.watch_calls
             && (is_watched_selector(&selector_name) || is_watched_call_site(self.last_svc_lr));
-        if selector_name == "updateWithElapsedTime:" && env_present("POMEHLE_ARM64_COUNTDOWN_TRACE")
+        if any_trace
+            && selector_name == "updateWithElapsedTime:"
+            && env_present("POMEHLE_ARM64_COUNTDOWN_TRACE")
         {
             // Diagnostic only: the map's own countdown fields while the game
             // runs on its timers. Offsets come from the guest's ivar table
@@ -8313,25 +9253,16 @@ impl Arm64Session {
                 "-> {selector_name} recv={receiver:#x} lr={lr:#x} args={args:x?} v={v:?}"
             ));
         }
-        if matches!(
-            selector_name.as_str(),
-            "touchesBegan:withEvent:" | "touchesMoved:withEvent:" | "touchesEnded:withEvent:"
-        ) {
+        if any_trace
+            && touch_trace_enabled()
+            && matches!(
+                selector_name.as_str(),
+                "touchesBegan:withEvent:" | "touchesMoved:withEvent:" | "touchesEnded:withEvent:"
+            )
+        {
             let isa = read_u64(&self.mem, receiver).unwrap_or(0);
             let class_name = self.objc.class_name_for_address(isa);
-            if env_present("POMEHLE_ARM64_TOUCH_TRACE") {
-                println!(
-                    "[touch-send] {selector_name} class={class_name:?} receiver={receiver:#x}"
-                );
-            }
-            if class_name == Some("GameHudForm") {
-                let index = self
-                    .mem
-                    .read_bytes(receiver + 476, 4)
-                    .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .unwrap_or(-999);
-                println!("[hud-touch] {selector_name} hud={receiver:#x} cursor_index={index}");
-            }
+            println!("[touch-send] {selector_name} class={class_name:?} receiver={receiver:#x}");
         }
         if selector_name == "fontWithName:size:"
             || selector_name == "systemFontOfSize:"
@@ -8363,17 +9294,6 @@ impl Arm64Session {
             self.cpu.set_vector_reg(0, [bits & 0xffff_ffff, 0]);
             return Ok(bits);
         }
-        if selector_name == "count" {
-            if let Some(len) = self.objc.set_len(receiver) {
-                println!("NSSet count receiver={receiver:#x} len={len}");
-            }
-        }
-        if selector_name == "touchesBegan:withEvent:" {
-            println!(
-                "touchesBegan receiver={receiver:#x} class={:?} args={args:x?}",
-                read_u64(&self.mem, receiver).ok()
-            );
-        }
         if selector_name == "switchBackToLastPopupForm" {
             let isa = read_u64(&self.mem, receiver).unwrap_or(0);
             let is_user_interface = self
@@ -8396,93 +9316,6 @@ impl Arm64Session {
                     return Ok(0);
                 }
             }
-        }
-        if selector_name == "buildTower:withTouches:withEvent:" {
-            let selected = self
-                .mem
-                .read_bytes(receiver + 480, 4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .unwrap_or(-999);
-            let cursor = read_u64(&self.mem, receiver + 168).unwrap_or(0);
-            if env_present("POMEHLE_ARM64_TOWER_TRACE") {
-                println!(
-                    "[buildTower] enter args={args:x?} selected={selected} cursor={cursor:#x} hud={receiver:#x}"
-                );
-            }
-            self.trace.push(format!(
-                "buildTower selector args={args:?} receiver={receiver:#x}"
-            ));
-        }
-        let tower_trace = env_present("POMEHLE_ARM64_TOWER_TRACE");
-        let touch_trace = env_present("POMEHLE_ARM64_TOUCH_TRACE");
-        if touch_trace
-            && (selector_name.starts_with("touches")
-                || selector_name.contains("BuildTower")
-                || selector_name == "buildTower:withTouches:withEvent:")
-        {
-            let isa = read_u64(&self.mem, receiver).unwrap_or(0);
-            let class = self.objc.class_name_for_address(isa);
-            let fields = if class == Some("GameHudForm") {
-                let bm = read_u64(&self.mem, receiver + 224).unwrap_or(0);
-                let mm = read_u64(&self.mem, receiver + 232).unwrap_or(0);
-                format!(
-                    " cursor={:#x} type={} selected={} valid={} bmtrack={} mmtrack={}",
-                    read_u64(&self.mem, receiver + 168).unwrap_or(0),
-                    read_u64(&self.mem, receiver + 476).unwrap_or(0) as u32 as i32,
-                    read_u64(&self.mem, receiver + 480).unwrap_or(0) as u32 as i32,
-                    read_u64(&self.mem, receiver + 494).unwrap_or(0) & 0xff,
-                    read_u64(&self.mem, bm + 188).unwrap_or(0) & 0xff,
-                    read_u64(&self.mem, mm + 188).unwrap_or(0) & 0xff
-                )
-            } else {
-                String::new()
-            };
-            println!(
-                "[touch] {selector_name} receiver={receiver:#x} class={class:?}{fields} touches={:#x}",
-                args.first().copied().unwrap_or(0)
-            );
-        }
-        if touch_trace
-            && matches!(
-                selector_name.as_str(),
-                "buyTower:" | "addTower:" | "set_resources:"
-            )
-        {
-            let isa = read_u64(&self.mem, receiver).unwrap_or(0);
-            println!(
-                "[build] {selector_name} receiver={receiver:#x} class={:?} args={args:x?} a1lo={:#x}",
-                self.objc.class_name_for_address(isa),
-                args.first().copied().unwrap_or(0) & 0xffff
-            );
-        }
-        if tower_trace && selector_name == "onButtonBuild:withTouches:withEvent:" {
-            println!("[tower] onButtonBuild button={receiver:#x} args={args:x?}");
-        }
-        if tower_trace && selector_name == "set_trackParentPos:" {
-            println!(
-                "[button] set_trackParentPos receiver={receiver:#x} value={:?}",
-                args.first()
-            );
-        }
-        if selector_name == "onButtonExitBuildTower:withTouches:withEvent:" {
-            let cursor = read_u64(&self.mem, receiver + 168).unwrap_or(0);
-            let selected = self
-                .mem
-                .read_bytes(receiver + 480, 4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .unwrap_or(-999);
-            if env_present("POMEHLE_ARM64_TOWER_TRACE") {
-                println!(
-                    "[tower] exit args={args:x?} cursor={cursor:#x} selected={selected} hud={receiver:#x}"
-                );
-            }
-        }
-        if selector_name == "onButtonPressBuildTower:withTouches:withEvent:" {
-            let button = args.first().copied().unwrap_or(0);
-            let button_name = read_u64(&self.mem, button + 16)
-                .ok()
-                .and_then(|ptr| self.objc.read_string_object(&self.mem, ptr).ok().flatten());
-            println!("[tower] press button={button:#x} name={button_name:?} hud={receiver:#x}");
         }
         if selector_name == "mapTableWithKeyOptions:valueOptions:" {
             return self.objc.alloc_map_table(&mut self.mem);
@@ -8530,6 +9363,11 @@ impl Arm64Session {
             let timer_selector = args.get(1).copied().unwrap_or(0);
             let repeats = args.get(3).copied().unwrap_or(0) != 0;
             return self.schedule_timer(interval, target, timer_selector, repeats);
+        }
+        if selector_name == "isValid" {
+            if let Some(timer) = self.timers.iter().find(|t| t.object == receiver) {
+                return Ok(u64::from(timer.valid));
+            }
         }
         if selector_name == "invalidate" {
             self.invalidate_timer(receiver);
@@ -8630,18 +9468,22 @@ impl Arm64Session {
             // testing working whether or not the guest checks
             // `respondsToSelector:` first.
             if let Some((x, y)) = self.objc.touch_location(receiver) {
-                self.trace.push(format!("locationInView: ({x:.3},{y:.3})"));
-                let target = args.first().copied().unwrap_or(0);
-                let target_class = read_u64(&self.mem, target)
-                    .ok()
-                    .and_then(|isa| self.objc.class_name_for_address(isa));
-                log!(
-                    "[touch] {selector_name} recv={receiver:#x} target={target:#x} ({target_class:?}) -> ({x:.2},{y:.2})"
-                );
-                self.watch_note(format!(
-                    "<- locationInView: recv={receiver:#x} view={:#x} -> ({x:.3},{y:.3})",
-                    target
-                ));
+                if touch_trace_enabled() {
+                    let target = args.first().copied().unwrap_or(0);
+                    let target_class = read_u64(&self.mem, target)
+                        .ok()
+                        .and_then(|isa| self.objc.class_name_for_address(isa));
+                    log!(
+                        "[touch] {selector_name} recv={receiver:#x} target={target:#x} ({target_class:?}) -> ({x:.2},{y:.2})"
+                    );
+                }
+                if self.watch_calls {
+                    let target = args.first().copied().unwrap_or(0);
+                    self.watch_note(format!(
+                        "<- locationInView: recv={receiver:#x} view={:#x} -> ({x:.3},{y:.3})",
+                        target
+                    ));
+                }
                 self.cpu.set_vector_reg(0, [x.to_bits(), 0]);
                 self.cpu.set_vector_reg(1, [y.to_bits(), 0]);
                 return Ok(0);
@@ -8707,8 +9549,10 @@ impl Arm64Session {
         if selector_name == "performSelector:onThread:withObject:waitUntilDone:" {
             let target_selector = args.first().copied().unwrap_or(0);
             let object = args.get(2).copied().unwrap_or(0);
-            let target_name = read_cstr(&self.mem, target_selector).unwrap_or_default();
-            log!("performSelector:onThread: {target_name} receiver={receiver:#x}");
+            if env_present("POMEHLE_ARM64_THREAD_TRACE") {
+                let target_name = read_cstr(&self.mem, target_selector).unwrap_or_default();
+                log!("performSelector:onThread: {target_name} receiver={receiver:#x}");
+            }
             if target_selector != 0 {
                 let result = self.send(receiver, target_selector, &[object]);
                 return result;
@@ -9550,27 +10394,35 @@ impl Arm64Session {
                 }
             }
         }
-        if receiver_class.as_deref() == Some("NSJSONSerialization")
-            && selector_name == "JSONObjectWithData:options:error:"
-        {
-            let data_object = args.first().copied().unwrap_or(0);
-            let bytes = self.objc.data_bytes(data_object).unwrap_or_default();
-            match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(value) => {
-                    log!("[net] JSONObjectWithData parsed {} bytes", bytes.len());
-                    return self.json_value_to_guest(&value);
-                }
-                Err(error) => {
-                    log!("[net] JSONObjectWithData failed: {error}");
-                    if let Some(&error_pointer) = args.get(2) {
-                        if error_pointer != 0 {
-                            let class = self.objc.stub_class("NSError")?;
-                            let error_object = self.objc.alloc_for_class(&mut self.mem, class)?;
-                            let _ = write_u64(&mut self.mem, error_pointer, error_object);
-                        }
+        if receiver_class.as_deref() == Some("NSJSONSerialization") {
+            if selector_name == "JSONObjectWithData:options:error:" {
+                let data_object = args.first().copied().unwrap_or(0);
+                let bytes = self.objc.data_bytes(data_object).unwrap_or_default();
+                match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    Ok(value) => {
+                        log!("[net] JSONObjectWithData parsed {} bytes", bytes.len());
+                        return self.json_value_to_guest(&value);
                     }
-                    return Ok(0);
+                    Err(error) => {
+                        log!("[net] JSONObjectWithData failed: {error}");
+                        if let Some(&error_pointer) = args.get(2) {
+                            if error_pointer != 0 {
+                                let class = self.objc.stub_class("NSError")?;
+                                let error_object =
+                                    self.objc.alloc_for_class(&mut self.mem, class)?;
+                                let _ = write_u64(&mut self.mem, error_pointer, error_object);
+                            }
+                        }
+                        return Ok(0);
+                    }
                 }
+            }
+            if selector_name == "dataWithJSONObject:options:error:" {
+                let root = args.first().copied().unwrap_or(0);
+                let value = self.guest_object_to_json(root, 0);
+                let bytes = serde_json::to_vec(&value).unwrap_or_default();
+                log!("[net] dataWithJSONObject serialized {} bytes", bytes.len());
+                return self.objc.alloc_data(&mut self.mem, bytes);
             }
         }
         if receiver_class.as_deref() == Some("NSUserDefaults") {
@@ -9894,6 +10746,41 @@ impl Arm64Session {
             self.notification_block_observers
                 .retain(|&(token, _, _, _)| token != observer);
         }
+        if !self.objc.is_class_address(receiver)
+            && receiver_class.as_deref() == Some("AVAudioPlayer")
+        {
+            if let Some(result) = self.dispatch_av_audio_player(receiver, &selector_name, &args)? {
+                return Ok(result);
+            }
+        }
+        if selector_name == "presentViewController:animated:completion:"
+            || selector_name == "dismissViewControllerAnimated:completion:"
+        {
+            let (vc, completion) = if selector_name == "presentViewController:animated:completion:"
+            {
+                (
+                    args.first().copied().unwrap_or(0),
+                    args.get(2).copied().unwrap_or(0),
+                )
+            } else {
+                (0, args.get(1).copied().unwrap_or(0))
+            };
+            log!(
+                "[uikit] {selector_name} recv={receiver:#x} vc={vc:#x} ({:?}) completion={completion:#x}",
+                if vc != 0 {
+                    self.objc.object_class(vc)
+                } else {
+                    None
+                }
+            );
+            if completion != 0 {
+                let invoke = read_u64(&self.mem, completion.wrapping_add(16)).unwrap_or(0);
+                if invoke != 0 {
+                    self.call_guest(invoke, &[completion])?;
+                }
+            }
+            return Ok(0);
+        }
         if selector_name == "postNotificationName:object:"
             || selector_name == "postNotificationName:object:userInfo:"
         {
@@ -9907,7 +10794,8 @@ impl Arm64Session {
         let (name, dispatch) =
             self.objc
                 .lookup_method_with_start(&self.mem, receiver, selector, forced_start)?;
-        if env_present("POMEHLE_ARM64_STORE_TRACE")
+        if any_trace
+            && env_present("POMEHLE_ARM64_STORE_TRACE")
             && matches!(
                 name.as_str(),
                 "repaint" | "repaintDisplayLink" | "unityView"
@@ -9935,24 +10823,50 @@ impl Arm64Session {
                 receiver_is_class,
                 ..
             } => {
-                let native_args = if matches!(
+                let variadic_args = if matches!(
                     method,
                     crate::objc64::NativeMethod::StringFormat
                         | crate::objc64::NativeMethod::StringInitFormat
                 ) {
-                    self.variadic_arguments(args)
+                    Some(self.variadic_arguments(args))
+                } else if matches!(method, crate::objc64::NativeMethod::DictWithObjects)
+                    || (matches!(method, crate::objc64::NativeMethod::ArrayAdd)
+                        && name == "arrayWithObjects:")
+                {
+                    Some(self.variadic_nil_terminated_arguments(args))
                 } else {
-                    args.to_vec()
+                    None
                 };
+                let native_args = variadic_args.as_deref().unwrap_or(args);
                 let res = self.objc.call_native(
                     method,
                     &mut self.mem,
                     receiver,
                     class_address,
                     receiver_is_class,
-                    &native_args,
+                    native_args,
                 );
+                if matches!(
+                    name.as_str(),
+                    "setContentScaleFactor:" | "setContentsScale:"
+                ) {
+                    let scale = f64::from_bits(self.cpu.vector_reg(0)[0]);
+                    if scale.is_finite() && scale > 0.0 {
+                        self.drawable_scale = Some(scale.clamp(1.0, self.screen_scale));
+                        let (w, h) = self.backing_pixel_size();
+                        self.gles.resize(w, h);
+                        log!(
+                            "[arm64-session] {} -> {} (backing {}x{})",
+                            name,
+                            self.effective_drawable_scale(),
+                            w,
+                            h
+                        );
+                    }
+                }
                 if matches!(method, crate::objc64::NativeMethod::EaglRenderbufferStorage) {
+                    let (w, h) = self.backing_pixel_size();
+                    self.gles.resize(w, h);
                     self.gles.bind_present_renderbuffer();
                 } else if matches!(method, crate::objc64::NativeMethod::EaglPresent) {
                     self.gles.mark_presented();
@@ -9960,10 +10874,12 @@ impl Arm64Session {
                 res
             }
             Dispatch64::Guest { imp, class } => {
-                let mut call_args = Vec::with_capacity(args.len() + 2);
-                call_args.push(receiver);
-                call_args.push(selector);
-                call_args.extend_from_slice(args);
+                let mut call_args_buf = [0u64; 8];
+                call_args_buf[0] = receiver;
+                call_args_buf[1] = selector;
+                let extra = args.len().min(6);
+                call_args_buf[2..2 + extra].copy_from_slice(&args[..extra]);
+                let call_args = &call_args_buf[..2 + extra];
                 let trace_guest = crate::objc64::debug_guest_calls(&class);
                 if forced_start.is_none()
                     && receiver < 0x10_0000_0000
@@ -10058,52 +10974,25 @@ impl Arm64Session {
                 result.as_ref().map(|value| format!("{value:#x}"))
             ));
         }
-        if name == "buildTower:withTouches:withEvent:" {
-            let selected = self
-                .mem
-                .read_bytes(receiver + 480, 4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .unwrap_or(-999);
-            let cursor = read_u64(&self.mem, receiver + 168).unwrap_or(0);
-            if env_present("POMEHLE_ARM64_TOWER_TRACE") {
-                println!(
-                    "[buildTower] result={result:?} selected={selected} cursor={cursor:#x} hud={receiver:#x}"
-                );
+        if let Ok(value) = result {
+            // Float/double returns use the low vector register, not x0.
+            if name == "floatValue" || name == "outputVolume" {
+                self.cpu.set_vector_reg(0, [value & 0xffff_ffff, 0]);
+            } else if matches!(
+                name.as_str(),
+                "doubleValue"
+                    | "timeIntervalSinceReferenceDate"
+                    | "timeIntervalSince1970"
+                    | "timeIntervalSinceDate:"
+                    | "timeIntervalSinceNow"
+                    | "sampleRate"
+                    | "preferredSampleRate"
+                    | "outputLatency"
+                    | "inputLatency"
+                    | "ioBufferDuration"
+            ) {
+                self.cpu.set_vector_reg(0, [value, 0]);
             }
-        }
-        if name == "onButtonPressBuildTower:withTouches:withEvent:" {
-            let index = self
-                .mem
-                .read_bytes(receiver + 476, 4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .unwrap_or(-999);
-            println!("[tower] press result index={index} hud={receiver:#x}");
-        }
-        if name == "_currentCenterX" {
-            let x = f64::from_bits(self.cpu.vector_reg(10)[0]);
-            let y = f64::from_bits(self.cpu.vector_reg(9)[0]);
-            self.trace.push(format!("form locals d10={x:.6} d9={y:.6}"));
-        }
-        if matches!(
-            name.as_str(),
-            "_currentCenterX"
-                | "_currentCenterY"
-                | "_halfHitRegionWidth"
-                | "_halfHitRegionHeight"
-                | "_isIgnored"
-                | "_trackTimer"
-        ) {
-            let value = if name.starts_with("_isIgnored") || name == "_trackTimer" {
-                format!(
-                    "x0={:#x} v0={:.6}",
-                    result.as_ref().copied().unwrap_or(0),
-                    f32::from_bits(self.cpu.vector_reg(0)[0] as u32)
-                )
-            } else {
-                format!("{:.6}", f32::from_bits(self.cpu.vector_reg(0)[0] as u32))
-            };
-            self.trace
-                .push(format!("{name} receiver={receiver:#x} -> {value}"));
         }
         result
     }
@@ -10145,19 +11034,12 @@ impl Arm64Session {
             frame.q = self.guest_call_vectors;
             self.guest_call_vectors = [[0; 2]; 8];
             let lock = NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);
-            let was_held = lock.is_held_by_current_thread();
-            if was_held {
-                lock.unlock();
-            }
-            unsafe {
+            lock.without_lock(|| unsafe {
                 crate::arm64_native::call_native_guest_frame_with_stack(pc, &mut frame, stack_args)
-            };
-            if was_held {
-                lock.lock();
-                if my_tid != 0 {
-                    self.current_thread = my_tid;
-                    self.pthread_self = my_tid;
-                }
+            });
+            if my_tid != 0 {
+                self.current_thread = my_tid;
+                self.pthread_self = my_tid;
             }
             for i in 0..9 {
                 self.cpu.set_reg(i, frame.x[i]);
@@ -10388,11 +11270,6 @@ impl Arm64Session {
                 );
             },
         );
-        let lit = pixels.iter().filter(|&&pixel| pixel > 0).count();
-        log!(
-            "arm64 text: wrote {lit} lit bytes into {width}x{height} ({} bpp, stride {bytes_per_row})",
-            bytes_per_pixel
-        );
         self.mem
             .write_bytes(data, &pixels)
             .ok_or("text drawing could not write the bitmap context")?;
@@ -10456,10 +11333,6 @@ impl Arm64Session {
         match selector_name {
             "drawInRect:withFont:lineBreakMode:alignment:" => {
                 let context = self.graphics_contexts.last().copied().unwrap_or(0);
-                log!(
-                    "arm64 text: drawInRect text={text:?} font={:?} context={context:#x} rect=({v0:.1},{v1:.1},{v2:.1},{v3:.1}) mode={second} align={third}",
-                    self.objc.font(first)
-                );
                 let size = self.draw_text_in_rect(
                     context,
                     first,
@@ -10559,6 +11432,21 @@ impl Arm64Session {
                         | "_strcmp"
                         | "_posix_memalign"
                         | "_malloc_size"
+                        | "_crc32"
+                        | "_adler32"
+                        | "_inflateInit_"
+                        | "_inflateInit2_"
+                        | "_inflate"
+                        | "_inflateReset"
+                        | "_inflateEnd"
+                        | "_deflateInit_"
+                        | "_deflateInit2_"
+                        | "_deflate"
+                        | "_deflateEnd"
+                        | "_uncompress"
+                        | "_compress"
+                        | "_compress2"
+                        | "_zlibVersion"
                         | "_mach_absolute_time"
                         | "_fmod"
                         | "_usleep"
@@ -10572,6 +11460,7 @@ impl Arm64Session {
                         | "_strlen"
                         | "_strlcpy"
                         | "_strncmp"
+                        | "_strncasecmp"
                 );
                 if (!noisy && n <= 50000) || n <= 1200 {
                     eprintln!(
@@ -10632,12 +11521,22 @@ impl Arm64Session {
         if self.dispatch_arm64_sqlite(name)? {
             return Ok(());
         }
+        if self.dispatch_arm64_openal(name)? {
+            return Ok(());
+        }
         match name {
             "_objc_msgSendSuper2" => {
                 self.last_svc_lr = self.cpu.reg(30);
                 let super_ptr = self.cpu.reg(0);
                 let selector = self.cpu.reg(1);
-                let args: Vec<u64> = (2..8).map(|index| self.cpu.reg(index)).collect();
+                let args = [
+                    self.cpu.reg(2),
+                    self.cpu.reg(3),
+                    self.cpu.reg(4),
+                    self.cpu.reg(5),
+                    self.cpu.reg(6),
+                    self.cpu.reg(7),
+                ];
                 self.guest_call_vectors = std::array::from_fn(|index| self.cpu.vector_reg(index));
                 let result = self.send_super(super_ptr, selector, &args)?;
                 self.guest_call_vectors = [[0; 2]; 8];
@@ -10658,8 +11557,18 @@ impl Arm64Session {
                     self.cpu.set_reg(0, 0);
                     return Ok(());
                 }
-                let args: Vec<u64> = (2..8).map(|index| self.cpu.reg(index)).collect();
-                if read_u64(&self.mem, receiver).is_err() && env_present("POMEHLE_ARM64_BAD_RECEIVER_TRACE") {
+                let args = [
+                    self.cpu.reg(2),
+                    self.cpu.reg(3),
+                    self.cpu.reg(4),
+                    self.cpu.reg(5),
+                    self.cpu.reg(6),
+                    self.cpu.reg(7),
+                ];
+                if msg_trace_any_enabled()
+                    && read_u64(&self.mem, receiver).is_err()
+                    && env_present("POMEHLE_ARM64_BAD_RECEIVER_TRACE")
+                {
                     // Host Metal bridge objects (0x5000_0000_0000 range) are
                     // not guest pointers; this diagnostic is opt-in only.
                     eprintln!(
@@ -10682,7 +11591,7 @@ impl Arm64Session {
                     }
                 };
                 self.guest_call_vectors = [[0; 2]; 8];
-                if result == 0 {
+                if result == 0 && svc_basic_trace_enabled() {
                     let name = read_cstr(&self.mem, selector).unwrap_or_default();
                     let class = self.objc.object_class(receiver).unwrap_or("?");
                     let lr = self.last_svc_lr;
@@ -10692,27 +11601,35 @@ impl Arm64Session {
                         self.nil_sends.pop_front();
                     }
                 }
-                if let Ok(name) = read_cstr(&self.mem, selector) {
-                    // Float/double returns use the low vector register, not x0.
-                    if name == "floatValue" || name == "outputVolume" {
-                        self.cpu.set_vector_reg(0, [result & 0xffff_ffff, 0]);
-                    } else if matches!(
-                        name.as_str(),
-                        "doubleValue"
-                            | "timeIntervalSinceReferenceDate"
-                            | "timeIntervalSince1970"
-                            | "timeIntervalSinceDate:"
-                            | "timeIntervalSinceNow"
-                            | "sampleRate"
-                            | "preferredSampleRate"
-                            | "outputLatency"
-                            | "inputLatency"
-                            | "ioBufferDuration"
-                    ) {
-                        self.cpu.set_vector_reg(0, [result, 0]);
-                    }
-                }
                 self.cpu.set_reg(0, result);
+            }
+            "_CFURLCreateFromFileSystemRepresentation" => {
+                // CFURLRef CFURLCreateFromFileSystemRepresentation(
+                //     CFAllocatorRef allocator, const UInt8 *buffer,
+                //     CFIndex bufLen, Boolean isDirectory)
+                let buf_ptr = self.cpu.reg(1);
+                let buf_len = (self.cpu.reg(2) as isize).clamp(0, 4096) as usize;
+                let path = if buf_ptr != 0 && buf_len > 0 {
+                    self.mem
+                        .read_bytes(buf_ptr, buf_len)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let url = self.objc.alloc_url(&mut self.mem, &path)?;
+                self.cpu.set_reg(0, url);
+            }
+            "_CFURLCreateWithFileSystemPath" => {
+                let path_obj = self.cpu.reg(1);
+                let path = self
+                    .objc
+                    .read_string_object(&self.mem, path_obj)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let url = self.objc.alloc_url(&mut self.mem, &path)?;
+                self.cpu.set_reg(0, url);
             }
             "_CFBinaryHeapCreate" => {
                 // CFBinaryHeapRef CFBinaryHeapCreate(CFAllocatorRef allocator,
@@ -10884,6 +11801,23 @@ impl Arm64Session {
                 let array = self.objc.alloc_array_from(&mut self.mem, vec![path])?;
                 self.cpu.set_reg(0, array);
             }
+            "_NSHomeDirectory" => {
+                let home = Self::arm64_documents_dir();
+                let _ = std::fs::create_dir_all(std::path::Path::new(&home).join("Documents"));
+                let _ = std::fs::create_dir_all(
+                    std::path::Path::new(&home).join("Library").join("Caches"),
+                );
+                let _ = std::fs::create_dir_all(std::path::Path::new(&home).join("tmp"));
+                let path = self.objc.alloc_string(&mut self.mem, &home)?;
+                self.cpu.set_reg(0, path);
+            }
+            "_NSTemporaryDirectory" => {
+                let tmp = std::path::Path::new(&Self::arm64_documents_dir()).join("tmp");
+                let _ = std::fs::create_dir_all(&tmp);
+                let tmp_str = format!("{}/", tmp.to_string_lossy());
+                let path = self.objc.alloc_string(&mut self.mem, &tmp_str)?;
+                self.cpu.set_reg(0, path);
+            }
             "_NSSelectorFromString" => {
                 // Foundation returns a NULL selector for a nil string; the
                 // 32-bit path does the same.
@@ -10900,12 +11834,94 @@ impl Arm64Session {
             }
             "_CFAbsoluteTimeGetCurrent" => {
                 // Seconds since 2001-01-01 00:00:00 UTC, returned in d0.
-                let unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_secs_f64())
-                    .unwrap_or(0.0);
-                let value = unix - 978_307_200.0;
+                let value = cf_absolute_time_now();
                 self.cpu.set_vector_reg(0, [value.to_bits(), 0]);
+            }
+            "_CFRunLoopGetMain" | "_CFRunLoopGetCurrent" => {
+                self.cpu.set_reg(0, 0x0cf1_0000_0001);
+            }
+            "_CFRunLoopTimerCreate" => {
+                // CFRunLoopTimerCreate(allocator [x0], fireDate [d0],
+                //   interval [d1], flags [x1], order [x2], callout [x3],
+                //   context [x4])
+                let fire_date = f64::from_bits(self.cpu.vector_reg(0)[0]);
+                let interval = f64::from_bits(self.cpu.vector_reg(1)[0]);
+                let callout = self.cpu.reg(3);
+                let context = self.cpu.reg(4);
+                let info = if context != 0 {
+                    read_u64(&self.mem, context.wrapping_add(8)).unwrap_or(0)
+                } else {
+                    0
+                };
+                let handle = self.next_cf_timer;
+                self.next_cf_timer = self.next_cf_timer.wrapping_add(1);
+                self.cf_timers.push(CfRunLoopTimer64 {
+                    handle,
+                    fire_date,
+                    interval,
+                    callout,
+                    info,
+                    added: false,
+                    valid: true,
+                });
+                self.cpu.set_reg(0, handle);
+            }
+            "_CFRunLoopAddTimer" => {
+                let handle = self.cpu.reg(1);
+                if let Some(t) = self.cf_timers.iter_mut().find(|t| t.handle == handle) {
+                    t.added = true;
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_CFRunLoopRemoveTimer" => {
+                let handle = self.cpu.reg(1);
+                if let Some(t) = self.cf_timers.iter_mut().find(|t| t.handle == handle) {
+                    t.added = false;
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_CFRunLoopTimerSetNextFireDate" => {
+                let handle = self.cpu.reg(0);
+                let fire_date = f64::from_bits(self.cpu.vector_reg(0)[0]);
+                if let Some(t) = self.cf_timers.iter_mut().find(|t| t.handle == handle) {
+                    t.fire_date = fire_date;
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_CFRunLoopTimerGetNextFireDate" => {
+                let handle = self.cpu.reg(0);
+                let fire_date = self
+                    .cf_timers
+                    .iter()
+                    .find(|t| t.handle == handle)
+                    .map_or(0.0, |t| t.fire_date);
+                self.cpu.set_vector_reg(0, [fire_date.to_bits(), 0]);
+            }
+            "_CFRunLoopTimerGetInterval" => {
+                let handle = self.cpu.reg(0);
+                let interval = self
+                    .cf_timers
+                    .iter()
+                    .find(|t| t.handle == handle)
+                    .map_or(0.0, |t| t.interval);
+                self.cpu.set_vector_reg(0, [interval.to_bits(), 0]);
+            }
+            "_CFRunLoopTimerInvalidate" => {
+                let handle = self.cpu.reg(0);
+                if let Some(t) = self.cf_timers.iter_mut().find(|t| t.handle == handle) {
+                    t.valid = false;
+                    t.added = false;
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_CFRunLoopTimerIsValid" => {
+                let handle = self.cpu.reg(0);
+                let valid = self
+                    .cf_timers
+                    .iter()
+                    .find(|t| t.handle == handle)
+                    .is_some_and(|t| t.valid);
+                self.cpu.set_reg(0, u64::from(valid));
             }
             "_NSStringFromSelector" => {
                 let selector = self.cpu.reg(0);
@@ -11242,6 +12258,19 @@ impl Arm64Session {
                         return Err(error);
                     }
                 }
+            }
+            "___dynamic_cast" => {
+                // Itanium C++ ABI:
+                // void *__dynamic_cast(const void *sub,
+                //   const __class_type_info *src,
+                //   const __class_type_info *dst,
+                //   ptrdiff_t src2dst_offset)
+                let sub = self.cpu.reg(0);
+                let src = self.cpu.reg(1);
+                let dst = self.cpu.reg(2);
+                let src2dst_offset = self.cpu.reg(3) as i64;
+                let res = itanium_dynamic_cast(&self.mem, sub, src, dst, src2dst_offset);
+                self.cpu.set_reg(0, res);
             }
             // The C++ runtime guard primitives used by function-local static
             // initializers in embedded frameworks. The guest reads byte 0 of
@@ -11754,6 +12783,47 @@ impl Arm64Session {
                         }
                     }
                 }
+            }
+            "_crc32"
+            | "_adler32"
+            | "_inflateInit_"
+            | "_inflateInit2_"
+            | "_inflate"
+            | "_inflateReset"
+            | "_inflateEnd"
+            | "_deflateInit_"
+            | "_deflateInit2_"
+            | "_deflate"
+            | "_deflateEnd"
+            | "_uncompress"
+            | "_compress"
+            | "_compress2"
+            | "_zlibVersion" => {
+                // Host libz may invoke guest-supplied `z_stream.zalloc`/
+                // `zfree` callbacks (e.g. libpng's `png_zalloc` -> `_malloc`).
+                // Release `NATIVE_SESSION_LOCK` across the host call so those
+                // callbacks can re-enter HLE without self-deadlocking.
+                let (a0, a1, a2, a3, a4, a5, a6, a7) = (
+                    self.cpu.reg(0),
+                    self.cpu.reg(1),
+                    self.cpu.reg(2),
+                    self.cpu.reg(3),
+                    self.cpu.reg(4),
+                    self.cpu.reg(5),
+                    self.cpu.reg(6),
+                    self.cpu.reg(7),
+                );
+                let my_tid = crate::arm64_native::get_current_guest_tid();
+                let lock =
+                    NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);
+                let res = lock.without_lock(|| unsafe {
+                    dispatch_host_zlib(&name[1..], a0, a1, a2, a3, a4, a5, a6, a7)
+                });
+                if my_tid != 0 {
+                    self.current_thread = my_tid;
+                    self.pthread_self = my_tid;
+                }
+                self.cpu.set_reg(0, res);
             }
             "_task_threads" => {
                 // kern_return_t task_threads(task_t, thread_act_array_t *,
@@ -12311,13 +13381,17 @@ impl Arm64Session {
                 libc_trace!(&name, &format!("dst={destination:#x} len={length:#x}"));
                 self.fill_guest_pattern(destination, &[0u8], length, &name);
             }
-            "_memset" | "_memset_pattern4" | "_memset_pattern8" | "_memset_pattern16" => {
+            "_memset"
+            | "___memset_chk"
+            | "_memset_pattern4"
+            | "_memset_pattern8"
+            | "_memset_pattern16" => {
                 let destination = self.cpu.reg(0);
                 let source = self.cpu.reg(1);
                 let length = self.cpu.reg(2);
                 let mut buf = [0u8; 16];
                 let pat_len = match name {
-                    "_memset" => {
+                    "_memset" | "___memset_chk" => {
                         buf[0] = (source & 0xff) as u8;
                         1
                     }
@@ -12348,7 +13422,7 @@ impl Arm64Session {
                 };
                 self.fill_guest_pattern(destination, &buf[..pat_len], length, &name);
             }
-            "_memcpy" | "_memmove" | "___memcpy_chk" => {
+            "_memcpy" | "_memmove" | "___memcpy_chk" | "___memmove_chk" => {
                 let destination = self.cpu.reg(0);
                 let source = self.cpu.reg(1);
                 let length = self.cpu.reg(2);
@@ -12468,7 +13542,7 @@ impl Arm64Session {
                 libc_trace!(&name, &format!("s={start:#x} c={needle:#x} -> {result:#x}"));
                 self.cpu.set_reg(0, result);
             }
-            "_strncmp" => {
+            "_strncmp" | "_strncasecmp" => {
                 if env_present("POMEHLE_ARM64_IL2CPP_TRACE") {
                     if let Some(base) = self
                         .image_records
@@ -12499,6 +13573,11 @@ impl Arm64Session {
                 while offset < limit && offset < (1 << 20) {
                     let a = self.mem.read_u8(left + offset).unwrap_or(0);
                     let b = self.mem.read_u8(right + offset).unwrap_or(0);
+                    let (a,b) = if name == "_strncasecmp" {
+                        (a.to_ascii_lowercase(), b.to_ascii_lowercase())
+                    } else {
+                        (a,b)
+                    };
                     if a != b {
                         result = a as i64 - b as i64;
                         break;
@@ -12514,35 +13593,52 @@ impl Arm64Session {
                 );
                 self.cpu.set_reg(0, result as u64);
             }
-            "_strcpy" => {
+            "_strcpy" | "___strcpy_chk" | "_stpcpy" | "___stpcpy_chk" => {
                 let dst = self.cpu.reg(0);
                 let src = self.cpu.reg(1);
                 let mut bytes = read_cbytes(&self.mem, src, 1 << 20).unwrap_or_default();
+                let len = bytes.len() as u64;
                 bytes.push(0);
                 let _ = self.mem.write_bytes(dst, &bytes);
-                self.cpu.set_reg(0, dst);
+                let ret = if matches!(name, "_stpcpy" | "___stpcpy_chk") {
+                    dst.wrapping_add(len)
+                } else {
+                    dst
+                };
+                self.cpu.set_reg(0, ret);
             }
-            "_strncpy" => {
+            "_strncpy" | "___strncpy_chk" | "_stpncpy" | "___stpncpy_chk" => {
                 let dst = self.cpu.reg(0);
                 let src = self.cpu.reg(1);
-                let count = self.cpu.reg(2).min(LIBC_LENGTH_LIMIT) as usize;
-                let mut bytes = self.mem.read_bytes(src, count).unwrap_or_default();
-                if bytes.len() < count {
-                    bytes.resize(count, 0);
-                }
-                if let Some(end) = bytes.iter().position(|b| *b == 0) {
-                    for b in &mut bytes[end + 1..] {
-                        *b = 0;
-                    }
-                }
+                let count = self.cpu.reg(2).min(LIBC_LENGTH_LIMIT);
+                let mut bytes = read_c_prefix(&self.mem, src, count)?;
+                let count_usize = count as usize;
+                let copied = bytes.len().min(count_usize);
+                bytes.resize(count_usize, 0);
                 let _ = self.mem.write_bytes(dst, &bytes);
-                self.cpu.set_reg(0, dst);
+                let ret = if matches!(name, "_stpncpy" | "___stpncpy_chk") {
+                    dst.wrapping_add(copied as u64)
+                } else {
+                    dst
+                };
+                self.cpu.set_reg(0, ret);
             }
-            "_strcat" => {
+            "_strcat" | "___strcat_chk" => {
                 let dst = self.cpu.reg(0);
                 let src = self.cpu.reg(1);
                 let mut base = read_cbytes(&self.mem, dst, 1 << 20).unwrap_or_default();
                 let extra = read_cbytes(&self.mem, src, 1 << 20).unwrap_or_default();
+                base.extend_from_slice(&extra);
+                base.push(0);
+                let _ = self.mem.write_bytes(dst, &base);
+                self.cpu.set_reg(0, dst);
+            }
+            "_strncat" | "___strncat_chk" => {
+                let dst = self.cpu.reg(0);
+                let src = self.cpu.reg(1);
+                let count = self.cpu.reg(2).min(LIBC_LENGTH_LIMIT);
+                let mut base = read_cbytes(&self.mem, dst, 1 << 20).unwrap_or_default();
+                let extra = read_c_prefix(&self.mem, src, count)?;
                 base.extend_from_slice(&extra);
                 base.push(0);
                 let _ = self.mem.write_bytes(dst, &base);
@@ -15261,7 +16357,14 @@ impl Arm64Session {
                     }
                 }
             }
-            "_vsnprintf" | "_snprintf" | "___snprintf_chk" | "_sprintf" | "___sprintf_chk" => {
+            "_vsnprintf"
+            | "___vsnprintf_chk"
+            | "_snprintf"
+            | "___snprintf_chk"
+            | "_vsprintf"
+            | "___vsprintf_chk"
+            | "_sprintf"
+            | "___sprintf_chk" => {
                 // On Darwin ARM64, variadic arguments (`...`) are passed on
                 // the stack starting at `sp` (8 bytes per slot), matching the
                 // exact layout of `va_list` for `_vsnprintf`.
@@ -15271,6 +16374,12 @@ impl Arm64Session {
                         self.cpu.reg(1),
                         self.cpu.reg(2),
                         self.cpu.reg(3),
+                    ),
+                    "___vsnprintf_chk" => (
+                        self.cpu.reg(0),
+                        self.cpu.reg(1),
+                        self.cpu.reg(4),
+                        self.cpu.reg(5),
                     ),
                     "_snprintf" => (
                         self.cpu.reg(0),
@@ -15283,6 +16392,18 @@ impl Arm64Session {
                         self.cpu.reg(1),
                         self.cpu.reg(4),
                         self.cpu.sp(),
+                    ),
+                    "_vsprintf" => (
+                        self.cpu.reg(0),
+                        u64::MAX,
+                        self.cpu.reg(1),
+                        self.cpu.reg(2),
+                    ),
+                    "___vsprintf_chk" => (
+                        self.cpu.reg(0),
+                        self.cpu.reg(2).max(1),
+                        self.cpu.reg(3),
+                        self.cpu.reg(4),
                     ),
                     "_sprintf" => (
                         self.cpu.reg(0),
@@ -15413,6 +16534,7 @@ impl Arm64Session {
                             pos: 0,
                             writable,
                             is_urandom,
+                            eof: false,
                         },
                     );
                     self.cpu.set_reg(0, handle);
@@ -15452,14 +16574,7 @@ impl Arm64Session {
                     self.cpu.set_reg(0, elements);
                     return Ok(());
                 }
-                let available = file.data.len().saturating_sub(file.pos);
-                let take = requested.min(available);
-                if take != 0 {
-                    self.mem
-                        .write_bytes(ptr, &file.data[file.pos..file.pos + take])
-                        .ok_or("fread could not write guest memory")?;
-                }
-                file.pos += take;
+                let take = file.read_into(&mut self.mem, ptr, requested)?;
                 let elements = (take as u64).checked_div(size).unwrap_or(0);
                 self.cpu.set_reg(0, elements);
             }
@@ -15502,7 +16617,7 @@ impl Arm64Session {
                 if new_pos > file.data.len() && !file.writable {
                     self.cpu.set_reg(0, u64::MAX);
                 } else {
-                    file.pos = new_pos.min(file.data.len());
+                    file.reposition(new_pos.min(file.data.len()));
                     self.cpu.set_reg(0, 0);
                 }
             }
@@ -15522,7 +16637,7 @@ impl Arm64Session {
                 let at_end = u64::from(
                     self.files
                         .get(&file_ptr)
-                        .is_none_or(|file| file.pos >= file.data.len()),
+                        .is_none_or(|file| file.eof),
                 );
                 self.cpu.set_reg(0, at_end);
             }
@@ -16044,16 +17159,284 @@ impl Arm64Session {
             "_CGDataProviderCopyData" => {
                 self.cpu.set_reg(0, self.cpu.reg(0));
             }
+            "_AudioSessionInitialize" | "_AudioSessionSetActive" | "_AudioSessionGetProperty"
+            | "_AudioSessionSetProperty" | "_AudioSessionAddPropertyListener"
+            | "_AudioSessionRemovePropertyListener" | "_AudioSessionRemovePropertyListenerWithUserData" => {
+                let [a,b,c,d] = [self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(2), self.cpu.reg(3)];
+                let id = a as u32;
+                let status = match name {
+                    "_AudioSessionInitialize" => self.audio_session.initialize([a,b,c,d]),
+                    "_AudioSessionSetActive" => {
+                        self.audio_session.active = a as u8 != 0;
+                        self.arm64_audio_next_pump = None;
+                        0
+                    }
+                    "_AudioSessionGetProperty" => self.audio_session.get(&mut self.mem,id,b,c),
+                    "_AudioSessionSetProperty" => self.audio_session.set(&self.mem,id,b as u32,c),
+                    "_AudioSessionAddPropertyListener" => self.audio_session.listen(id,b,c),
+                    _ => {
+                        self.audio_session.remove(id,b,name.ends_with("WithUserData").then_some(c));
+                        0
+                    }
+                };
+                if status != 0 { log!("[arm64-audio] {name} id={id:#x} status={status:#x}"); }
+                self.cpu.set_reg(0,status as u64);
+            }
             "_AudioQueueNewOutput" => {
-                if env_present("POMEHLE_ARM64_AUDIO_TRACE") {
-                    eprintln!("[audio] {name} fmt={:#x} cb={:#x} user={:#x} loop={:#x} mode={:#x} flags={:#x} out={:#x}", self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(2), self.cpu.reg(3), self.cpu.reg(4), self.cpu.reg(5), self.cpu.reg(6));
-                }
-                // Seven arguments: the out-queue pointer is in x6.
+                let fmt_ptr = self.cpu.reg(0);
+                let callback = self.cpu.reg(1);
+                let user_data = self.cpu.reg(2);
                 let out_queue = self.cpu.reg(6);
+                let (sample_rate, channels) = if fmt_ptr != 0 {
+                    let sr = read_u64(&self.mem, fmt_ptr)
+                        .map(f64::from_bits)
+                        .unwrap_or(44100.0)
+                        .round()
+                        .max(1.0) as u32;
+                    let ch = self.mem.read_u32(fmt_ptr + 28).unwrap_or(2).clamp(1, 2);
+                    (sr, ch)
+                } else {
+                    (44100, 2)
+                };
+                let queue = self.alloc_heap(0x40, 8)?;
+                let al_source = if self.ensure_arm64_audio_output() {
+                    let mut sid: u32 = 0;
+                    if let Some(output) = self.arm64_audio_output.as_mut() {
+                        let al = output.context.make_current(&mut output.manager);
+                        unsafe { al.GenSources(1, &mut sid) };
+                    }
+                    self.restore_guest_al_context();
+                    sid
+                } else {
+                    0
+                };
+                self.guest_audio_queues.insert(
+                    queue,
+                    GuestAudioQueue {
+                        callback,
+                        user_data,
+                        sample_rate,
+                        channels,
+                        gain: 1.0,
+                        running: false,
+                        al_source,
+                        in_flight: VecDeque::new(),
+                        free_al_buffers: Vec::new(),
+                    },
+                );
                 if out_queue != 0 {
-                    let queue = self.alloc_heap(0x40, 8)?;
                     write_u64(&mut self.mem, out_queue, queue)?;
                 }
+                log!("[arm64-aq] AudioQueueNewOutput aq={queue:#x} sr={sample_rate} ch={channels} cb={callback:#x} al_source={al_source}");
+                self.cpu.set_reg(0, 0);
+            }
+            "_AudioQueueEnqueueBuffer" => {
+                let aq = self.cpu.reg(0);
+                let guest_buf = self.cpu.reg(1);
+                let data_ptr = read_u64(&self.mem, guest_buf + 8).unwrap_or(0);
+                let byte_size = self.mem.read_u32(guest_buf + 16).unwrap_or(0) as usize;
+                let pcm_bytes = if data_ptr != 0 && byte_size > 0 {
+                    self.mem.read_bytes(data_ptr, byte_size).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                static ENQ_LOGS: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let log_enq = ENQ_LOGS.fetch_add(1, Ordering::Relaxed) < 5;
+                if let Some(queue) = self.guest_audio_queues.get_mut(&aq) {
+                    if log_enq {
+                        let peak = pcm_bytes
+                            .chunks_exact(2)
+                            .map(|c| (i16::from_le_bytes([c[0], c[1]]) as i32).abs())
+                            .max()
+                            .unwrap_or(0);
+                        log!("[arm64-aq] EnqueueBuffer aq={aq:#x} buf={guest_buf:#x} bytes={byte_size} peak={peak} sr={} ch={} gain={:.3} running={}", queue.sample_rate, queue.channels, queue.gain, queue.running);
+                    }
+                    if queue.al_source != 0 && !pcm_bytes.is_empty() {
+                        let format = if queue.channels == 1 {
+                            AL_FORMAT_MONO16
+                        } else {
+                            AL_FORMAT_STEREO16
+                        };
+                        let sr = queue.sample_rate as i32;
+                        let source = queue.al_source;
+                        let gain = queue.gain;
+                        let running = queue.running;
+                        if let Some(output) = self.arm64_audio_output.as_mut() {
+                            let al = output.context.make_current(&mut output.manager);
+                            let al_buf = if let Some(b) = queue.free_al_buffers.pop() {
+                                b
+                            } else {
+                                let mut b: u32 = 0;
+                                unsafe { al.GenBuffers(1, &mut b) };
+                                b
+                            };
+                            unsafe {
+                                al.BufferData(
+                                    al_buf,
+                                    format,
+                                    pcm_bytes.as_ptr().cast(),
+                                    pcm_bytes.len() as i32,
+                                    sr,
+                                );
+                                al.Sourcef(source, AL_GAIN, gain);
+                                al.SourceQueueBuffers(source, 1, &al_buf);
+                                if running {
+                                    let mut state: i32 = 0;
+                                    al.GetSourcei(source, AL_SOURCE_STATE, &mut state);
+                                    if state != AL_PLAYING as i32 {
+                                        al.SourcePlay(source);
+                                    }
+                                }
+                            }
+                            queue.in_flight.push_back((al_buf, guest_buf));
+                        }
+                        self.restore_guest_al_context();
+                    }
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_AudioQueueStart" | "_AudioQueuePrime" => {
+                let aq = self.cpu.reg(0);
+                if name == "_AudioQueueStart" {
+                    if let Some(queue) = self.guest_audio_queues.get_mut(&aq) {
+                        queue.running = true;
+                        let source = queue.al_source;
+                        let gain = queue.gain;
+                        let queued_cnt = queue.in_flight.len();
+                        let mut state: i32 = 0;
+                        if source != 0 {
+                            if let Some(output) = self.arm64_audio_output.as_mut() {
+                                let al = output.context.make_current(&mut output.manager);
+                                unsafe {
+                                    al.Sourcef(source, AL_GAIN, gain);
+                                    al.SourcePlay(source);
+                                    al.GetSourcei(source, AL_SOURCE_STATE, &mut state);
+                                }
+                            }
+                            self.restore_guest_al_context();
+                        }
+                        log!("[arm64-aq] AudioQueueStart aq={aq:#x} source={source} in_flight={queued_cnt} gain={gain:.2} state={state:#x}");
+                    }
+                } else {
+                    let out_frames = self.cpu.reg(2);
+                    if out_frames != 0 {
+                        let _ = self.mem.write_bytes(out_frames, &1u32.to_le_bytes());
+                    }
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_AudioQueueStop" | "_AudioQueuePause" => {
+                let aq = self.cpu.reg(0);
+                if let Some(queue) = self.guest_audio_queues.get_mut(&aq) {
+                    queue.running = false;
+                    let source = queue.al_source;
+                    if source != 0 {
+                        if let Some(output) = self.arm64_audio_output.as_mut() {
+                            let al = output.context.make_current(&mut output.manager);
+                            unsafe {
+                                if name == "_AudioQueuePause" {
+                                    al.SourcePause(source);
+                                } else {
+                                    al.SourceStop(source);
+                                    let mut queued: i32 = 0;
+                                    al.GetSourcei(
+                                        source,
+                                        crate::audio::openal::AL_BUFFERS_QUEUED,
+                                        &mut queued,
+                                    );
+                                    for _ in 0..queued.max(0) {
+                                        let mut b: u32 = 0;
+                                        al.SourceUnqueueBuffers(source, 1, &mut b);
+                                        if b != 0 {
+                                            queue.free_al_buffers.push(b);
+                                        }
+                                    }
+                                    queue.in_flight.clear();
+                                }
+                            }
+                        }
+                        self.restore_guest_al_context();
+                    }
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_AudioQueueDispose" => {
+                let aq = self.cpu.reg(0);
+                if let Some(mut queue) = self.guest_audio_queues.remove(&aq) {
+                    if queue.al_source != 0 {
+                        if let Some(output) = self.arm64_audio_output.as_mut() {
+                            let al = output.context.make_current(&mut output.manager);
+                            unsafe {
+                                al.SourceStop(queue.al_source);
+                                let mut queued: i32 = 0;
+                                al.GetSourcei(
+                                    queue.al_source,
+                                    crate::audio::openal::AL_BUFFERS_QUEUED,
+                                    &mut queued,
+                                );
+                                for _ in 0..queued.max(0) {
+                                    let mut b: u32 = 0;
+                                    al.SourceUnqueueBuffers(queue.al_source, 1, &mut b);
+                                    if b != 0 {
+                                        queue.free_al_buffers.push(b);
+                                    }
+                                }
+                                if !queue.free_al_buffers.is_empty() {
+                                    al.DeleteBuffers(
+                                        queue.free_al_buffers.len() as i32,
+                                        queue.free_al_buffers.as_ptr(),
+                                    );
+                                }
+                                al.DeleteSources(1, &queue.al_source);
+                            }
+                        }
+                        self.restore_guest_al_context();
+                    }
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_AudioQueueSetParameter" => {
+                let aq = self.cpu.reg(0);
+                let param_id = self.cpu.reg(1) as u32;
+                let value = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
+                static PARAM_LOGS: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if PARAM_LOGS.fetch_add(1, Ordering::Relaxed) < 10 {
+                    log!("[arm64-aq] AudioQueueSetParameter aq={aq:#x} param={param_id} value={value:.4}");
+                }
+                if param_id == 1 {
+                    if let Some(queue) = self.guest_audio_queues.get_mut(&aq) {
+                        queue.gain = value.clamp(0.0, 1.0);
+                        let source = queue.al_source;
+                        let gain = queue.gain;
+                        if source != 0 {
+                            if let Some(output) = self.arm64_audio_output.as_mut() {
+                                let al = output.context.make_current(&mut output.manager);
+                                unsafe { al.Sourcef(source, AL_GAIN, gain) };
+                            }
+                            self.restore_guest_al_context();
+                        }
+                    }
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_AudioQueueGetProperty" => {
+                let aq = self.cpu.reg(0);
+                let prop_id = self.cpu.reg(1) as u32;
+                let out_ptr = self.cpu.reg(2);
+                if prop_id == u32::from_be_bytes(*b"aqrn") && out_ptr != 0 {
+                    let running = self
+                        .guest_audio_queues
+                        .get(&aq)
+                        .map_or(0u32, |q| q.running as u32);
+                    let _ = self.mem.write_bytes(out_ptr, &running.to_le_bytes());
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_AudioQueueSetProperty"
+            | "_AudioQueueAddPropertyListener"
+            | "_AudioQueueFreeBuffer" => {
                 self.cpu.set_reg(0, 0);
             }
             "_AudioQueueAllocateBuffer" => {
@@ -16222,59 +17605,221 @@ impl Arm64Session {
             "_AudioFileOpenURL" => {
                 // OSStatus AudioFileOpenURL(CFURLRef, AudioFilePermissions,
                 // AudioFileTypeID, AudioFileID *outAudioFile)
+                let url_obj = self.cpu.reg(0);
                 let out_file = self.cpu.reg(3);
-                if out_file != 0 {
-                    let _ = write_u64(&mut self.mem, out_file, 0);
+                let raw_path = self
+                    .objc
+                    .url_string(url_obj)
+                    .or_else(|| {
+                        self.objc
+                            .read_string_object(&self.mem, url_obj)
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                let path = raw_path.strip_prefix("file://").unwrap_or(&raw_path);
+                let status = if let Ok(bytes) = std::fs::read(path) {
+                    if let Some((pcm, sample_rate, channels)) = Self::decode_av_audio_bytes(bytes) {
+                        let pcm_len = pcm.len();
+                        let handle = self.next_audio_file_handle;
+                        self.next_audio_file_handle += 0x10;
+                        self.guest_audio_files.insert(
+                            handle,
+                            GuestAudioFile {
+                                pcm,
+                                sample_rate,
+                                channels,
+                            },
+                        );
+                        if out_file != 0 {
+                            let _ = write_u64(&mut self.mem, out_file, handle);
+                        }
+                        log!("[arm64-af] AudioFileOpenURL({path:?}) -> {handle:#x} sr={sample_rate} ch={channels} pcm={pcm_len}");
+                        0u64
+                    } else {
+                        if out_file != 0 {
+                            let _ = write_u64(&mut self.mem, out_file, 0);
+                        }
+                        u64::MAX
+                    }
+                } else {
+                    if out_file != 0 {
+                        let _ = write_u64(&mut self.mem, out_file, 0);
+                    }
+                    u64::MAX
+                };
+                self.cpu.set_reg(0, status);
+            }
+            "_AudioFileClose" => {
+                let handle = self.cpu.reg(0);
+                self.guest_audio_files.remove(&handle);
+                self.cpu.set_reg(0, 0);
+            }
+            "_AudioFileGetPropertyInfo" => {
+                let handle = self.cpu.reg(0);
+                let prop_id = self.cpu.reg(1) as u32;
+                let out_size = self.cpu.reg(2);
+                let out_writable = self.cpu.reg(3);
+                let size_opt = if self.guest_audio_files.contains_key(&handle) {
+                    match &prop_id.to_be_bytes() {
+                        b"dfmt" => Some(40u32),
+                        b"bcnt" | b"pcnt" => Some(8u32),
+                        b"pkub" | b"psze" => Some(4u32),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(sz) = size_opt {
+                    if out_size != 0 {
+                        let _ = self.mem.write_bytes(out_size, &sz.to_le_bytes());
+                    }
+                    if out_writable != 0 {
+                        let _ = self.mem.write_bytes(out_writable, &0u32.to_le_bytes());
+                    }
+                    self.cpu.set_reg(0, 0);
+                } else {
+                    self.cpu.set_reg(0, u32::from_be_bytes(*b"pty?") as u64);
                 }
-                self.cpu.set_reg(0, u64::MAX);
             }
             "_AudioFileGetProperty" => {
-                // OSStatus AudioFileGetProperty(AudioFileID,
-                // AudioFilePropertyID, UInt32 *ioDataSize,
-                // void *outPropertyData)
-                // Zero the output buffer so callers that ignore the error code
-                // do not consume uninitialized host stack garbage.
+                let handle = self.cpu.reg(0);
+                let prop_id = self.cpu.reg(1) as u32;
                 let io_size_ptr = self.cpu.reg(2);
                 let out_ptr = self.cpu.reg(3);
-                if io_size_ptr != 0 && out_ptr != 0 {
-                    let size = self.mem.read_u32(io_size_ptr).unwrap_or(0).min(256) as usize;
-                    if size > 0 {
-                        let _ = self.mem.write_bytes(out_ptr, &vec![0u8; size]);
-                    }
+                if let Some(file) = self.guest_audio_files.get(&handle) {
+                    let bpf = file.channels * 2;
+                    let status = match &prop_id.to_be_bytes() {
+                        b"dfmt" => {
+                            let mut asbd = [0u8; 40];
+                            asbd[0..8].copy_from_slice(&(file.sample_rate as f64).to_le_bytes());
+                            asbd[8..12].copy_from_slice(&u32::from_be_bytes(*b"lpcm").to_le_bytes());
+                            // kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked (0x0c)
+                            asbd[12..16].copy_from_slice(&0x0cu32.to_le_bytes());
+                            asbd[16..20].copy_from_slice(&bpf.to_le_bytes()); // mBytesPerPacket
+                            asbd[20..24].copy_from_slice(&1u32.to_le_bytes()); // mFramesPerPacket
+                            asbd[24..28].copy_from_slice(&bpf.to_le_bytes()); // mBytesPerFrame
+                            asbd[28..32].copy_from_slice(&file.channels.to_le_bytes());
+                            asbd[32..36].copy_from_slice(&16u32.to_le_bytes()); // mBitsPerChannel
+                            if out_ptr != 0 {
+                                let _ = self.mem.write_bytes(out_ptr, &asbd);
+                            }
+                            if io_size_ptr != 0 {
+                                let _ = self.mem.write_bytes(io_size_ptr, &40u32.to_le_bytes());
+                            }
+                            0u64
+                        }
+                        b"bcnt" => {
+                            let count = file.pcm.len() as u64;
+                            if out_ptr != 0 {
+                                let _ = write_u64(&mut self.mem, out_ptr, count);
+                            }
+                            if io_size_ptr != 0 {
+                                let _ = self.mem.write_bytes(io_size_ptr, &8u32.to_le_bytes());
+                            }
+                            0u64
+                        }
+                        b"pcnt" => {
+                            let count = (file.pcm.len() / bpf.max(1) as usize) as u64;
+                            if out_ptr != 0 {
+                                let _ = write_u64(&mut self.mem, out_ptr, count);
+                            }
+                            if io_size_ptr != 0 {
+                                let _ = self.mem.write_bytes(io_size_ptr, &8u32.to_le_bytes());
+                            }
+                            0u64
+                        }
+                        b"pkub" | b"psze" => {
+                            if out_ptr != 0 {
+                                let _ = self.mem.write_bytes(out_ptr, &bpf.to_le_bytes());
+                            }
+                            if io_size_ptr != 0 {
+                                let _ = self.mem.write_bytes(io_size_ptr, &4u32.to_le_bytes());
+                            }
+                            0u64
+                        }
+                        _ => u32::from_be_bytes(*b"pty?") as u64,
+                    };
+                    self.cpu.set_reg(0, status);
+                } else {
+                    self.cpu.set_reg(0, u64::MAX);
                 }
-                self.cpu.set_reg(0, u64::MAX);
+            }
+            "_AudioFileReadBytes" => {
+                // OSStatus AudioFileReadBytes(AudioFileID, Boolean inUseCache,
+                // SInt64 inStartingByte, UInt32 *ioNumBytes, void *outBuffer)
+                let handle = self.cpu.reg(0);
+                let start = (self.cpu.reg(2) as i64).max(0) as usize;
+                let io_num_bytes = self.cpu.reg(3);
+                let out_buf = self.cpu.reg(4);
+                if let Some(file) = self.guest_audio_files.get(&handle) {
+                    let req = if io_num_bytes != 0 {
+                        self.mem.read_u32(io_num_bytes).unwrap_or(0) as usize
+                    } else {
+                        0
+                    };
+                    let slice = if start < file.pcm.len() {
+                        let end = (start + req).min(file.pcm.len());
+                        &file.pcm[start..end]
+                    } else {
+                        &[]
+                    };
+                    if out_buf != 0 && !slice.is_empty() {
+                        let _ = self.mem.write_bytes(out_buf, slice);
+                    }
+                    if io_num_bytes != 0 {
+                        let _ = self
+                            .mem
+                            .write_bytes(io_num_bytes, &(slice.len() as u32).to_le_bytes());
+                    }
+                    self.cpu.set_reg(0, 0);
+                } else {
+                    self.cpu.set_reg(0, u64::MAX);
+                }
             }
             "_AudioFileReadPackets" => {
-                if env_present("POMEHLE_ARM64_AUDIO_TRACE") {
-                    eprintln!(
-                        "[audio] {name} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x}",
-                        self.cpu.reg(0),
-                        self.cpu.reg(1),
-                        self.cpu.reg(2),
-                        self.cpu.reg(3),
-                        self.cpu.reg(4),
-                        self.cpu.reg(5)
-                    );
-                }
-                // Zero outNumBytes (x2) and ensure ioNumPackets (x5) is
-                // non-zero so looping AudioQueue feeders (like Fieldrunners'
-                // background music streamer) do not treat 0 packets as EOF and
-                // rewind/retry forever when AudioToolbox is stubbed.
+                // OSStatus AudioFileReadPackets(AudioFileID, Boolean inUseCache,
+                // UInt32 *outNumBytes, AudioStreamPacketDescription *outPacketDescriptions,
+                // SInt64 inStartingPacket, UInt32 *ioNumPackets, void *outBuffer)
+                let handle = self.cpu.reg(0);
                 let out_num_bytes = self.cpu.reg(2);
-                if out_num_bytes != 0 {
-                    let _ = self.mem.write_bytes(out_num_bytes, &0u32.to_le_bytes());
-                }
+                let start_packet = (self.cpu.reg(4) as i64).max(0) as usize;
                 let io_num_packets = self.cpu.reg(5);
-                if io_num_packets != 0 {
-                    let cur = self.mem.read_u32(io_num_packets).unwrap_or(0);
-                    if cur == 0 {
-                        let _ = self.mem.write_bytes(io_num_packets, &1u32.to_le_bytes());
+                let out_buf = self.cpu.reg(6);
+                if let Some(file) = self.guest_audio_files.get(&handle) {
+                    let bpf = (file.channels * 2).max(1) as usize;
+                    let req_packets = if io_num_packets != 0 {
+                        self.mem.read_u32(io_num_packets).unwrap_or(0) as usize
+                    } else {
+                        0
+                    };
+                    let total_packets = file.pcm.len() / bpf;
+                    let avail = total_packets.saturating_sub(start_packet);
+                    let read_packets = req_packets.min(avail);
+                    let start_byte = start_packet * bpf;
+                    let read_bytes = read_packets * bpf;
+                    if out_buf != 0 && read_bytes > 0 {
+                        let _ = self
+                            .mem
+                            .write_bytes(out_buf, &file.pcm[start_byte..start_byte + read_bytes]);
                     }
+                    if out_num_bytes != 0 {
+                        let _ = self
+                            .mem
+                            .write_bytes(out_num_bytes, &(read_bytes as u32).to_le_bytes());
+                    }
+                    if io_num_packets != 0 {
+                        let _ = self
+                            .mem
+                            .write_bytes(io_num_packets, &(read_packets as u32).to_le_bytes());
+                    }
+                    self.cpu.set_reg(0, 0);
+                } else {
+                    if out_num_bytes != 0 {
+                        let _ = self.mem.write_bytes(out_num_bytes, &0u32.to_le_bytes());
+                    }
+                    self.cpu.set_reg(0, u64::MAX);
                 }
-                // A real implementation needs the AudioFileStream format and
-                // packet table. Until then report failure rather than handing
-                // the game an uninitialised buffer.
-                self.cpu.set_reg(0, u64::MAX);
             }
             _ if name.starts_with("_Audio") => {
                 if env_present("POMEHLE_ARM64_AUDIO_TRACE") {
@@ -16393,10 +17938,34 @@ impl Arm64Session {
                 self.cpu.set_vector_reg(0, [sin.to_bits() as u64, 0]);
                 self.cpu.set_vector_reg(1, [cos.to_bits() as u64, 0]);
             }
-            "___exp10" => {
+            "___exp10" | "_exp2" => {
                 let value = f64::from_bits(self.cpu.vector_reg(0)[0]);
-                let result = 10.0f64.powf(value);
+                let result = if name == "___exp10" {
+                    10.0f64.powf(value)
+                } else {
+                    value.exp2()
+                };
                 self.cpu.set_vector_reg(0, [result.to_bits(), 0]);
+            }
+            "_CC_MD5" | "_CC_SHA1" | "_CC_SHA224" | "_CC_SHA256" | "_CC_SHA384" | "_CC_SHA512" => {
+                // CommonCrypto one-shot hash:
+                // `unsigned char *CC_*(const void *data, CC_LONG len, unsigned char *md)`
+                let data_ptr = self.cpu.reg(0);
+                let len = self.cpu.reg(1) as u32 as usize;
+                let md_ptr = self.cpu.reg(2);
+                let input = if len == 0 || data_ptr == 0 {
+                    Vec::new()
+                } else {
+                    self.mem.read_bytes(data_ptr, len).unwrap_or_default()
+                };
+                if let Some(digest) = compute_commoncrypto_digest(name, &input) {
+                    if md_ptr != 0 {
+                        let _ = self.mem.write_bytes(md_ptr, &digest);
+                    }
+                    self.cpu.set_reg(0, md_ptr);
+                } else {
+                    self.cpu.set_reg(0, 0);
+                }
             }
             "___exp10f" | "_exp2f" => {
                 let value = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
@@ -16827,12 +18396,28 @@ impl Arm64Session {
             }
             "_NSLog" | "_printf" | "_fprintf" => {
                 // `fprintf` takes the stream first, so its format is in x1.
+                // `_NSLog` takes an `NSString*` in x0; `_printf` / `_fprintf`
+                // take a C string and Darwin ARM64 passes variadic arguments on
+                // the stack at `sp` rather than in `x2..x7`.
                 let format_register = if name == "_fprintf" { 1 } else { 0 };
-                let format =
-                    read_cstr(&self.mem, self.cpu.reg(format_register)).unwrap_or_default();
+                let format = if name == "_NSLog" {
+                    self.objc
+                        .read_string_object(&self.mem, self.cpu.reg(0))
+                        .ok()
+                        .flatten()
+                        .or_else(|| read_cstr(&self.mem, self.cpu.reg(0)).ok())
+                        .unwrap_or_default()
+                } else {
+                    read_cstr(&self.mem, self.cpu.reg(format_register)).unwrap_or_default()
+                };
                 if !format.is_empty() {
-                    let rendered =
-                        self.format_guest_printf_regs(&format, format_register + 1);
+                    let sp = self.cpu.sp();
+                    let rendered = if sp >= 0x10000 {
+                        String::from_utf8_lossy(&self.format_guest_vsnprintf(&format, sp))
+                            .into_owned()
+                    } else {
+                        self.format_guest_printf_regs(&format, format_register + 1)
+                    };
                     log!("{name}: {rendered}");
                 }
                 self.cpu.set_reg(0, 0);
@@ -17961,7 +19546,25 @@ impl Arm64Session {
             }
             _ => {
                 // Unknown HLE function: return zero without pretending to
-                // implement it. Set POMEHLE_ARM64_UNKNOWN_TRACE=1 to list them.
+                // implement it. Always warn once for unimplemented Darwin
+                // FORTIFY_SOURCE (`___*_chk`) symbols because silently
+                // skipping memory/string writes corrupts guest state.
+                if name.starts_with("___") && name.ends_with("_chk") {
+                    static WARNED_CHK: OnceLock<std::sync::Mutex<HashSet<String>>> =
+                        OnceLock::new();
+                    let newly_warned = WARNED_CHK
+                        .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+                        .lock()
+                        .unwrap()
+                        .insert(name.to_string());
+                    if newly_warned {
+                        log!(
+                            "[arm64-hle] WARNING: unimplemented fortified libc symbol {name} (lr={:#x})",
+                            self.cpu.reg(30)
+                        );
+                    }
+                }
+                // Set POMEHLE_ARM64_UNKNOWN_TRACE=1 to list all unknown calls.
                 if env_present("POMEHLE_ARM64_UNKNOWN_TRACE") {
                     static UNKNOWN_COUNTS: OnceLock<
                         std::sync::Mutex<HashMap<String, usize>>,
@@ -18082,7 +19685,17 @@ impl Arm64Session {
         let Some(format_ptr) = args.first().copied() else {
             return args.to_vec();
         };
-        let format = read_cstr_or_string(&self.mem, format_ptr).unwrap_or_default();
+        // Localized format strings (e.g. from `-[NSBundle localizedStringForKey:]`)
+        // are HLE `NSString` objects stored in `self.objc`, not raw CFConstantStrings
+        // in guest memory. Always check `self.objc.read_string_object` first so
+        // `format_argument_count` reads the actual format specifiers instead of `""`.
+        let format = self
+            .objc
+            .read_string_object(&self.mem, format_ptr)
+            .ok()
+            .flatten()
+            .or_else(|| read_cstr_or_string(&self.mem, format_ptr))
+            .unwrap_or_default();
         if env_present("POMEHLE_ARM64_FORMAT_TRACE") {
             let stack: Vec<u64> = (0..4)
                 .map(|index| {
@@ -18100,6 +19713,39 @@ impl Arm64Session {
             result.push(
                 read_u64(&self.mem, self.cpu.sp().wrapping_add((index * 8) as u64)).unwrap_or(0),
             );
+        }
+        result
+    }
+
+    /// On Darwin ARM64, nil-terminated variadic ObjC methods such as
+    /// `dictionaryWithObjectsAndKeys:v1, k1, ..., nil` and
+    /// `arrayWithObjects:o1, o2, ..., nil` pass the first fixed parameter in
+    /// `x2` (`args[0]`) and all subsequent variadic parameters on the stack
+    /// starting at `sp` (8 bytes per slot) until a `0` (`nil`) sentinel.
+    fn variadic_nil_terminated_arguments(&self, args: &[u64]) -> Vec<u64> {
+        let Some(&first) = args.first() else {
+            return Vec::new();
+        };
+        if first == 0 {
+            return Vec::new();
+        }
+        let mut result = vec![first];
+        let sp = self.cpu.sp();
+        if sp >= 0x10000 {
+            for index in 0..256u64 {
+                let val = read_u64(&self.mem, sp.wrapping_add(index * 8)).unwrap_or(0);
+                if val == 0 {
+                    break;
+                }
+                result.push(val);
+            }
+        } else {
+            for &val in args.iter().skip(1) {
+                if val == 0 {
+                    break;
+                }
+                result.push(val);
+            }
         }
         result
     }
@@ -18196,8 +19842,9 @@ impl Arm64Session {
                     .map(str::to_string)
             })?;
         let result = match selector {
-            "contentScaleFactor" | "scale" | "nativeScale" => {
-                Some([self.screen_scale, 0.0, 0.0, 0.0])
+            "scale" | "nativeScale" => Some([self.screen_scale, 0.0, 0.0, 0.0]),
+            "contentScaleFactor" | "contentsScale" => {
+                Some([self.effective_drawable_scale(), 0.0, 0.0, 0.0])
             }
             "timestamp" | "targetTimestamp" if class == "CADisplayLink" => {
                 let now = std::time::SystemTime::now()
@@ -19726,11 +21373,11 @@ impl Arm64Session {
         Ok(0)
     }
 
-    /// Instantiate the objects connected by `NSMainNibFile`: the delegate,
-    /// its window and its primary view. This is intentionally narrow (no
-    /// arbitrary subviews or class swappers beyond the ones we can build).
+    /// Instantiate the objects connected by `NSMainNibFile`: the delegate and
+    /// all of its connected outlets (window, view/glView, rootViewController,
+    /// etc.), plus any outlets on those objects (such as `window.rootViewController`).
     fn launch_from_nib(&mut self, app: u64) -> Result<u64, String> {
-        let (delegate_index, window_index, view_index, delegate_class) = {
+        let (delegate_index, delegate_class, all_connections) = {
             let nib = self.main_nib.as_ref().ok_or("No main nib loaded")?;
             let connections = nib.outlet_connections();
             let delegate_connection = connections
@@ -19738,46 +21385,64 @@ impl Arm64Session {
                 .find(|connection| connection.label == "delegate")
                 .ok_or("Main nib has no delegate outlet")?;
             let delegate_index = delegate_connection.destination;
-            let mut window_index = None;
-            let mut view_index = None;
-            for connection in &connections {
-                if connection.source != delegate_index {
-                    continue;
-                }
-                match connection.label.as_str() {
-                    "window" => window_index = Some(connection.destination),
-                    "view" | "glView" => view_index = Some(connection.destination),
-                    _ => {}
-                }
-            }
             let delegate_class = nib
                 .class_swapper(delegate_index)
                 .map(|(actual, _)| actual)
                 .or_else(|| nib.class_name(delegate_index).map(str::to_string))
                 .ok_or("Could not resolve the delegate class in the main nib")?;
-            (delegate_index, window_index, view_index, delegate_class)
+            let pairs: Vec<(u32, String, u32)> = connections
+                .into_iter()
+                .map(|c| (c.source, c.label, c.destination))
+                .collect();
+            (delegate_index, delegate_class, pairs)
         };
-        self.trace.push(format!(
-            "Main nib delegate={delegate_class} window={window_index:?} view={view_index:?}"
-        ));
-
+        let mut instantiated: HashMap<u32, u64> = HashMap::new();
         let delegate = self.instantiate_nib_object(delegate_index)?;
-        let window = match window_index {
-            Some(index) => Some(self.instantiate_nib_object(index)?),
-            None => None,
-        };
-        let view = match view_index {
-            Some(index) => Some(self.instantiate_nib_object(index)?),
-            None => None,
-        };
+        instantiated.insert(delegate_index, delegate);
 
-        if let Some(window) = window {
-            self.send_outlet(delegate, "setWindow:", window)?;
+        let mut window: Option<u64> = None;
+        // Instantiate and connect every outlet whose source is the delegate,
+        // then connect secondary outlets (e.g. `window.rootViewController` or
+        // `viewController.view`) whose source was instantiated in pass 1.
+        for pass in 0..2 {
+            for (src_idx, label, dst_idx) in &all_connections {
+                let Some(&src_obj) = instantiated.get(src_idx) else {
+                    continue;
+                };
+                if pass == 0 && *src_idx != delegate_index {
+                    continue;
+                }
+                if pass == 1 && *src_idx == delegate_index {
+                    continue;
+                }
+                let dst_obj = if let Some(&existing) = instantiated.get(dst_idx) {
+                    existing
+                } else {
+                    match self.instantiate_nib_object(*dst_idx) {
+                        Ok(obj) => {
+                            instantiated.insert(*dst_idx, obj);
+                            obj
+                        }
+                        Err(_) => continue,
+                    }
+                };
+                if *src_idx == delegate_index && label == "window" {
+                    window = Some(dst_obj);
+                }
+                if let Some(first) = label.chars().next() {
+                    let setter = format!(
+                        "set{}{}:",
+                        first.to_ascii_uppercase(),
+                        &label[first.len_utf8()..]
+                    );
+                    self.send_outlet(src_obj, &setter, dst_obj)?;
+                }
+            }
         }
-        if let Some(view) = view {
-            self.send_outlet(delegate, "setGlView:", view)?;
-            self.send_outlet(delegate, "setView:", view)?;
-        }
+        self.trace.push(format!(
+            "Main nib delegate={delegate_class} objects={}",
+            instantiated.len()
+        ));
 
         let set_delegate = self.objc.intern_selector(&mut self.mem, "setDelegate:")?;
         if self
@@ -20059,6 +21724,93 @@ fn is_prime_u64(value: u64) -> bool {
     true
 }
 
+/// Itanium C++ ABI `__dynamic_cast(sub, src, dst, src2dst_offset)`.
+/// Inspects the object's vtable prefix (`[-16] = offset_to_top`,
+/// `[-8] = whole_type`) and walks single-inheritance `__si_class_type_info`
+/// chains (`[+16] = base_type`) to support downcasts and intermediate-base
+/// casts while returning 0 for unrelated types.
+fn itanium_dynamic_cast(mem: &Mem64, sub: u64, src: u64, dst: u64, _src2dst_offset: i64) -> u64 {
+    if sub == 0 || dst == 0 {
+        return 0;
+    }
+    let type_name = |ti: u64| -> Option<String> {
+        if ti < 0x1000 {
+            return None;
+        }
+        let name_ptr = read_u64(mem, ti.wrapping_add(8)).ok()?;
+        if name_ptr < 0x1000 {
+            return None;
+        }
+        let s = read_cstr(mem, name_ptr).ok()?;
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        Some(s)
+    };
+    let types_equal = |a: u64, b: u64| -> bool {
+        if a == b {
+            return true;
+        }
+        match (type_name(a), type_name(b)) {
+            (Some(na), Some(nb)) => na == nb,
+            _ => false,
+        }
+    };
+    if src != 0 && types_equal(src, dst) {
+        return sub;
+    }
+    let Ok(vptr) = read_u64(mem, sub) else {
+        return 0;
+    };
+    if vptr < 0x1000 {
+        return 0;
+    }
+    let Ok(offset_to_top) = read_u64(mem, vptr.wrapping_sub(16)) else {
+        return 0;
+    };
+    let Ok(whole_type) = read_u64(mem, vptr.wrapping_sub(8)) else {
+        return 0;
+    };
+    if whole_type < 0x1000 {
+        return 0;
+    }
+    let whole_ptr = sub.wrapping_add(offset_to_top);
+    if types_equal(whole_type, dst) {
+        return whole_ptr;
+    }
+    // Walk `__si_class_type_info` single-inheritance chain (`[+16] = base`).
+    let mut cur = whole_type;
+    for _ in 0..32 {
+        let Ok(base) = read_u64(mem, cur.wrapping_add(16)) else {
+            break;
+        };
+        if base < 0x1000 || type_name(base).is_none() {
+            break;
+        }
+        if types_equal(base, dst) {
+            return whole_ptr;
+        }
+        if base == cur {
+            break;
+        }
+        cur = base;
+    }
+    0
+}
+
+fn compute_commoncrypto_digest(symbol: &str, data: &[u8]) -> Option<Vec<u8>> {
+    use digest::Digest;
+    Some(match symbol {
+        "_CC_MD5" => md5::Md5::digest(data).to_vec(),
+        "_CC_SHA1" => sha1::Sha1::digest(data).to_vec(),
+        "_CC_SHA224" => sha2::Sha224::digest(data).to_vec(),
+        "_CC_SHA256" => sha2::Sha256::digest(data).to_vec(),
+        "_CC_SHA384" => sha2::Sha384::digest(data).to_vec(),
+        "_CC_SHA512" => sha2::Sha512::digest(data).to_vec(),
+        _ => return None,
+    })
+}
+
 fn is_known_arm64_hle_symbol(name: &str) -> bool {
     if name.starts_with("_Audio") {
         return true;
@@ -20066,10 +21818,68 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
     matches!(
         name,
         "_Audio"
+            | "_AudioFileClose"
+            | "_AudioFileGetProperty"
+            | "_AudioFileGetPropertyInfo"
+            | "_AudioFileOpenURL"
+            | "_AudioFileReadBytes"
             | "_AudioFileReadPackets"
+            | "_AudioQueueAddPropertyListener"
             | "_AudioQueueAllocateBuffer"
+            | "_AudioQueueDispose"
+            | "_AudioQueueEnqueueBuffer"
+            | "_AudioQueueFreeBuffer"
+            | "_AudioQueueGetProperty"
             | "_AudioQueueNewOutput"
+            | "_AudioQueuePause"
+            | "_AudioQueuePrime"
+            | "_AudioQueueSetParameter"
+            | "_AudioQueueSetProperty"
+            | "_AudioQueueStart"
+            | "_AudioQueueStop"
+            | "_CFURLCreateFromFileSystemRepresentation"
+            | "_CFURLCreateWithFileSystemPath"
+            | "_alBufferData"
+            | "_alBufferDataStatic"
+            | "_alDeleteBuffers"
+            | "_alDeleteSources"
+            | "_alDistanceModel"
+            | "_alGenBuffers"
+            | "_alGenSources"
+            | "_alGetError"
+            | "_alGetSourcei"
+            | "_alListener3f"
+            | "_alListenerf"
+            | "_alListenerfv"
+            | "_alSource3f"
+            | "_alSourcePause"
+            | "_alSourcePlay"
+            | "_alSourceQueueBuffers"
+            | "_alSourceRewind"
+            | "_alSourceStop"
+            | "_alSourceUnqueueBuffers"
+            | "_alSourcef"
+            | "_alSourcefv"
+            | "_alSourcei"
+            | "_alcCloseDevice"
+            | "_alcCreateContext"
+            | "_alcDestroyContext"
+            | "_alcGetProcAddress"
+            | "_alcMakeContextCurrent"
+            | "_alcOpenDevice"
+            | "_alcProcessContext"
+            | "_alcSuspendContext"
             | "_CFAbsoluteTimeGetCurrent"
+            | "_CFRunLoopGetMain"
+            | "_CFRunLoopGetCurrent"
+            | "_CFRunLoopTimerCreate"
+            | "_CFRunLoopAddTimer"
+            | "_CFRunLoopRemoveTimer"
+            | "_CFRunLoopTimerSetNextFireDate"
+            | "_CFRunLoopTimerGetNextFireDate"
+            | "_CFRunLoopTimerGetInterval"
+            | "_CFRunLoopTimerInvalidate"
+            | "_CFRunLoopTimerIsValid"
             | "_class_addMethod"
             | "_class_getClassMethod"
             | "_class_getInstanceMethod"
@@ -20217,7 +22027,9 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | "_swift_getGenericMetadata"
             | "_swift_getWitnessTable"
             | "_swift_dynamicCast"
+            | "_NSHomeDirectory"
             | "_NSSearchPathForDirectoriesInDomains"
+            | "_NSTemporaryDirectory"
             | "_NSSetUncaughtExceptionHandler"
             | "_NSSelectorFromString"
             | "_NSStringFromClass"
@@ -20270,6 +22082,7 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | CPP_BASIC_STRING_COPY_CTOR
             | CPP_BASIC_STRING_DTOR
             | CPP_BASIC_STRING_DTOR_D2
+            | "___dynamic_cast"
             | CPP_CXA_GUARD_ACQUIRE
             | CPP_CXA_GUARD_RELEASE
             | CPP_CXA_GUARD_ABORT
@@ -20317,6 +22130,8 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | "___assert_rtn"
             | "___chkstk_darwin"
             | "___memcpy_chk"
+            | "___memmove_chk"
+            | "___memset_chk"
             | "_acos"
             | "_acosf"
             | "_asin"
@@ -20350,7 +22165,14 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | "_dispatch_semaphore_signal"
             | "_dispatch_semaphore_wait"
             | "_dispatch_sync"
+            | "_CC_MD5"
+            | "_CC_SHA1"
+            | "_CC_SHA224"
+            | "_CC_SHA256"
+            | "_CC_SHA384"
+            | "_CC_SHA512"
             | "_exp"
+            | "_exp2"
             | "_expf"
             | "_fabs"
             | "_fabsf"
@@ -20403,6 +22225,21 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | "_hypot"
             | "_hypotf"
             | "_llround"
+            | "_crc32"
+            | "_adler32"
+            | "_inflateInit_"
+            | "_inflateInit2_"
+            | "_inflate"
+            | "_inflateReset"
+            | "_inflateEnd"
+            | "_deflateInit_"
+            | "_deflateInit2_"
+            | "_deflate"
+            | "_deflateEnd"
+            | "_uncompress"
+            | "_compress"
+            | "_compress2"
+            | "_zlibVersion"
             | "_mach_absolute_time"
             | "_mach_timebase_info"
             | "_task_threads"
@@ -20522,10 +22359,20 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | CPP_BASIC_STRING_GROW_BY
             | CPP_BASIC_STRING_RESIZE_CHAR
             | "_strcpy"
+            | "___strcpy_chk"
+            | "_stpcpy"
+            | "___stpcpy_chk"
             | "_strncpy"
+            | "___strncpy_chk"
+            | "_stpncpy"
+            | "___stpncpy_chk"
             | "_strcat"
+            | "___strcat_chk"
+            | "_strncat"
+            | "___strncat_chk"
             | CPP_BASIC_STRING_APPEND_CHAR_PTR
             | "_strncmp"
+            | "_strncasecmp"
             | "_strdup"
             | "_strstr"
             | "_strtol"
@@ -20542,8 +22389,11 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | "_vfprintf"
             | "_fflush"
             | "_vsnprintf"
+            | "___vsnprintf_chk"
             | "_snprintf"
             | "___snprintf_chk"
+            | "_vsprintf"
+            | "___vsprintf_chk"
             | "_sprintf"
             | "___sprintf_chk"
             | "_strtod"
@@ -20596,6 +22446,186 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
+struct HostZlib {
+    crc32: Option<unsafe extern "C" fn(u64, *const u8, u32) -> u64>,
+    adler32: Option<unsafe extern "C" fn(u64, *const u8, u32) -> u64>,
+    inflate_init:
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, i32) -> i32>,
+    inflate_init2: Option<
+        unsafe extern "C" fn(*mut std::ffi::c_void, i32, *const std::ffi::c_char, i32) -> i32,
+    >,
+    inflate: Option<unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32>,
+    inflate_reset: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> i32>,
+    inflate_end: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> i32>,
+    deflate_init: Option<
+        unsafe extern "C" fn(*mut std::ffi::c_void, i32, *const std::ffi::c_char, i32) -> i32,
+    >,
+    deflate_init2: Option<
+        unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            *const std::ffi::c_char,
+            i32,
+        ) -> i32,
+    >,
+    deflate: Option<unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32>,
+    deflate_end: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> i32>,
+    uncompress: Option<unsafe extern "C" fn(*mut u8, *mut u64, *const u8, u64) -> i32>,
+    compress: Option<unsafe extern "C" fn(*mut u8, *mut u64, *const u8, u64) -> i32>,
+    compress2: Option<unsafe extern "C" fn(*mut u8, *mut u64, *const u8, u64, i32) -> i32>,
+    zlib_version: Option<unsafe extern "C" fn() -> *const std::ffi::c_char>,
+}
+
+#[cfg(unix)]
+fn host_zlib() -> &'static HostZlib {
+    static ZLIB: std::sync::OnceLock<HostZlib> = std::sync::OnceLock::new();
+    ZLIB.get_or_init(|| unsafe {
+        #[cfg(target_os = "android")]
+        let candidates: &[&std::ffi::CStr] = &[c"libz.so", c"/system/lib64/libz.so"];
+        #[cfg(target_os = "macos")]
+        let candidates: &[&std::ffi::CStr] = &[c"libz.1.dylib", c"/usr/lib/libz.1.dylib"];
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
+        let candidates: &[&std::ffi::CStr] = &[c"libz.so.1", c"libz.so"];
+
+        let mut handle = std::ptr::null_mut();
+        for lib in candidates {
+            handle = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if !handle.is_null() {
+                break;
+            }
+        }
+        if handle.is_null() {
+            handle = libc::RTLD_DEFAULT;
+        }
+        macro_rules! load {
+            ($sym:literal) => {{
+                let p = libc::dlsym(handle, concat!($sym, "\0").as_ptr() as *const _);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute(p))
+                }
+            }};
+        }
+        HostZlib {
+            crc32: load!("crc32"),
+            adler32: load!("adler32"),
+            inflate_init: load!("inflateInit_"),
+            inflate_init2: load!("inflateInit2_"),
+            inflate: load!("inflate"),
+            inflate_reset: load!("inflateReset"),
+            inflate_end: load!("inflateEnd"),
+            deflate_init: load!("deflateInit_"),
+            deflate_init2: load!("deflateInit2_"),
+            deflate: load!("deflate"),
+            deflate_end: load!("deflateEnd"),
+            uncompress: load!("uncompress"),
+            compress: load!("compress"),
+            compress2: load!("compress2"),
+            zlib_version: load!("zlibVersion"),
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch_host_zlib(
+    name: &str,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> u64 {
+    #[cfg(not(unix))]
+    {
+        let _ = (name, a0, a1, a2, a3, a4, a5, a6, a7);
+        0
+    }
+    #[cfg(unix)]
+    {
+        let z = host_zlib();
+        match name {
+            "crc32" => z.crc32.map_or(0, |f| f(a0, a1 as *const u8, a2 as u32)),
+            "adler32" => z.adler32.map_or(0, |f| f(a0, a1 as *const u8, a2 as u32)),
+            "inflateInit_" => z.inflate_init.map_or(-2i32 as u64, |f| {
+                f(
+                    a0 as *mut std::ffi::c_void,
+                    a1 as *const std::ffi::c_char,
+                    a2 as i32,
+                ) as i64 as u64
+            }),
+            "inflateInit2_" => z.inflate_init2.map_or(-2i32 as u64, |f| {
+                f(
+                    a0 as *mut std::ffi::c_void,
+                    a1 as i32,
+                    a2 as *const std::ffi::c_char,
+                    a3 as i32,
+                ) as i64 as u64
+            }),
+            "inflate" => z.inflate.map_or(-2i32 as u64, |f| {
+                f(a0 as *mut std::ffi::c_void, a1 as i32) as i64 as u64
+            }),
+            "inflateReset" => z.inflate_reset.map_or(-2i32 as u64, |f| {
+                f(a0 as *mut std::ffi::c_void) as i64 as u64
+            }),
+            "inflateEnd" => z.inflate_end.map_or(-2i32 as u64, |f| {
+                f(a0 as *mut std::ffi::c_void) as i64 as u64
+            }),
+            "deflateInit_" => z.deflate_init.map_or(-2i32 as u64, |f| {
+                f(
+                    a0 as *mut std::ffi::c_void,
+                    a1 as i32,
+                    a2 as *const std::ffi::c_char,
+                    a3 as i32,
+                ) as i64 as u64
+            }),
+            "deflateInit2_" => z.deflate_init2.map_or(-2i32 as u64, |f| {
+                f(
+                    a0 as *mut std::ffi::c_void,
+                    a1 as i32,
+                    a2 as i32,
+                    a3 as i32,
+                    a4 as i32,
+                    a5 as i32,
+                    a6 as *const std::ffi::c_char,
+                    a7 as i32,
+                ) as i64 as u64
+            }),
+            "deflate" => z.deflate.map_or(-2i32 as u64, |f| {
+                f(a0 as *mut std::ffi::c_void, a1 as i32) as i64 as u64
+            }),
+            "deflateEnd" => z.deflate_end.map_or(-2i32 as u64, |f| {
+                f(a0 as *mut std::ffi::c_void) as i64 as u64
+            }),
+            "uncompress" => z.uncompress.map_or(-2i32 as u64, |f| {
+                f(a0 as *mut u8, a1 as *mut u64, a2 as *const u8, a3) as i64 as u64
+            }),
+            "compress" => z.compress.map_or(-2i32 as u64, |f| {
+                f(a0 as *mut u8, a1 as *mut u64, a2 as *const u8, a3) as i64 as u64
+            }),
+            "compress2" => z.compress2.map_or(-2i32 as u64, |f| {
+                f(
+                    a0 as *mut u8,
+                    a1 as *mut u64,
+                    a2 as *const u8,
+                    a3,
+                    a4 as i32,
+                ) as i64 as u64
+            }),
+            "zlibVersion" => z.zlib_version.map_or(0, |f| f() as u64),
+            _ => 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -20611,6 +22641,47 @@ mod tests {
         .expect("the host must provide a sans font for these tests");
         log!("arm64 test font: {}", matched.describe());
         font
+    }
+
+    #[test]
+    fn eof_only_after_short_read_until_seek() {
+        let mut mem = Mem64::new();
+        let ptr = 0x1_0000_0000;
+        mem.map_zeroed_range(ptr, 4096).unwrap();
+        let mut file = GuestFile {
+            data: vec![1, 2, 3],
+            pos: 0,
+            writable: false,
+            is_urandom: false,
+            eof: false,
+        };
+        assert_eq!(file.read_into(&mut mem, ptr, 3).unwrap(), 3);
+        assert!(!file.eof);
+        assert_eq!(file.read_into(&mut mem, ptr, 0).unwrap(), 0);
+        assert!(!file.eof);
+        assert_eq!(file.read_into(&mut mem, ptr, 1).unwrap(), 0);
+        assert!(file.eof);
+        file.reposition(1);
+        assert!(!file.eof);
+        assert_eq!(file.read_into(&mut mem, ptr, 3).unwrap(), 2);
+        assert!(file.eof);
+        assert_eq!(mem.read_bytes(ptr, 2).unwrap(), [2, 3]);
+    }
+
+    #[test]
+    fn bounded_c_copy_preserves_exact_width_and_stops_at_nul() {
+        let mut mem = Mem64::new();
+        let addr = 0x1_0000_0000;
+        mem.map_zeroed_range(addr, 0x4000).unwrap();
+        let bytes = "文字".as_bytes();
+        let start = addr + 0x4000 - bytes.len() as u64;
+        mem.write_bytes(start, bytes).unwrap();
+        assert_eq!(read_c_prefix(&mem, start, 6).unwrap(), bytes);
+        assert!(read_cbytes(&mem, start, 6).is_err());
+        assert_eq!(read_c_prefix(&mem, start, 2).unwrap(), &bytes[..2]);
+        assert!(read_c_prefix(&mem, 0, 0).unwrap().is_empty());
+        mem.write_u8(start + 3, 0).unwrap();
+        assert_eq!(read_c_prefix(&mem, start, 6).unwrap(), &bytes[..3]);
     }
 
     /// The game's text path creates an 8-bit gray context whose stride is
@@ -23872,5 +25943,105 @@ mod game_tests {
         let _ = session
             .gles
             .save_png("/tmp/fr_frames/strict-map-selection.png");
+    }
+
+    #[test]
+    fn itanium_dynamic_cast_downcasts_and_rejects_unrelated_types() {
+        let mut mem = Mem64::new();
+        let base = 0x1_0060_0000u64;
+        mem.map_zeroed_range(base, 0x4000).unwrap();
+        // Type names
+        mem.write_bytes(base + 0x100, b"10SGL_Device\0").unwrap();
+        mem.write_bytes(base + 0x120, b"19SGL_Device_iOS_GL11\0")
+            .unwrap();
+        mem.write_bytes(base + 0x150, b"9Unrelated\0").unwrap();
+        // type_info structs: [+0]=vtable, [+8]=name, [+16]=base_type (for si)
+        let ti_base = base + 0x200;
+        let ti_derived = base + 0x240;
+        let ti_unrelated = base + 0x280;
+        mem.write_u64(ti_base + 8, base + 0x100).unwrap();
+        mem.write_u64(ti_derived + 8, base + 0x120).unwrap();
+        mem.write_u64(ti_derived + 16, ti_base).unwrap();
+        mem.write_u64(ti_unrelated + 8, base + 0x150).unwrap();
+        // Vtable with offset_to_top = -16, whole_type = ti_derived
+        let vtable = base + 0x320;
+        mem.write_u64(vtable - 16, (-16i64) as u64).unwrap();
+        mem.write_u64(vtable - 8, ti_derived).unwrap();
+        // Object at base+0x400, subobject at base+0x410
+        let obj = base + 0x400;
+        let sub = obj + 16;
+        mem.write_u64(sub, vtable).unwrap();
+
+        assert_eq!(itanium_dynamic_cast(&mem, sub, ti_base, ti_derived, 0), obj);
+        assert_eq!(itanium_dynamic_cast(&mem, sub, ti_base, ti_base, 0), sub);
+        assert_eq!(itanium_dynamic_cast(&mem, sub, ti_base, ti_unrelated, 0), 0);
+        assert_eq!(itanium_dynamic_cast(&mem, 0, ti_base, ti_derived, 0), 0);
+        assert!(is_known_arm64_hle_symbol("___dynamic_cast"));
+    }
+
+    #[test]
+    fn fortified_chk_symbols_stay_in_sync_with_base_libc() {
+        // Darwin `_FORTIFY_SOURCE=2` rewrites standard string/memory/stdio
+        // calls into `___<fn>_chk`. Every supported base function must also
+        // have its fortified counterpart registered so guest code never
+        // silently drops a `___*_chk` call (e.g. `___memset_chk` leaving a
+        // freshly allocated `png_struct` unzeroed).
+        for base in [
+            "memcpy",
+            "memmove",
+            "memset",
+            "strcpy",
+            "stpcpy",
+            "strncpy",
+            "stpncpy",
+            "strcat",
+            "strncat",
+            "snprintf",
+            "sprintf",
+            "vsnprintf",
+            "vsprintf",
+        ] {
+            let plain = format!("_{base}");
+            let chk = format!("___{base}_chk");
+            assert!(
+                is_known_arm64_hle_symbol(&plain),
+                "base libc symbol {plain} must be registered"
+            );
+            assert!(
+                is_known_arm64_hle_symbol(&chk),
+                "fortified symbol {chk} must be registered alongside {plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn commoncrypto_oneshot_digests_match_rfc_vectors() {
+        let hex = |bytes: Vec<u8>| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        assert_eq!(
+            hex(compute_commoncrypto_digest("_CC_MD5", b"").unwrap()),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            hex(compute_commoncrypto_digest("_CC_MD5", b"abc").unwrap()),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            hex(compute_commoncrypto_digest("_CC_SHA1", b"abc").unwrap()),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(compute_commoncrypto_digest("_CC_SHA256", b"abc").unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        for sym in [
+            "_CC_MD5",
+            "_CC_SHA1",
+            "_CC_SHA224",
+            "_CC_SHA256",
+            "_CC_SHA384",
+            "_CC_SHA512",
+        ] {
+            assert!(is_known_arm64_hle_symbol(sym), "{sym} must be registered");
+        }
     }
 }

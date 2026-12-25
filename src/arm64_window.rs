@@ -64,6 +64,15 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     let screen_scale: f64 = env_screen_scale.unwrap_or(1.0);
     let mut session = Arm64Session::boot_app(bundle_path)?;
+    let mut languages = options
+        .preferred_languages
+        .clone()
+        .unwrap_or_else(crate::window::system_language_codes);
+    languages.retain(|lang| !lang.is_empty());
+    if !languages.is_empty() {
+        session.objc.languages = languages;
+    }
+    session.objc.region = sdl2::locale::get_preferred_locales().find_map(|loc| loc.country);
     session.set_screen_size(screen_size);
     session.set_screen_scale(screen_scale);
     session.set_status_bar_orientation(interface_orientation);
@@ -122,19 +131,37 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     let mut fps_log_time = Instant::now();
     let mut fps_log_frames: u32 = 0;
     let mut fps_present_total = Duration::ZERO;
+    let mut fps_presents: u32 = 0;
     let mut fps_tick_total = Duration::ZERO;
     let trace = std::env::var("POMEHLE_ARM64_WINDOW_TRACE").as_deref() == Ok("1");
     let game_trace = trace && std::env::var("POMEHLE_ARM64_GAME_TRACE").as_deref() == Ok("1");
     let mut last_good_frame: Option<Vec<u8>> = None;
     let mut frame_number: u64 = 0;
     let mut text_input_started = false;
+    let mut redraw_after_resume = false;
     loop {
         window.poll_for_events(options);
 
+        let mut pending_move: Option<(f64, f64)> = None;
         while let Some(event) = window.pop_event() {
             match event {
                 Event::Quit | Event::AppWillTerminate => return Ok(()),
+                Event::AppWillResignActive => {
+                    // SDL suspends event polling until we acknowledge the background
+                    // transition. Swapping against the old Android surface loses frames.
+                    crate::audio::openal::pause_all_devices();
+                    let resumed = window.wait_until_active(options);
+                    crate::audio::openal::resume_all_devices();
+                    if !resumed {
+                        return Ok(());
+                    }
+                    redraw_after_resume = true;
+                    last_frame = Instant::now();
+                }
                 Event::TouchesDown(points) => {
+                    if let Some(loc) = pending_move.take() {
+                        session.dispatch_touch(TouchPhase::Move, loc)?;
+                    }
                     for (_, (x, y)) in points {
                         if trace {
                             eprintln!("[arm64-window] touch down ({x},{y})");
@@ -143,14 +170,17 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                     }
                 }
                 Event::TouchesMove(points) => {
-                    for (_, (x, y)) in points {
-                        if trace {
-                            eprintln!("[arm64-window] touch move ({x},{y})");
-                        }
-                        session.dispatch_touch(TouchPhase::Move, (x as f64, y as f64))?;
+                    // Coalesce high-rate digitizer moves (120-240 Hz on Android) to
+                    // one move per display frame, matching iOS UIApplication delivery
+                    // and avoiding repeated per-move pathfinding/hit-testing bursts.
+                    if let Some((_, (x, y))) = points.into_iter().last() {
+                        pending_move = Some((x as f64, y as f64));
                     }
                 }
                 Event::TouchesUp(points) => {
+                    if let Some(loc) = pending_move.take() {
+                        session.dispatch_touch(TouchPhase::Move, loc)?;
+                    }
                     for (_, (x, y)) in points {
                         if trace {
                             eprintln!("[arm64-window] touch up ({x},{y})");
@@ -168,6 +198,12 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 }
                 _ => {}
             }
+        }
+        if let Some(loc) = pending_move {
+            if trace {
+                eprintln!("[arm64-window] touch move ({},{})", loc.0, loc.1);
+            }
+            session.dispatch_touch(TouchPhase::Move, loc)?;
         }
         let wants_text_input = session.text_input_active();
         if wants_text_input != text_input_started {
@@ -260,10 +296,12 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         // frame that actually contained rendered pixels.
         let present_started = Instant::now();
         if session.gles.is_native_active() {
-            if session.gles.take_presented() {
+            if session.gles.take_presented() || redraw_after_resume {
+                redraw_after_resume = false;
                 let (drawable, viewport) = window.drawable_and_viewport();
                 session.gles.blit_to_window(drawable, viewport);
                 window.swap_buffers();
+                fps_presents += 1;
             }
         } else if session.has_vulkan_swapchain() {
             let ((draw_w, draw_h), viewport) = window.drawable_and_viewport();
@@ -291,16 +329,20 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         if fps_elapsed >= Duration::from_secs(5) {
             let seconds = fps_elapsed.as_secs_f64();
             log!(
-                "[arm64-window] fps {:.1} ({} frames in {:.1}s) tick={:.1}ms present={:.1}ms scale={}",
+                "[arm64-window] fps {:.1} ({} frames in {:.1}s) tick={:.1}ms present={:.1}ms scale={} gl_calls={} presents={} diag=({})",
                 f64::from(fps_log_frames) / seconds,
                 fps_log_frames,
                 seconds,
                 fps_tick_total.as_secs_f64() * 1000.0 / f64::from(fps_log_frames.max(1)),
                 fps_present_total.as_secs_f64() * 1000.0 / f64::from(fps_log_frames.max(1)),
-                screen_scale
+                screen_scale,
+                session.gles.calls,
+                fps_presents,
+                session.gles.draw_diagnostics()
             );
             fps_log_time = Instant::now();
             fps_log_frames = 0;
+            fps_presents = 0;
             fps_present_total = Duration::ZERO;
             fps_tick_total = Duration::ZERO;
         }

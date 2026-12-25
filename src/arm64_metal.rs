@@ -3458,26 +3458,8 @@ mod portable_dispatch {
             self.backend.take_completed_blocks()
         }
     }
-
-    /// True when the portable Vulkan backend is selected, so the window loads
-    /// the GLES3 context used for AHB direct presentation on Android.
-    pub fn portable_selected() -> bool {
-        backend_choice() == "vulkan"
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn portable_backend_selected() -> bool {
-        // Android always creates the GL context: it is used both by the GLES
-        // backend and by the CPU-readback present path of the Vulkan backend.
-        true
-    }
 }
 
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-pub use portable_dispatch::portable_selected as portable_backend_selected;
 #[cfg(any(
     target_os = "android",
     all(target_os = "macos", target_arch = "aarch64")

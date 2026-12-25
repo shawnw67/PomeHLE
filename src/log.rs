@@ -155,7 +155,14 @@ pub fn echo_line(line: &str) {
 fn write_line(line: &str) {
     #[cfg(target_os = "android")]
     {
-        sdl2::log::log(line);
+        // `sdl2::log::log` converts via `CString::new().unwrap()` and panics if
+        // any guest-supplied string in a log line contains an interior NUL byte.
+        if line.as_bytes().contains(&0) {
+            let sanitized = line.replace('\0', "\\0");
+            sdl2::log::log(&sanitized);
+        } else {
+            sdl2::log::log(line);
+        }
     }
     #[cfg(not(target_os = "android"))]
     eprintln!("{}", line);
