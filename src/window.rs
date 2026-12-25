@@ -2570,6 +2570,24 @@ impl Window {
         self.window.gl_swap_window();
     }
 
+    pub fn drawable_and_viewport(&self) -> ((i32, i32), (i32, i32, i32, i32)) {
+        let (draw_w, draw_h) = self.window.drawable_size();
+        let (vx, vy, vw, vh) = self.viewport();
+        (
+            (draw_w.max(1) as i32, draw_h.max(1) as i32),
+            (
+                vx,
+                vy + self.viewport_y_offset() as i32,
+                vw as i32,
+                vh as i32,
+            ),
+        )
+    }
+
+    pub fn swap_buffers(&mut self) {
+        self.window.gl_swap_window();
+    }
+
     /// Set (or clear) the launch image shown until the guest presents its
     /// first frame. If the OpenGL ES context already exists the image is
     /// drawn immediately.

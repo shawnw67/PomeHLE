@@ -1829,6 +1829,7 @@ pub struct Arm64Session {
     guest_call_vectors: [[u64; 2]; 8],
     /// Host Metal bridge state for Unity's Metal-only ARM64 builds.
     metal: crate::arm64_metal::HostMetal,
+    uses_metal: bool,
     timers: Vec<GuestTimer>,
     timer_epoch: std::time::Instant,
     /// Tests can replace the monotonic clock with a controllable one.
@@ -2460,6 +2461,7 @@ impl Arm64Session {
                 tm_zone: None,
                 guest_call_vectors: [[0; 2]; 8],
                 metal: crate::arm64_metal::HostMetal::new(),
+                uses_metal: image.dylibs.iter().any(|d| d.contains("Metal")),
                 timers: Vec::new(),
                 timer_epoch: std::time::Instant::now(),
                 timer_clock_override: None,
@@ -2622,7 +2624,17 @@ impl Arm64Session {
                 session.main_nib.as_ref().unwrap().object_count()
             ));
         }
+        if bundle_path
+            .join("Frameworks/UnityFramework.framework")
+            .exists()
+        {
+            session.uses_metal = true;
+        }
         Ok(session)
+    }
+
+    pub fn uses_metal(&self) -> bool {
+        self.uses_metal
     }
 
     pub fn image_records(&self) -> &[GuestImageRecord] {
@@ -9924,14 +9936,20 @@ impl Arm64Session {
                 } else {
                     args.to_vec()
                 };
-                self.objc.call_native(
+                let res = self.objc.call_native(
                     method,
                     &mut self.mem,
                     receiver,
                     class_address,
                     receiver_is_class,
                     &native_args,
-                )
+                );
+                if matches!(method, crate::objc64::NativeMethod::EaglRenderbufferStorage) {
+                    self.gles.bind_present_renderbuffer();
+                } else if matches!(method, crate::objc64::NativeMethod::EaglPresent) {
+                    self.gles.mark_presented();
+                }
+                res
             }
             Dispatch64::Guest { imp, class } => {
                 let mut call_args = Vec::with_capacity(args.len() + 2);

@@ -78,30 +78,56 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     // interface orientation, so mouse coordinates must not be rotated again.
     window.set_ios8_coords(true);
 
-    let portable_gl = if crate::arm64_metal::portable_backend_selected() {
+    let portable_gl = if session.uses_metal() {
+        if crate::arm64_metal::portable_backend_selected() {
+            #[cfg(target_os = "android")]
+            let version = GLVersion::GLES30;
+            #[cfg(not(target_os = "android"))]
+            let version = GLVersion::GL33Core;
+            let gl_ctx = window
+                .create_gl_context(version)
+                .map_err(|e| format!("Could not create ARM64 portable GL context: {e}"))?;
+            unsafe {
+                window.make_gl_context_current(&gl_ctx);
+            }
+            #[cfg(target_os = "android")]
+            {
+                PomeHLE_gl_bindings::gles30::load_with(|s| window.gl_get_proc_address(s));
+                // Present straight from the Vulkan AHB drawable texture.
+                session.set_metal_direct_present(true);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                PomeHLE_gl_bindings::gl33core::load_with(|s| window.gl_get_proc_address(s));
+            }
+            Some(gl_ctx)
+        } else {
+            None
+        }
+    } else {
+        // Native hardware OpenGL ES 1.1 (Android) / OpenGL 2.1 Compat (macOS)
+        // for 64-bit OpenGL ES apps (zero software rasterization).
         #[cfg(target_os = "android")]
-        let version = GLVersion::GLES30;
+        let version = GLVersion::GLES11;
         #[cfg(not(target_os = "android"))]
-        let version = GLVersion::GL33Core;
+        let version = GLVersion::GL21Compat;
         let gl_ctx = window
             .create_gl_context(version)
-            .map_err(|e| format!("Could not create ARM64 portable GL context: {e}"))?;
+            .map_err(|e| format!("Could not create ARM64 native GLES context: {e}"))?;
         unsafe {
             window.make_gl_context_current(&gl_ctx);
         }
         #[cfg(target_os = "android")]
         {
-            PomeHLE_gl_bindings::gles30::load_with(|s| window.gl_get_proc_address(s));
-            // Present straight from the drawable texture (no CPU readback).
-            session.set_metal_direct_present(true);
+            PomeHLE_gl_bindings::gles11::load_with(|s| window.gl_get_proc_address(s));
         }
         #[cfg(not(target_os = "android"))]
         {
-            PomeHLE_gl_bindings::gl33core::load_with(|s| window.gl_get_proc_address(s));
+            PomeHLE_gl_bindings::gl21compat::load_with(|s| window.gl_get_proc_address(s));
         }
+        session.gles.enable_native_gles();
+        log!("[arm64-gles] native hardware GLES enabled");
         Some(gl_ctx)
-    } else {
-        None
     };
 
     session.run_main()?;
@@ -247,33 +273,41 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         // Presenting that clear would blank the window, so retain the last
         // frame that actually contained rendered pixels.
         let present_started = Instant::now();
-        #[cfg(target_os = "android")]
-        let direct_presented =
-            if let Some((metal_width, metal_height, texture)) = session.metal_frame_texture() {
-                // SAFETY: the portable GL context is current (made current
-                // above before tick) and owns `texture`.
-                let flip_y = session.metal_frame_texture_flip_y();
-                unsafe {
-                    window.present_arm64_gl_texture(metal_width, metal_height, texture, flip_y);
-                }
-                true
-            } else {
-                false
-            };
-        #[cfg(not(target_os = "android"))]
-        let direct_presented = false;
-        if !direct_presented {
-            if let Some((metal_width, metal_height, metal_pixels)) = session.metal_frame_ref() {
-                window.present_arm64_frame(metal_width, metal_height, metal_pixels);
-            } else {
-                let colors = *colors.get_or_insert_with(|| count_framebuffer_colors(pixels));
-                let present_pixels: &[u8] = if colors > 1 {
-                    last_good_frame = Some(pixels.to_vec());
-                    pixels
+        if session.gles.is_native_active() {
+            if session.gles.take_presented() {
+                let (drawable, viewport) = window.drawable_and_viewport();
+                session.gles.blit_to_window(drawable, viewport);
+                window.swap_buffers();
+            }
+        } else {
+            #[cfg(target_os = "android")]
+            let direct_presented =
+                if let Some((metal_width, metal_height, texture)) = session.metal_frame_texture() {
+                    // SAFETY: the portable GL context is current (made current
+                    // above before tick) and owns `texture`.
+                    let flip_y = session.metal_frame_texture_flip_y();
+                    unsafe {
+                        window.present_arm64_gl_texture(metal_width, metal_height, texture, flip_y);
+                    }
+                    true
                 } else {
-                    last_good_frame.as_deref().unwrap_or(pixels)
+                    false
                 };
-                window.present_arm64_frame(width as usize, height as usize, present_pixels);
+            #[cfg(not(target_os = "android"))]
+            let direct_presented = false;
+            if !direct_presented {
+                if let Some((metal_width, metal_height, metal_pixels)) = session.metal_frame_ref() {
+                    window.present_arm64_frame(metal_width, metal_height, metal_pixels);
+                } else if !pixels.is_empty() {
+                    let colors = *colors.get_or_insert_with(|| count_framebuffer_colors(pixels));
+                    let present_pixels: &[u8] = if colors > 1 {
+                        last_good_frame = Some(pixels.to_vec());
+                        pixels
+                    } else {
+                        last_good_frame.as_deref().unwrap_or(pixels)
+                    };
+                    window.present_arm64_frame(width as usize, height as usize, present_pixels);
+                }
             }
         }
         fps_present_total += present_started.elapsed();
