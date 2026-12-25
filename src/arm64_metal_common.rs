@@ -17,7 +17,6 @@ pub(crate) fn is_metal_layer_selector(selector: &str) -> bool {
             | "nextDrawable"
             | "setAllowsNextDrawableTimeout:"
             | "setMaximumDrawableCount:"
-            | "setOpaque:"
     )
 }
 

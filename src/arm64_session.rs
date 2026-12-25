@@ -2313,9 +2313,11 @@ impl Arm64Session {
                 }
             }
 
-            // Classes must exist before binding: otherwise `_OBJC_CLASS_$_Foo`
-            // would resolve to a stub and every classref in the image would
-            // point at that stub instead of the real class.
+            // Rebase local pointers first so `__objc_classlist` and method
+            // tables carry `main_slide` when `objc.load_image` reads them;
+            // then bind external symbols after classes are registered so
+            // `_OBJC_CLASS_$_Foo` resolves to the real class.
+            let main_rebased = dyld.rebase_image(bytes, &image, &mut mem, main_slide)?;
             let objc_classes = objc.load_image(&image, &mem)?;
             // `CXMLNode`/`CXMLElement` may already exist as guest TouchXML
             // classes. Their guest `kind` expects a libxml node, so install our
@@ -2351,13 +2353,14 @@ impl Arm64Session {
                 crate::objc64::NativeMethod::StringSet,
             );
             objc.prepare_deep_data_symbols(&mut mem)?;
-            let report =
-                dyld.bind_image(bytes, &image, &mut mem, main_slide, &mut |name| match objc
+            let mut report =
+                dyld.bind_symbols(bytes, &image, &mut mem, main_slide, &mut |name| match objc
                     .resolve_symbol(name)
                 {
                     Some(address) => SymbolResolution::Address(address),
                     None => SymbolResolution::Trampoline,
                 })?;
+            report.rebased = main_rebased;
             objc.refresh_superclasses(&mem)?;
             // Non-fragile ivar offsets are relative to the superclass size the
             // linker saw; libobjc slides them when realizing the class. Do the
@@ -16056,6 +16059,31 @@ impl Arm64Session {
                 }
                 self.cpu.set_reg(0, 0);
             }
+            "_AudioFileOpenURL" => {
+                // OSStatus AudioFileOpenURL(CFURLRef, AudioFilePermissions,
+                // AudioFileTypeID, AudioFileID *outAudioFile)
+                let out_file = self.cpu.reg(3);
+                if out_file != 0 {
+                    let _ = write_u64(&mut self.mem, out_file, 0);
+                }
+                self.cpu.set_reg(0, u64::MAX);
+            }
+            "_AudioFileGetProperty" => {
+                // OSStatus AudioFileGetProperty(AudioFileID,
+                // AudioFilePropertyID, UInt32 *ioDataSize,
+                // void *outPropertyData)
+                // Zero the output buffer so callers that ignore the error code
+                // do not consume uninitialized host stack garbage.
+                let io_size_ptr = self.cpu.reg(2);
+                let out_ptr = self.cpu.reg(3);
+                if io_size_ptr != 0 && out_ptr != 0 {
+                    let size = self.mem.read_u32(io_size_ptr).unwrap_or(0).min(256) as usize;
+                    if size > 0 {
+                        let _ = self.mem.write_bytes(out_ptr, &vec![0u8; size]);
+                    }
+                }
+                self.cpu.set_reg(0, u64::MAX);
+            }
             "_AudioFileReadPackets" => {
                 if env_present("POMEHLE_ARM64_AUDIO_TRACE") {
                     eprintln!(
@@ -16067,6 +16095,21 @@ impl Arm64Session {
                         self.cpu.reg(4),
                         self.cpu.reg(5)
                     );
+                }
+                // Zero outNumBytes (x2) and ensure ioNumPackets (x5) is
+                // non-zero so looping AudioQueue feeders (like Fieldrunners'
+                // background music streamer) do not treat 0 packets as EOF and
+                // rewind/retry forever when AudioToolbox is stubbed.
+                let out_num_bytes = self.cpu.reg(2);
+                if out_num_bytes != 0 {
+                    let _ = self.mem.write_bytes(out_num_bytes, &0u32.to_le_bytes());
+                }
+                let io_num_packets = self.cpu.reg(5);
+                if io_num_packets != 0 {
+                    let cur = self.mem.read_u32(io_num_packets).unwrap_or(0);
+                    if cur == 0 {
+                        let _ = self.mem.write_bytes(io_num_packets, &1u32.to_le_bytes());
+                    }
                 }
                 // A real implementation needs the AudioFileStream format and
                 // packet table. Until then report failure rather than handing
