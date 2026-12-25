@@ -9981,8 +9981,17 @@ impl Arm64Session {
                 if trace_guest {
                     eprintln!("[guest-enter] {class} -{name} imp={imp:#x}");
                 }
+                let mut caller_stack = [0u64; 16];
+                let sp = self.cpu.sp();
+                if sp >= 0x10000 {
+                    for (i, slot) in caller_stack.iter_mut().enumerate() {
+                        if let Ok(word) = read_u64(&self.mem, sp.wrapping_add((i * 8) as u64)) {
+                            *slot = word;
+                        }
+                    }
+                }
                 let result = self
-                    .call_guest(imp, &call_args)
+                    .call_guest_with_stack(imp, &call_args, &caller_stack)
                     .map_err(|e| format!("Guest -[{name}] at {imp:#x} failed: {e}"));
                 if trace_guest {
                     let value = result.as_ref().copied().unwrap_or(0);
@@ -10102,9 +10111,19 @@ impl Arm64Session {
     /// Call a guest function using the Apple ARM64 calling convention. The
     /// return address is the sentinel page, so `ret` halts cleanly.
     pub fn call_guest(&mut self, pc: u64, args: &[u64]) -> Result<u64, String> {
+        let empty = [0u64; 16];
+        self.call_guest_with_stack(pc, args, &empty)
+    }
+
+    pub fn call_guest_with_stack(
+        &mut self,
+        pc: u64,
+        args: &[u64],
+        stack_args: &[u64; 16],
+    ) -> Result<u64, String> {
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let _ = (pc, args);
+            let _ = (pc, args, stack_args);
             return Err("ARM64 native execution requires an AArch64 host".into());
         }
         #[cfg(target_arch = "aarch64")]
@@ -10130,7 +10149,9 @@ impl Arm64Session {
             if was_held {
                 lock.unlock();
             }
-            unsafe { crate::arm64_native::call_native_guest_frame(pc, &mut frame) };
+            unsafe {
+                crate::arm64_native::call_native_guest_frame_with_stack(pc, &mut frame, stack_args)
+            };
             if was_held {
                 lock.lock();
                 if my_tid != 0 {
@@ -15636,6 +15657,47 @@ impl Arm64Session {
                 }
                 self.cpu.set_reg(0, 0);
             }
+            "_CGImageCreateWithImageInRect" => {
+                let image = self.cpu.reg(0);
+                let rx = f64::from_bits(self.cpu.vector_reg(0)[0]);
+                let ry = f64::from_bits(self.cpu.vector_reg(1)[0]);
+                let rw = f64::from_bits(self.cpu.vector_reg(2)[0]);
+                let rh = f64::from_bits(self.cpu.vector_reg(3)[0]);
+                let result = if let Some(info) = self.objc.image_info(image) {
+                    let sw = info.width as usize;
+                    let sh = info.height as usize;
+                    let x0 = (rx.floor() as isize).clamp(0, sw as isize) as usize;
+                    let y0 = (ry.floor() as isize).clamp(0, sh as isize) as usize;
+                    let x1 = ((rx + rw).ceil() as isize).clamp(0, sw as isize) as usize;
+                    let y1 = ((ry + rh).ceil() as isize).clamp(0, sh as isize) as usize;
+                    if x1 > x0 && y1 > y0 {
+                        let cw = x1 - x0;
+                        let ch = y1 - y0;
+                        let mut cropped = vec![0u8; cw * ch * 4];
+                        for row in 0..ch {
+                            let src_off = ((y0 + row) * sw + x0) * 4;
+                            let dst_off = row * cw * 4;
+                            if src_off + cw * 4 <= info.pixels.len() {
+                                cropped[dst_off..dst_off + cw * 4]
+                                    .copy_from_slice(&info.pixels[src_off..src_off + cw * 4]);
+                            }
+                        }
+                        let alpha_info = info.alpha_info;
+                        self.objc.register_image_with_alpha(
+                            &mut self.mem,
+                            cw as u32,
+                            ch as u32,
+                            cropped,
+                            alpha_info,
+                        )?
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                self.cpu.set_reg(0, result);
+            }
             "_CGContextDrawImage" => {
                 let context = self.cpu.reg(0);
                 // CGRect is passed in d0-d3, so the next integer argument
@@ -20023,6 +20085,7 @@ fn is_known_arm64_hle_symbol(name: &str) -> bool {
             | "_CGColorSpaceRelease"
             | "_CGContextClearRect"
             | "_CGContextConcatCTM"
+            | "_CGImageCreateWithImageInRect"
             | "_CGContextDrawImage"
             | "_CGContextRelease"
             | "_CGContextRestoreGState"

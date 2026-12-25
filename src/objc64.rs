@@ -664,8 +664,6 @@ fn is_deep_foundation_method(method: NativeMethod) -> bool {
             | NativeMethod::UuidString
             | NativeMethod::TimeZoneLocal
             | NativeMethod::TimeZoneName
-            | NativeMethod::DictInitWithObjectsForKeys
-            | NativeMethod::DictInitWithDictionary
             | NativeMethod::CharSetIsSupersetOfSet
             | NativeMethod::DictWithObjectForKey
             | NativeMethod::DateDistantPast
@@ -8164,6 +8162,30 @@ impl Objc64Runtime {
                 height,
                 pixels,
                 alpha_info: 1,
+            },
+        );
+        Ok(object)
+    }
+
+    pub fn register_image_with_alpha(
+        &mut self,
+        mem: &mut Mem64,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        alpha_info: u32,
+    ) -> Result<u64, String> {
+        let class = self
+            .class_address("UIImage")
+            .ok_or("UIImage is not registered")?;
+        let object = self.alloc_for_class(mem, class)?;
+        self.images.insert(
+            object,
+            ImageInfo {
+                width,
+                height,
+                pixels,
+                alpha_info,
             },
         );
         Ok(object)

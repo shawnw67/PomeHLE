@@ -556,8 +556,40 @@ pub unsafe fn jump_to_native_landing_pad(pc: u64, sp: u64, regs: &[u64; 31]) -> 
 /// (`x0..x8` and `q0..q7` in and out).
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn call_native_guest_frame(entry: u64, frame: &mut NativeCallFrame) {
+    let empty_stack = [0u64; 16];
+    call_native_guest_frame_with_stack(entry, frame, &empty_stack);
+}
+
+/// Like [`call_native_guest_frame`], but also forwards up to 16 stack-passed
+/// arguments (`128` bytes, 16-byte aligned) at `[sp + 0 .. sp + 128]` so
+/// guest functions / ObjC IMPs with more than 8 integer (or vector) arguments
+/// receive their stack arguments intact.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn call_native_guest_frame_with_stack(
+    entry: u64,
+    frame: &mut NativeCallFrame,
+    stack_args: &[u64; 16],
+) {
     let ptr = frame as *mut NativeCallFrame;
+    let sptr = stack_args.as_ptr();
     core::arch::asm!(
+        "sub sp, sp, #128",
+        "ldp x9, x10, [x22, #0x00]",
+        "stp x9, x10, [sp, #0x00]",
+        "ldp x9, x10, [x22, #0x10]",
+        "stp x9, x10, [sp, #0x10]",
+        "ldp x9, x10, [x22, #0x20]",
+        "stp x9, x10, [sp, #0x20]",
+        "ldp x9, x10, [x22, #0x30]",
+        "stp x9, x10, [sp, #0x30]",
+        "ldp x9, x10, [x22, #0x40]",
+        "stp x9, x10, [sp, #0x40]",
+        "ldp x9, x10, [x22, #0x50]",
+        "stp x9, x10, [sp, #0x50]",
+        "ldp x9, x10, [x22, #0x60]",
+        "stp x9, x10, [sp, #0x60]",
+        "ldp x9, x10, [x22, #0x70]",
+        "stp x9, x10, [sp, #0x70]",
         "ldp x0, x1, [x20, #0x00]",
         "ldp x2, x3, [x20, #0x10]",
         "ldp x4, x5, [x20, #0x20]",
@@ -568,6 +600,7 @@ pub unsafe fn call_native_guest_frame(entry: u64, frame: &mut NativeCallFrame) {
         "ldp q4, q5, [x20, #0xa0]",
         "ldp q6, q7, [x20, #0xc0]",
         "blr x21",
+        "add sp, sp, #128",
         "stp x0, x1, [x20, #0x00]",
         "stp x2, x3, [x20, #0x10]",
         "stp x4, x5, [x20, #0x20]",
@@ -579,6 +612,7 @@ pub unsafe fn call_native_guest_frame(entry: u64, frame: &mut NativeCallFrame) {
         "stp q6, q7, [x20, #0xc0]",
         in("x20") ptr,
         in("x21") entry,
+        in("x22") sptr,
         clobber_abi("C"),
     );
 }

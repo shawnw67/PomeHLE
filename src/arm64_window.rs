@@ -59,7 +59,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         };
         let fit = (display_w as f64 / f64::from(screen_size.0))
             .min(display_h as f64 / f64::from(screen_size.1));
-        fit.clamp(1.0, 2.5)
+        fit.floor().clamp(1.0, 2.0)
     });
     #[cfg(not(target_os = "android"))]
     let screen_scale: f64 = env_screen_scale.unwrap_or(1.0);
