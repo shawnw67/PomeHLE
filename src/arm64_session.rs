@@ -15640,6 +15640,10 @@ impl Arm64Session {
                 let context = self.cpu.reg(0);
                 // CGRect is passed in d0-d3, so the next integer argument
                 // (the CGImage) is x1, not x2.
+                let rx = f64::from_bits(self.cpu.vector_reg(0)[0]);
+                let ry = f64::from_bits(self.cpu.vector_reg(1)[0]);
+                let rw = f64::from_bits(self.cpu.vector_reg(2)[0]);
+                let rh = f64::from_bits(self.cpu.vector_reg(3)[0]);
                 let image = self.cpu.reg(1);
                 if let Some(bitmap) = self.bitmap_contexts.get(&context) {
                     if let Some(info) = self.objc.image_info(image) {
@@ -15648,47 +15652,93 @@ impl Arm64Session {
                         let source_width = info.width as usize;
                         let source_height = info.height as usize;
                         let source_pixels = info.pixels.clone();
-                        let mut target = vec![0u8; bitmap.bytes_per_row * bitmap.height];
-                        let bytes_per_pixel = bitmap.bytes_per_pixel;
-                        for y in 0..target_height {
-                            // Source rows are copied top-to-bottom: the
-                            // guest composites cached textures into these
-                            // bitmaps with an already flipped CTM, so the
-                            // destination keeps the source's row order.
-                            let row = y;
-                            let sy = y * source_height / target_height.max(1);
-                            for x in 0..target_width {
-                                let sx = x * source_width / target_width.max(1);
-                                let source = (sy * source_width + sx) * 4;
-                                if source + 4 > source_pixels.len() {
-                                    continue;
-                                }
-                                if bytes_per_pixel == 1 {
-                                    let red = source_pixels[source] as u32;
-                                    let green = source_pixels[source + 1] as u32;
-                                    let blue = source_pixels[source + 2] as u32;
-                                    let alpha = source_pixels[source + 3] as u32;
-                                    // Luminance weighted by coverage, so a
-                                    // transparent source leaves the gray
-                                    // target untouched.
-                                    let gray =
-                                        ((red * 77 + green * 150 + blue * 29) / 256).min(255) as u8;
-                                    let dest = row * bitmap.bytes_per_row + x;
-                                    if dest < target.len() {
-                                        target[dest] = ((gray as u32 * alpha) / 255) as u8;
+                        let [a, b, c, d, tx, ty] = bitmap.ctm;
+                        let det = a * d - b * c;
+                        if target_width > 0
+                            && target_height > 0
+                            && source_width > 0
+                            && source_height > 0
+                            && rw.abs() > 1e-6
+                            && rh.abs() > 1e-6
+                            && det.is_finite()
+                            && det.abs() > 1e-12
+                        {
+                            let total = bitmap.bytes_per_row * target_height;
+                            let mut target = self
+                                .mem
+                                .read_bytes(bitmap.data, total)
+                                .map(|s| s.to_vec())
+                                .unwrap_or_else(|| vec![0u8; total]);
+                            let mut min_x = f64::INFINITY;
+                            let mut max_x = f64::NEG_INFINITY;
+                            let mut min_y = f64::INFINITY;
+                            let mut max_y = f64::NEG_INFINITY;
+                            for (ux, uy) in [
+                                (rx, ry),
+                                (rx + rw, ry),
+                                (rx, ry + rh),
+                                (rx + rw, ry + rh),
+                            ] {
+                                let dx = a * ux + c * uy + tx;
+                                let dy = b * ux + d * uy + ty;
+                                min_x = min_x.min(dx);
+                                max_x = max_x.max(dx);
+                                min_y = min_y.min(dy);
+                                max_y = max_y.max(dy);
+                            }
+                            let x_start = min_x.floor().max(0.0) as usize;
+                            let x_end = max_x.ceil().min(target_width as f64).max(0.0) as usize;
+                            let y_start = min_y.floor().max(0.0) as usize;
+                            let y_end = max_y.ceil().min(target_height as f64).max(0.0) as usize;
+                            let inv_a = d / det;
+                            let inv_b = -b / det;
+                            let inv_c = -c / det;
+                            let inv_d = a / det;
+                            let bytes_per_pixel = bitmap.bytes_per_pixel;
+                            for py in y_start..y_end {
+                                let row = target_height - 1 - py;
+                                let dev_y = py as f64 + 0.5 - ty;
+                                for px in x_start..x_end {
+                                    let dev_x = px as f64 + 0.5 - tx;
+                                    let ux = inv_a * dev_x + inv_c * dev_y;
+                                    let uy = inv_b * dev_x + inv_d * dev_y;
+                                    let u = (ux - rx) / rw;
+                                    let v = (ry + rh - uy) / rh;
+                                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                                        continue;
                                     }
-                                } else {
-                                    let dest = row * bitmap.bytes_per_row + x * 4;
-                                    if dest + 4 <= target.len() {
-                                        target[dest..dest + 4]
-                                            .copy_from_slice(&source_pixels[source..source + 4]);
+                                    let sx =
+                                        ((u * source_width as f64) as usize).min(source_width - 1);
+                                    let sy = ((v * source_height as f64) as usize)
+                                        .min(source_height - 1);
+                                    let source = (sy * source_width + sx) * 4;
+                                    if source + 4 > source_pixels.len() {
+                                        continue;
+                                    }
+                                    if bytes_per_pixel == 1 {
+                                        let red = source_pixels[source] as u32;
+                                        let green = source_pixels[source + 1] as u32;
+                                        let blue = source_pixels[source + 2] as u32;
+                                        let alpha = source_pixels[source + 3] as u32;
+                                        let gray =
+                                            ((red * 77 + green * 150 + blue * 29) / 256).min(255);
+                                        let dest = row * bitmap.bytes_per_row + px;
+                                        if dest < target.len() {
+                                            target[dest] = ((gray * alpha) / 255) as u8;
+                                        }
+                                    } else {
+                                        let dest = row * bitmap.bytes_per_row + px * 4;
+                                        if dest + 4 <= target.len() {
+                                            target[dest..dest + 4]
+                                                .copy_from_slice(&source_pixels[source..source + 4]);
+                                        }
                                     }
                                 }
                             }
+                            self.mem
+                                .write_bytes(bitmap.data, &target)
+                                .ok_or("CGContextDrawImage write failed")?;
                         }
-                        self.mem
-                            .write_bytes(bitmap.data, &target)
-                            .ok_or("CGContextDrawImage write failed")?;
                     }
                 }
                 self.cpu.set_reg(0, 0);

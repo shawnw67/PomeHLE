@@ -445,6 +445,46 @@ pub struct ImageInfo {
     pub alpha_info: u32,
 }
 
+/// Returns true when the encoded image carries an alpha channel or tRNS
+/// transparency chunk (matching `CGImageGetAlphaInfo` on iOS).
+fn image_bytes_have_alpha(bytes: &[u8], pixels: &[u8]) -> bool {
+    // JPEG never has an alpha channel.
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        return false;
+    }
+    // PNG: check IHDR color type (4 = gray+alpha, 6 = RGBA) or a tRNS chunk
+    // before IDAT (palette/RGB/gray transparency).
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut pos = 8usize;
+        while pos + 12 <= bytes.len() {
+            let len =
+                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            let tag = &bytes[pos + 4..pos + 8];
+            let data_start = pos + 8;
+            let Some(next) = data_start.checked_add(len).and_then(|v| v.checked_add(4)) else {
+                break;
+            };
+            if next > bytes.len() {
+                break;
+            }
+            if tag == b"IHDR" && len >= 10 {
+                let color_type = bytes[data_start + 9];
+                if color_type == 4 || color_type == 6 {
+                    return true;
+                }
+            } else if tag == b"tRNS" {
+                return true;
+            } else if tag == b"IDAT" || tag == b"IEND" {
+                return false;
+            }
+            pos = next;
+        }
+        return false;
+    }
+    pixels.chunks_exact(4).any(|px| px[3] < 255)
+}
+
 #[derive(Debug, Clone)]
 pub struct TouchInfo {
     pub view: u64,
@@ -7912,8 +7952,7 @@ impl Objc64Runtime {
                     .ok_or("UIImage is not registered")?;
                 let object = self.alloc_for_class(mem, class)?;
                 let (width, height) = image.dimensions();
-                let lower_path = path.to_ascii_lowercase();
-                let is_jpeg = lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg");
+                let has_alpha = image_bytes_have_alpha(&bytes, image.pixels());
                 self.images.insert(
                     object,
                     ImageInfo {
@@ -7921,8 +7960,9 @@ impl Objc64Runtime {
                         height,
                         pixels: image.pixels().to_vec(),
                         // Real iOS reports kCGImageAlphaNoneSkipLast (5) for
-                        // JPEGs (no alpha channel), not PremultipliedLast (1).
-                        alpha_info: if is_jpeg { 5 } else { 1 },
+                        // opaque images (JPEGs and PNGs without alpha/tRNS),
+                        // not PremultipliedLast (1).
+                        alpha_info: if has_alpha { 1 } else { 5 },
                     },
                 );
                 log!("UIImage imageWithContentsOfFile: {path} -> {width}x{height}");
