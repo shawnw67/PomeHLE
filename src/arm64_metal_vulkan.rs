@@ -12,7 +12,9 @@
 //! exposed to the GL direct-present path when available).
 
 use ash::vk::{self, Handle};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::arm64_metal::MetalReply;
@@ -30,7 +32,7 @@ use crate::objc64::Objc64Runtime;
 use self::vk_state::{DrawCall, ReflectedBlock, RenderPassKey, StageTexture, VkState};
 
 #[cfg(target_os = "android")]
-mod ahb;
+pub mod ahb;
 mod vk_state;
 
 const HANDLE_BASE: u64 = 0x50_0000_0000;
@@ -189,13 +191,111 @@ struct VertexAttrBinding {
     buffer_index: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum UboOp {
+    /// Direct byte copy (already coalesced across adjacent matching fields).
+    CopyBytes {
+        src_off: usize,
+        dst_off: usize,
+        len: usize,
+    },
+    /// Convert IEEE 754 binary16 scalars to f32.
+    HalfToFloat {
+        src_off: usize,
+        dst_off: usize,
+        count: usize,
+        src_stride: usize,
+        dst_stride: usize,
+    },
+    /// Convert 1-byte Metal booleans to 4-byte std140 u32.
+    BoolToU32 {
+        src_off: usize,
+        dst_off: usize,
+        count: usize,
+        src_stride: usize,
+        dst_stride: usize,
+    },
+}
+
+/// Precompiled uniform-block copy plan for one Metal buffer binding.
+#[derive(Clone, Debug)]
+struct UboPlan {
+    binding: u32,
+    block_size: usize,
+    max_src: usize,
+    ops: Vec<UboOp>,
+}
+
+impl UboPlan {
+    fn write_into(&self, src: &[u8], dst: &mut [u8]) {
+        if let [UboOp::CopyBytes {
+            src_off: 0,
+            dst_off: 0,
+            len,
+        }] = self.ops.as_slice()
+        {
+            if *len == dst.len() && *len <= src.len() {
+                dst.copy_from_slice(&src[..*len]);
+                return;
+            }
+        }
+        dst.fill(0);
+        for &op in &self.ops {
+            match op {
+                UboOp::CopyBytes {
+                    src_off,
+                    dst_off,
+                    len,
+                } => {
+                    if src_off + len <= src.len() && dst_off + len <= dst.len() {
+                        dst[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
+                    } else if src_off < src.len() && dst_off < dst.len() {
+                        let avail = (src.len() - src_off).min(dst.len() - dst_off).min(len);
+                        dst[dst_off..dst_off + avail]
+                            .copy_from_slice(&src[src_off..src_off + avail]);
+                    }
+                }
+                UboOp::HalfToFloat {
+                    src_off,
+                    dst_off,
+                    count,
+                    src_stride,
+                    dst_stride,
+                } => {
+                    for i in 0..count {
+                        let s = src_off + i * src_stride;
+                        let d = dst_off + i * dst_stride;
+                        write_u32_f32(dst, d, f16_to_f32(read_src_u16(src, s)));
+                    }
+                }
+                UboOp::BoolToU32 {
+                    src_off,
+                    dst_off,
+                    count,
+                    src_stride,
+                    dst_stride,
+                } => {
+                    for i in 0..count {
+                        let s = src_off + i * src_stride;
+                        let d = dst_off + i * dst_stride;
+                        let v = u32::from(s < src.len() && src[s] != 0);
+                        write_u32(dst, d, v);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One shader stage translated and compiled to SPIR-V.
 #[derive(Clone, Debug)]
 struct CompiledShader {
     stage: TranslatedStage,
     spv: Vec<u32>,
-    /// std140 uniform block leaves keyed by the Metal buffer binding index.
-    blocks: HashMap<u32, ReflectedBlock>,
+    /// Precompiled UBO copy plans (zero per-draw reflection/string lookup).
+    ubo_plans: Vec<UboPlan>,
+    /// Pre-sorted, deduplicated texture slot indices (<16) for this stage.
+    tex_indices: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -307,7 +407,7 @@ enum Obj {
     Function(FunctionData),
     CompileOptions,
     RenderPipelineDesc(PipelineDescData),
-    RenderPipeline(PipelineState),
+    RenderPipeline(Arc<PipelineState>),
     PipelineColorAttachment(BlendState),
     DepthStencilDesc(DepthDesc),
     DepthStencilState(DepthDesc),
@@ -479,6 +579,69 @@ impl HostMetal {
             prof_cmd_allocs: 0,
             prof_dyn_bytes: 0,
         })
+    }
+
+    pub fn new_disabled() -> Self {
+        Self {
+            enabled: false,
+            trace: false,
+            textrace: false,
+            draw_trace: false,
+            frame_trace: false,
+            dump_shaders: false,
+            objects: HashMap::new(),
+            classes: HashMap::new(),
+            host_objects: HashSet::new(),
+            alias: HashMap::new(),
+            next_handle: 1,
+            shadow_next: SHADOW_BASE,
+            shadow_free: Vec::new(),
+            latest_frame: None,
+            direct_present: false,
+            latest_present_texture: None,
+            pending_present: None,
+            completed_block_queue: Vec::new(),
+            object_refs: HashMap::new(),
+            released_objects: Vec::new(),
+            autorelease_pools: vec![Vec::new()],
+            dbg_pool_push: 0,
+            dbg_pool_pop: 0,
+            dbg_autoreleased: 0,
+            dbg_buf_created: 0,
+            dbg_retained: 0,
+            dbg_released: 0,
+            buffer_last_use: HashMap::new(),
+            transient_last_use: HashMap::new(),
+            pending_texture_destroy: Vec::new(),
+            dbg_objc_stats: String::new(),
+            device_token: 0,
+            frame_draws: 0,
+            frame_no: 0,
+            shader_counter: 0,
+            draw_log_budget: 0,
+            screen_tex: 0,
+            unknown_selectors: HashSet::new(),
+            warned_formats: HashSet::new(),
+            warned_vertex_formats: HashSet::new(),
+            vk: None,
+            drawable_pool: None,
+            #[cfg(target_os = "android")]
+            ahb_pool: None,
+            #[cfg(target_os = "android")]
+            ahb_failed: true,
+            prof: false,
+            prof_start: Instant::now(),
+            prof_frames: 0,
+            prof_draws: 0,
+            prof_encode: 0.0,
+            prof_submit: 0.0,
+            prof_readback: 0.0,
+            prof_desc_allocs: 0,
+            prof_upload_bytes: 0,
+            prof_staging_allocs: 0,
+            prof_cmd_allocs: 0,
+            prof_dyn_bytes: 0,
+        }
     }
 
     fn alloc_token(&mut self) -> u64 {
@@ -1119,6 +1282,37 @@ impl HostMetal {
         }
     }
 
+    /// Zero-copy view of a guest Metal buffer when backed by native memory or
+    /// inline bytes (falls back to owned copy only for non-native Mem64).
+    fn read_buffer_slice<'a>(
+        objects: &'a HashMap<u64, Obj>,
+        token: u64,
+        offset: u64,
+        len: usize,
+        mem: &'a Mem64,
+    ) -> Option<Cow<'a, [u8]>> {
+        let Obj::Buffer(data) = objects.get(&token)? else {
+            return None;
+        };
+        let start = offset as usize;
+        if let Some(inline) = &data.inline {
+            if start >= inline.len() {
+                return None;
+            }
+            let n = len.min(inline.len() - start);
+            return Some(Cow::Borrowed(&inline[start..start + n]));
+        }
+        if data.guest_ptr == 0 || start >= data.length {
+            return None;
+        }
+        let n = len.min(data.length - start);
+        let addr = data.guest_ptr + offset;
+        if let Some(slice) = mem.native_slice(addr, n) {
+            return Some(Cow::Borrowed(slice));
+        }
+        mem.read_bytes(addr, n).map(Cow::Owned)
+    }
+
     fn read_buffer_bytes(
         &self,
         token: u64,
@@ -1126,27 +1320,8 @@ impl HostMetal {
         len: usize,
         mem: &Mem64,
     ) -> Option<Vec<u8>> {
-        let Obj::Buffer(data) = self.objects.get(&token)? else {
-            return None;
-        };
-        if let Some(inline) = &data.inline {
-            let start = offset as usize;
-            if start >= inline.len() {
-                return None;
-            }
-            let n = len.min(inline.len() - start);
-            let mut out = inline[start..start + n].to_vec();
-            if out.len() < len {
-                out.resize(len, 0);
-            }
-            return Some(out);
-        }
-        let start = offset as usize;
-        if data.guest_ptr == 0 || start >= data.length {
-            return None;
-        }
-        let n = len.min(data.length - start);
-        let mut out = mem.read_bytes(data.guest_ptr + offset, n)?;
+        let slice = Self::read_buffer_slice(&self.objects, token, offset, len, mem)?;
+        let mut out = slice.into_owned();
         if out.len() < len {
             out.resize(len, 0);
         }
@@ -2215,7 +2390,21 @@ impl HostMetal {
             .as_ref()
             .map(|vk| vk.reflect_uniform_blocks(&stage))
             .unwrap_or_default();
-        Ok(CompiledShader { stage, spv, blocks })
+        let ubo_plans = compile_ubo_plans(&stage, &blocks);
+        let mut tex_indices: Vec<u32> = stage
+            .textures
+            .iter()
+            .map(|t| t.index)
+            .filter(|&i| i < 16)
+            .collect();
+        tex_indices.sort_unstable();
+        tex_indices.dedup();
+        Ok(CompiledShader {
+            stage,
+            spv,
+            ubo_plans,
+            tex_indices,
+        })
     }
 
     unsafe fn create_pipeline(&mut self, desc_token: u64) -> Result<u64, String> {
@@ -2282,7 +2471,7 @@ impl HostMetal {
             stencil_format: desc.stencil_format,
             sample_count: desc.sample_count.max(1),
         };
-        let token = self.new_obj(Obj::RenderPipeline(state));
+        let token = self.new_obj(Obj::RenderPipeline(Arc::new(state)));
         if self.trace {
             log!("[metal-vulkan] created pipeline state {token:#x} desc={desc_token:#x}");
         }
@@ -3315,46 +3504,81 @@ impl HostMetal {
             return Ok(());
         }
         let pipe = match self.objects.get(&enc.pipeline) {
-            Some(Obj::RenderPipeline(p)) => p.clone(),
+            Some(Obj::RenderPipeline(p)) => Arc::clone(p),
             _ => return Ok(()),
         };
         let depth_state = match self.objects.get(&enc.depth_state) {
-            Some(Obj::DepthStencilState(d)) => Some(d.clone()),
+            Some(Obj::DepthStencilState(d)) => Some(*d),
             _ => None,
         };
-        let mut front_stencil = None;
-        let mut back_stencil = None;
-        if let Some(ds) = &depth_state {
+        let front_stencil = depth_state.and_then(|ds| {
             if ds.front_stencil != 0 {
                 if let Some(Obj::StencilDesc(s)) = self.objects.get(&ds.front_stencil) {
-                    front_stencil = Some(s.clone());
+                    return Some(*s);
                 }
             }
+            None
+        });
+        let back_stencil = depth_state.and_then(|ds| {
             if ds.back_stencil != 0 {
                 if let Some(Obj::StencilDesc(s)) = self.objects.get(&ds.back_stencil) {
-                    back_stencil = Some(s.clone());
+                    return Some(*s);
                 }
             }
-        }
-        let target_tex = self.get_texture_clone(enc.target_tex)?;
-        let color_format = vk::Format::from_raw(target_tex.vk_format);
+            None
+        });
+        let color_format = match self.objects.get(&enc.target_tex) {
+            Some(Obj::Texture(t)) => vk::Format::from_raw(t.vk_format),
+            _ => return Err(format!("unknown texture token {:#x}", enc.target_tex)),
+        };
         let depth_format = if enc.vk_depth_format != 0 {
             vk::Format::from_raw(enc.vk_depth_format)
         } else {
             vk::Format::UNDEFINED
         };
 
-        // ----- indices -----
+        // ----- resolve textures & samplers before mutably borrowing vk -----
+        let mut textures = [StageTexture::default(); 32];
+        let mut tex_count = 0usize;
+        for &idx in &pipe.vertex.tex_indices {
+            if tex_count >= textures.len() {
+                break;
+            }
+            let view = self.texture_view_or_dummy(enc.vt_textures[idx as usize]);
+            let sampler = self.sampler_or_default(enc.vt_samplers[idx as usize]);
+            textures[tex_count] = StageTexture {
+                image_binding: VTEX_BASE + idx,
+                sampler_binding: VSAMP_BASE + idx,
+                view,
+                sampler,
+            };
+            tex_count += 1;
+        }
+        for &idx in &pipe.fragment.tex_indices {
+            if tex_count >= textures.len() {
+                break;
+            }
+            let view = self.texture_view_or_dummy(enc.ft_textures[idx as usize]);
+            let sampler = self.sampler_or_default(enc.ft_samplers[idx as usize]);
+            textures[tex_count] = StageTexture {
+                image_binding: FTEX_BASE + idx,
+                sampler_binding: FSAMP_BASE + idx,
+                view,
+                sampler,
+            };
+            tex_count += 1;
+        }
+
+        // ----- indices: zero-copy scan + direct stage into dyn_buf -----
         let isize_bytes = if index_type == 0 { 2usize } else { 4usize };
-        let raw_idx = self
-            .read_buffer_bytes(
-                index_buffer,
-                index_offset,
-                index_count as usize * isize_bytes,
-                mem,
-            )
-            .unwrap_or_default();
-        if raw_idx.len() < index_count as usize * isize_bytes {
+        let req_idx_bytes = index_count as usize * isize_bytes;
+        let Some(raw_idx) = Self::read_buffer_slice(
+            &self.objects,
+            index_buffer,
+            index_offset,
+            req_idx_bytes,
+            mem,
+        ) else {
             if self.draw_log_budget > 0 {
                 self.draw_log_budget -= 1;
                 log!(
@@ -3362,183 +3586,173 @@ impl HostMetal {
                 );
             }
             return Ok(());
+        };
+        if raw_idx.len() < req_idx_bytes {
+            if self.draw_log_budget > 0 {
+                self.draw_log_budget -= 1;
+                log!(
+                    "[metal-vulkan] draw skipped: index buffer {index_buffer:#x} truncated (off={index_offset} count={index_count} type={index_type})"
+                );
+            }
+            return Ok(());
         }
-        let mut indices16: Vec<u16> = Vec::new();
-        let mut indices32: Vec<u32> = Vec::new();
-        let mut effective_index_type = index_type;
+        let idx_slice = &raw_idx[..req_idx_bytes];
         let mut max_index: u32 = 0;
         if index_type == 0 {
-            for c in raw_idx[..index_count as usize * 2].chunks_exact(2) {
-                let v = u16::from_le_bytes(c.try_into().unwrap());
-                indices16.push(v);
-                max_index = max_index.max(v as u32);
-            }
-            if base_vertex != 0 {
-                effective_index_type = 1;
-                for v in &indices16 {
-                    indices32.push((*v as i64 + base_vertex as i64).max(0) as u32);
+            for c in idx_slice.chunks_exact(2) {
+                let v = u16::from_le_bytes([c[0], c[1]]) as u32;
+                if v > max_index {
+                    max_index = v;
                 }
-                max_index = indices32.iter().copied().max().unwrap_or(0);
             }
         } else {
-            for c in raw_idx[..index_count as usize * 4].chunks_exact(4) {
-                let mut v = u32::from_le_bytes(c.try_into().unwrap());
-                if base_vertex != 0 {
-                    v = (v as i64 + base_vertex as i64).max(0) as u32;
+            for c in idx_slice.chunks_exact(4) {
+                let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if v > max_index {
+                    max_index = v;
                 }
-                indices32.push(v);
-                max_index = max_index.max(v);
             }
         }
-        // Triangle fans are not available in Metal/Vulkan; convert on CPU.
+        let max_vertex = (max_index as i64 + base_vertex as i64).max(0) as usize;
         let is_fan = primitive == 5;
-        let mut index_data: Vec<u8> = Vec::new();
-        let mut final_index_count: u32;
-        if effective_index_type == 0 {
-            if is_fan && indices16.len() >= 3 {
-                let mut tri = Vec::with_capacity((indices16.len() - 2) * 3);
-                for i in 1..indices16.len() - 1 {
-                    tri.push(indices16[0]);
-                    tri.push(indices16[i]);
-                    tri.push(indices16[i + 1]);
-                }
-                final_index_count = tri.len() as u32;
-                for v in tri {
-                    index_data.extend_from_slice(&v.to_le_bytes());
+        let fan_buf: Vec<u8>;
+        let (final_idx_bytes, final_index_count): (&[u8], u32) = if is_fan && index_count >= 3 {
+            let tri_count = (index_count as usize - 2) * 3;
+            let mut out = Vec::with_capacity(tri_count * isize_bytes);
+            if index_type == 0 {
+                let first = &idx_slice[0..2];
+                for i in 1..(index_count as usize - 1) {
+                    out.extend_from_slice(first);
+                    out.extend_from_slice(&idx_slice[i * 2..i * 2 + 2]);
+                    out.extend_from_slice(&idx_slice[(i + 1) * 2..(i + 1) * 2 + 2]);
                 }
             } else {
-                final_index_count = indices16.len() as u32;
-                for v in &indices16 {
-                    index_data.extend_from_slice(&v.to_le_bytes());
+                let first = &idx_slice[0..4];
+                for i in 1..(index_count as usize - 1) {
+                    out.extend_from_slice(first);
+                    out.extend_from_slice(&idx_slice[i * 4..i * 4 + 4]);
+                    out.extend_from_slice(&idx_slice[(i + 1) * 4..(i + 1) * 4 + 4]);
                 }
             }
+            fan_buf = out;
+            (&fan_buf, tri_count as u32)
         } else {
-            if is_fan && indices32.len() >= 3 {
-                let mut tri = Vec::with_capacity((indices32.len() - 2) * 3);
-                for i in 1..indices32.len() - 1 {
-                    tri.push(indices32[0]);
-                    tri.push(indices32[i]);
-                    tri.push(indices32[i + 1]);
-                }
-                final_index_count = tri.len() as u32;
-                for v in tri {
-                    index_data.extend_from_slice(&v.to_le_bytes());
-                }
-            } else {
-                final_index_count = indices32.len() as u32;
-                for v in &indices32 {
-                    index_data.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
+            (idx_slice, index_count)
+        };
         if final_index_count == 0 {
             return Ok(());
         }
 
-        // ----- vertex buffers -----
-        let mut combined: Vec<u8> = Vec::new();
-        let mut slice_bases: HashMap<u32, (u64, u32)> = HashMap::new();
-        let mut vertex_slices: Vec<(u32, u64, u32)> = Vec::new();
+        // Split borrow: `self.vk` and `self.objects` are independent fields, so
+        // we can stream directly from guest RAM into the Vulkan dynamic staging
+        // buffer with ZERO intermediate heap allocations!
+        let vk = self.vk.as_mut().ok_or("vulkan not initialized")?;
+        let idx_alloc = vk.alloc_dyn(final_idx_bytes, 4)?;
+
+        // ----- vertex buffers: zero-copy direct stream into dyn_buf -----
+        let mut vb_seen = [false; 16];
+        let mut vertex_binds = [(0u32, vk::Buffer::null(), 0u64); 16];
+        let mut vb_count = 0usize;
         for attr in &pipe.attrs {
-            if slice_bases.contains_key(&attr.buffer_index) {
-                continue;
-            }
             let bidx = attr.buffer_index as usize;
-            if bidx >= 16 {
+            if bidx >= 16 || vb_seen[bidx] {
                 continue;
             }
+            vb_seen[bidx] = true;
             let (vb_token, vb_offset) = enc.vb_binds[bidx];
             if vb_token == 0 {
                 continue;
             }
-            let layout = pipe
+            let stride = pipe
                 .layouts
                 .get(&attr.buffer_index)
-                .cloned()
-                .unwrap_or_default();
-            let stride = layout.stride;
+                .map(|l| l.stride)
+                .unwrap_or(0);
             if stride == 0 {
                 continue;
             }
-            let buffer_len = match self.objects.get(&vb_token) {
-                Some(Obj::Buffer(b)) => b.inline.as_ref().map(|v| v.len()).unwrap_or(b.length),
-                _ => 0,
+            let Some(Obj::Buffer(buf_data)) = self.objects.get(&vb_token) else {
+                continue;
             };
+            let buffer_len = buf_data
+                .inline
+                .as_ref()
+                .map(|v| v.len())
+                .unwrap_or(buf_data.length);
             let avail = buffer_len.saturating_sub(vb_offset as usize);
-            let full_needed = (max_index as usize + 1).saturating_mul(stride as usize);
-            let needed = full_needed.min(avail);
-            if self.draw_trace && self.draw_log_budget > 0 && full_needed > avail {
-                self.draw_log_budget -= 1;
-                log!(
-                    "[metal-vulkan] draw vb clamp: max_index={max_index} stride={stride} need={full_needed} avail={avail} vb={vb_token:#x} off={vb_offset}"
-                );
-            }
-            let mut bytes = self
-                .read_buffer_bytes(vb_token, vb_offset, needed, mem)
-                .unwrap_or_else(|| vec![0u8; needed]);
-            if bytes.len() < needed {
-                bytes.resize(needed, 0);
-            }
-            while combined.len() % 4 != 0 {
-                combined.push(0);
-            }
-            let base = combined.len() as u64;
-            combined.extend_from_slice(&bytes);
-            slice_bases.insert(attr.buffer_index, (base, stride));
-            vertex_slices.push((attr.buffer_index, base, stride));
-        }
-
-        // ----- uniforms -----
-        let mut ubos: Vec<(u32, Vec<u8>)> = Vec::new();
-        self.prepare_stage_ubos(&pipe.vertex, true, &enc.vb_binds, mem, &mut ubos);
-        self.prepare_stage_ubos(&pipe.fragment, false, &enc.fb_binds, mem, &mut ubos);
-
-        // ----- textures & samplers -----
-        let mut textures: Vec<StageTexture> = Vec::new();
-        let mut stage_tex_indices: Vec<u32> =
-            pipe.vertex.stage.textures.iter().map(|t| t.index).collect();
-        stage_tex_indices.sort_unstable();
-        stage_tex_indices.dedup();
-        for idx in stage_tex_indices {
-            if idx >= 16 {
+            let needed = (max_vertex + 1).saturating_mul(stride as usize).min(avail);
+            if needed == 0 {
                 continue;
             }
-            let token = enc.vt_textures[idx as usize];
-            let view = self.texture_view_or_dummy(token);
-            let sampler = self.sampler_or_default(enc.vt_samplers[idx as usize]);
-            textures.push(StageTexture {
-                image_binding: VTEX_BASE + idx,
-                sampler_binding: VSAMP_BASE + idx,
-                view,
-                sampler,
-            });
-        }
-        let mut stage_tex_indices: Vec<u32> = pipe
-            .fragment
-            .stage
-            .textures
-            .iter()
-            .map(|t| t.index)
-            .collect();
-        stage_tex_indices.sort_unstable();
-        stage_tex_indices.dedup();
-        for idx in stage_tex_indices {
-            if idx >= 16 {
-                continue;
+            let (vk_buf, vk_off, dst) = vk.alloc_dyn_mut(needed, 4)?;
+            let start = vb_offset as usize;
+            if let Some(inline) = &buf_data.inline {
+                let n = needed.min(inline.len().saturating_sub(start));
+                dst[..n].copy_from_slice(&inline[start..start + n]);
+                if n < needed {
+                    dst[n..].fill(0);
+                }
+            } else if buf_data.guest_ptr != 0 {
+                let addr = buf_data.guest_ptr + vb_offset;
+                if let Some(src) = mem.native_slice(addr, needed) {
+                    dst.copy_from_slice(src);
+                } else if mem.read_into(addr, dst).is_none() {
+                    dst.fill(0);
+                }
+            } else {
+                dst.fill(0);
             }
-            let token = enc.ft_textures[idx as usize];
-            let view = self.texture_view_or_dummy(token);
-            let sampler = self.sampler_or_default(enc.ft_samplers[idx as usize]);
-            textures.push(StageTexture {
-                image_binding: FTEX_BASE + idx,
-                sampler_binding: FSAMP_BASE + idx,
-                view,
-                sampler,
-            });
+            vertex_binds[vb_count] = (attr.buffer_index, vk_buf, vk_off);
+            vb_count += 1;
+        }
+
+        // ----- uniforms: precompiled UboPlan straight into dyn_buf -----
+        let ubo_align = vk.ubo_align();
+        let mut ubo_binds = [(0u32, vk::Buffer::null(), 0u64, 0u64); 32];
+        let mut ubo_count = 0usize;
+        for (plans, base, binds) in [
+            (&pipe.vertex.ubo_plans, VBUF_BASE, &enc.vb_binds),
+            (&pipe.fragment.ubo_plans, FBUF_BASE, &enc.fb_binds),
+        ] {
+            for plan in plans {
+                if ubo_count >= ubo_binds.len() {
+                    break;
+                }
+                let (buf_token, base_off) = binds[plan.binding as usize];
+                let (vk_buf, vk_off, dst) = vk.alloc_dyn_mut(plan.block_size, ubo_align)?;
+                let mut wrote = false;
+                if buf_token != 0 {
+                    if let Some(Obj::Buffer(b)) = self.objects.get(&buf_token) {
+                        let start = base_off as usize;
+                        if let Some(inline) = &b.inline {
+                            if start < inline.len() {
+                                let n = plan.max_src.min(inline.len() - start);
+                                plan.write_into(&inline[start..start + n], dst);
+                                wrote = true;
+                            }
+                        } else if b.guest_ptr != 0 && start < b.length {
+                            let n = plan.max_src.min(b.length - start);
+                            let addr = b.guest_ptr + base_off;
+                            if let Some(src) = mem.native_slice(addr, n) {
+                                plan.write_into(src, dst);
+                                wrote = true;
+                            } else if let Some(owned) = mem.read_bytes(addr, n) {
+                                plan.write_into(&owned, dst);
+                                wrote = true;
+                            }
+                        }
+                    }
+                }
+                if !wrote {
+                    dst.fill(0);
+                }
+                ubo_binds[ubo_count] =
+                    (base + plan.binding, vk_buf, vk_off, plan.block_size as u64);
+                ubo_count += 1;
+            }
         }
 
         self.frame_draws += 1;
-        let vk = self.vk.as_mut().ok_or("vulkan not initialized")?;
         let call = DrawCall {
             cmd: enc.vk_cmd,
             render_pass: enc.vk_render_pass,
@@ -3549,14 +3763,14 @@ impl HostMetal {
             depth_state: depth_state.as_ref(),
             front_stencil: front_stencil.as_ref(),
             back_stencil: back_stencil.as_ref(),
-            vertex_data: &combined,
-            vertex_slices: &vertex_slices,
-            ubos,
-            textures,
-            index_data: &index_data,
-            index32: effective_index_type != 0,
+            vertex_binds: &vertex_binds[..vb_count],
+            ubo_binds: &ubo_binds[..ubo_count],
+            textures: &textures[..tex_count],
+            index_bind: Some((idx_alloc.buffer, idx_alloc.offset)),
+            index32: index_type != 0,
             index_count: final_index_count,
             instance_count,
+            vertex_offset: base_vertex as i32,
             base_instance,
             primitive: primitive as u32,
         };
@@ -3567,45 +3781,6 @@ impl HostMetal {
             }
         }
         Ok(())
-    }
-
-    fn prepare_stage_ubos(
-        &self,
-        shader: &CompiledShader,
-        is_vertex: bool,
-        binds: &[(u64, u64); 16],
-        mem: &Mem64,
-        out: &mut Vec<(u32, Vec<u8>)>,
-    ) {
-        let base = if is_vertex { VBUF_BASE } else { FBUF_BASE };
-        for bb in &shader.stage.buffers {
-            let binding = bb.binding;
-            if binding >= 16 {
-                continue;
-            }
-            let Some(block) = shader.blocks.get(&binding) else {
-                continue;
-            };
-            let (buf_token, base_off) = binds[binding as usize];
-            let mut max_src = 0usize;
-            for leaf in &bb.leaves {
-                max_src = max_src.max(leaf_metal_end(leaf));
-            }
-            max_src = max_src.max(block.size as usize);
-            let src = if buf_token != 0 {
-                self.read_buffer_bytes(buf_token, base_off, max_src, mem)
-                    .unwrap_or_else(|| vec![0u8; max_src])
-            } else {
-                vec![0u8; max_src]
-            };
-            let bytes = convert_ubo(
-                std::cmp::max(block.size as usize, 16),
-                block,
-                &bb.leaves,
-                &src,
-            );
-            out.push((base + binding, bytes));
-        }
     }
 
     fn texture_view_or_dummy(&mut self, token: u64) -> u64 {
@@ -3735,14 +3910,37 @@ fn write_component(dst: &mut [u8], dst_off: usize, src: &[u8], src_off: usize, s
     }
 }
 
-fn convert_ubo(
-    block_size: usize,
+fn push_ubo_op(ops: &mut Vec<UboOp>, op: UboOp) {
+    if let (
+        Some(UboOp::CopyBytes {
+            src_off: ps,
+            dst_off: pd,
+            len: pl,
+        }),
+        UboOp::CopyBytes {
+            src_off,
+            dst_off,
+            len,
+        },
+    ) = (ops.last_mut(), op)
+    {
+        if *ps + *pl == src_off && *pd + *pl == dst_off {
+            *pl += len;
+            return;
+        }
+    }
+    ops.push(op);
+}
+
+fn compile_ubo_plan_for_block(
+    binding: u32,
     block: &ReflectedBlock,
     leaves: &[crate::arm64_msl::UniformLeaf],
-    src: &[u8],
-) -> Vec<u8> {
-    let mut dst = vec![0u8; block_size];
+) -> UboPlan {
+    let mut max_src = block.size as usize;
+    let mut ops = Vec::new();
     for leaf in leaves {
+        max_src = max_src.max(leaf_metal_end(leaf));
         let name = sanitize_glsl_path(&leaf.glsl_name);
         let Some(refl) = block.leaves.iter().find(|r| r.name == name) else {
             continue;
@@ -3762,10 +3960,33 @@ fn convert_ubo(
                 } else {
                     0
                 };
-                for i in 0..count {
-                    let s = leaf.offset + i * src_stride;
-                    let d = dst_base + i * dst_stride;
-                    write_component(&mut dst, d, src, s, scalar);
+                match scalar {
+                    Scalar::Half => ops.push(UboOp::HalfToFloat {
+                        src_off: leaf.offset,
+                        dst_off: dst_base,
+                        count,
+                        src_stride,
+                        dst_stride,
+                    }),
+                    Scalar::Bool => ops.push(UboOp::BoolToU32 {
+                        src_off: leaf.offset,
+                        dst_off: dst_base,
+                        count,
+                        src_stride,
+                        dst_stride,
+                    }),
+                    _ => {
+                        for i in 0..count {
+                            push_ubo_op(
+                                &mut ops,
+                                UboOp::CopyBytes {
+                                    src_off: leaf.offset + i * src_stride,
+                                    dst_off: dst_base + i * dst_stride,
+                                    len: 4,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             Ty::Vector(scalar, comps) => {
@@ -3783,11 +4004,40 @@ fn convert_ubo(
                 } else {
                     0
                 };
-                for i in 0..count {
-                    let s = leaf.offset + i * src_stride;
-                    let d = dst_base + i * dst_stride;
-                    for c in 0..comps {
-                        write_component(&mut dst, d + c * 4, src, s + c * src_comp, scalar);
+                match scalar {
+                    Scalar::Half => {
+                        for i in 0..count {
+                            ops.push(UboOp::HalfToFloat {
+                                src_off: leaf.offset + i * src_stride,
+                                dst_off: dst_base + i * dst_stride,
+                                count: comps,
+                                src_stride: 2,
+                                dst_stride: 4,
+                            });
+                        }
+                    }
+                    Scalar::Bool => {
+                        for i in 0..count {
+                            ops.push(UboOp::BoolToU32 {
+                                src_off: leaf.offset + i * src_stride,
+                                dst_off: dst_base + i * dst_stride,
+                                count: comps,
+                                src_stride: 1,
+                                dst_stride: 4,
+                            });
+                        }
+                    }
+                    _ => {
+                        for i in 0..count {
+                            push_ubo_op(
+                                &mut ops,
+                                UboOp::CopyBytes {
+                                    src_off: leaf.offset + i * src_stride,
+                                    dst_off: dst_base + i * dst_stride,
+                                    len: dst_elem,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -3820,11 +4070,31 @@ fn convert_ubo(
                 };
                 for m in 0..count {
                     for col in 0..cols {
-                        for row in 0..rows {
-                            let s =
-                                leaf.offset + m * src_mat_stride + col * src_col + row * src_comp;
-                            let d = dst_base + m * dst_mat_stride + col * dst_col + row * 4;
-                            write_component(&mut dst, d, src, s, scalar);
+                        let s = leaf.offset + m * src_mat_stride + col * src_col;
+                        let d = dst_base + m * dst_mat_stride + col * dst_col;
+                        match scalar {
+                            Scalar::Half => ops.push(UboOp::HalfToFloat {
+                                src_off: s,
+                                dst_off: d,
+                                count: rows,
+                                src_stride: 2,
+                                dst_stride: 4,
+                            }),
+                            Scalar::Bool => ops.push(UboOp::BoolToU32 {
+                                src_off: s,
+                                dst_off: d,
+                                count: rows,
+                                src_stride: 1,
+                                dst_stride: 4,
+                            }),
+                            _ => push_ubo_op(
+                                &mut ops,
+                                UboOp::CopyBytes {
+                                    src_off: s,
+                                    dst_off: d,
+                                    len: rows * 4,
+                                },
+                            ),
                         }
                     }
                 }
@@ -3832,7 +4102,29 @@ fn convert_ubo(
             _ => {}
         }
     }
-    dst
+    UboPlan {
+        binding,
+        block_size: (block.size as usize).max(16),
+        max_src,
+        ops,
+    }
+}
+
+fn compile_ubo_plans(
+    stage: &TranslatedStage,
+    blocks: &HashMap<u32, ReflectedBlock>,
+) -> Vec<UboPlan> {
+    let mut plans = Vec::new();
+    for bb in &stage.buffers {
+        if bb.binding >= 16 {
+            continue;
+        }
+        let Some(block) = blocks.get(&bb.binding) else {
+            continue;
+        };
+        plans.push(compile_ubo_plan_for_block(bb.binding, block, &bb.leaves));
+    }
+    plans
 }
 
 fn f16_to_f32(bits: u16) -> f32 {
@@ -3858,4 +4150,98 @@ fn f16_to_f32(bits: u16) -> f32 {
         sign | (((exp + 112) as u32) << 23) | (mant << 13)
     };
     f32::from_bits(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arm64_metal_vulkan::vk_state::{ReflectedBlock, ReflectedLeaf};
+    use crate::arm64_msl::{Scalar, Ty, UniformLeaf};
+    use std::time::Instant;
+
+    #[test]
+    fn bench_vulkan_hot_path() {
+        // Realistic Unity/Terraria 24-leaf uniform block (matrices + vec4 +
+        // float).
+        let mut leaves = Vec::new();
+        let mut refl_leaves = Vec::new();
+        let mut off = 0usize;
+        for i in 0..4 {
+            let name = format!("_mtl_u.unity_Matrix_{i}");
+            leaves.push(UniformLeaf {
+                glsl_name: name.clone(),
+                offset: off,
+                ty: Ty::Matrix(Scalar::Float, 4, 4),
+                count: 1,
+                array_stride: 0,
+                is_matrix: true,
+            });
+            refl_leaves.push(ReflectedLeaf {
+                name: sanitize_glsl_path(&name),
+                offset: off as u32,
+                array_stride: 0,
+            });
+            off += 64;
+        }
+        for i in 0..12 {
+            let name = format!("_mtl_u.unity_Color_{i}");
+            leaves.push(UniformLeaf {
+                glsl_name: name.clone(),
+                offset: off,
+                ty: Ty::Vector(Scalar::Float, 4),
+                count: 1,
+                array_stride: 0,
+                is_matrix: false,
+            });
+            refl_leaves.push(ReflectedLeaf {
+                name: sanitize_glsl_path(&name),
+                offset: off as u32,
+                array_stride: 0,
+            });
+            off += 16;
+        }
+        for i in 0..8 {
+            let name = format!("_mtl_u.unity_Param_{i}");
+            leaves.push(UniformLeaf {
+                glsl_name: name.clone(),
+                offset: off,
+                ty: Ty::Scalar(Scalar::Float),
+                count: 1,
+                array_stride: 0,
+                is_matrix: false,
+            });
+            refl_leaves.push(ReflectedLeaf {
+                name: sanitize_glsl_path(&name),
+                offset: off as u32,
+                array_stride: 0,
+            });
+            off += 4;
+        }
+        let block = ReflectedBlock {
+            size: off as u32,
+            leaves: refl_leaves,
+        };
+        let plan = compile_ubo_plan_for_block(0, &block, &leaves);
+        assert_eq!(
+            plan.ops.len(),
+            1,
+            "expected 24 contiguous leaves to coalesce into 1 memcpy"
+        );
+        let src = vec![0x3fu8; off];
+        let mut dst = vec![0u8; plan.block_size];
+        let iters = 10_000usize;
+        let t0 = Instant::now();
+        let mut checksum = 0u64;
+        for _ in 0..iters {
+            plan.write_into(&src, &mut dst);
+            checksum = checksum.wrapping_add(std::hint::black_box(dst[0]) as u64);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(dst, src);
+        eprintln!(
+            "[bench] OPTIMIZED UboPlan::write_into x{iters}: {elapsed_ms:.3} ms ({:.3} us/draw, ops={}, checksum={checksum})",
+            elapsed_ms * 1000.0 / iters as f64,
+            plan.ops.len()
+        );
+    }
 }

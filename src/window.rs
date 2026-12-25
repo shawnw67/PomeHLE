@@ -666,7 +666,7 @@ pub struct Window {
     /// drawn straight from the guest drawable texture in the portable GL
     /// context, with no CPU readback).
     #[cfg(target_os = "android")]
-    arm64_direct_present: Option<crate::arm64_metal_gles::DirectPresent>,
+    arm64_direct_present: Option<crate::arm64_metal_vulkan::ahb::DirectPresent>,
     /// When the last blank-frame probe happened while the launch image was
     /// still active, see [Window::swap_window].
     splash_blank_check_time: Option<Instant>,
@@ -2541,7 +2541,7 @@ impl Window {
             return;
         }
         if self.arm64_direct_present.is_none() {
-            match crate::arm64_metal_gles::init_direct_present() {
+            match crate::arm64_metal_vulkan::ahb::init_direct_present() {
                 Ok(state) => self.arm64_direct_present = Some(state),
                 Err(e) => {
                     log!("[arm64-window] direct present init failed: {e}");
@@ -2560,7 +2560,7 @@ impl Window {
             vw as i32,
             vh as i32,
         );
-        crate::arm64_metal_gles::draw_direct_present(
+        crate::arm64_metal_vulkan::ahb::draw_direct_present(
             state,
             texture,
             (draw_w.max(1) as i32, draw_h.max(1) as i32),

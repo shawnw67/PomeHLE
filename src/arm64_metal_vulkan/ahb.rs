@@ -305,3 +305,135 @@ impl AhbSlot {
 
 // Raw handles are only touched on the render thread that owns VkState/GL.
 unsafe impl Send for AhbSlot {}
+
+/// GL objects for the Android zero-copy AHB direct-present path: a tiny
+/// textured-quad program that samples the Vulkan AHB drawable straight onto
+/// the window's default framebuffer.
+pub struct DirectPresent {
+    program: u32,
+    vao: u32,
+    vbo: u32,
+    u_tex: i32,
+    u_flip: i32,
+}
+
+unsafe fn compile_gl_shader(source: &str, kind: u32) -> Result<u32, String> {
+    use PomeHLE_gl_bindings::gles30 as gl;
+    let shader = gl::CreateShader(kind);
+    let c = std::ffi::CString::new(source).map_err(|_| "shader source contains NUL".to_string())?;
+    let ptr = c.as_ptr();
+    gl::ShaderSource(shader, 1, &ptr, std::ptr::null());
+    gl::CompileShader(shader);
+    let mut ok: i32 = 0;
+    gl::GetShaderiv(shader, gl::COMPILE_STATUS, &mut ok);
+    if ok == 0 {
+        let mut len: i32 = 0;
+        gl::GetShaderiv(shader, gl::INFO_LOG_LENGTH, &mut len);
+        let mut buf = vec![0u8; len.max(1) as usize];
+        let mut written = 0i32;
+        gl::GetShaderInfoLog(
+            shader,
+            buf.len() as i32,
+            &mut written,
+            buf.as_mut_ptr() as *mut _,
+        );
+        gl::DeleteShader(shader);
+        return Err(String::from_utf8_lossy(&buf[..written.max(0) as usize]).into_owned());
+    }
+    Ok(shader)
+}
+
+pub fn init_direct_present() -> Result<DirectPresent, String> {
+    use PomeHLE_gl_bindings::gles30 as gl;
+    const VS: &str = "#version 300 es\n\
+layout(location=0) in vec2 a_pos;\n\
+out vec2 v_uv;\n\
+uniform int u_flip;\n\
+void main() {\n\
+  vec2 uv = a_pos * 0.5 + 0.5;\n\
+  v_uv = vec2(uv.x, u_flip != 0 ? 1.0 - uv.y : uv.y);\n\
+  gl_Position = vec4(a_pos, 0.0, 1.0);\n\
+}\n";
+    const FS: &str = "#version 300 es\n\
+precision mediump float;\n\
+uniform sampler2D u_tex;\n\
+in vec2 v_uv;\n\
+out vec4 o_color;\n\
+void main() { o_color = vec4(texture(u_tex, v_uv).rgb, 1.0); }\n";
+    unsafe {
+        let vs = compile_gl_shader(VS, gl::VERTEX_SHADER)?;
+        let fs =
+            compile_gl_shader(FS, gl::FRAGMENT_SHADER).inspect_err(|_| gl::DeleteShader(vs))?;
+        let program = gl::CreateProgram();
+        gl::AttachShader(program, vs);
+        gl::AttachShader(program, fs);
+        gl::LinkProgram(program);
+        gl::DeleteShader(vs);
+        gl::DeleteShader(fs);
+        let mut ok: i32 = 0;
+        gl::GetProgramiv(program, gl::LINK_STATUS, &mut ok);
+        if ok == 0 {
+            gl::DeleteProgram(program);
+            return Err("direct present program link failed".into());
+        }
+        let (mut vao, mut vbo) = (0u32, 0u32);
+        gl::GenVertexArrays(1, &mut vao);
+        gl::GenBuffers(1, &mut vbo);
+        gl::BindVertexArray(vao);
+        gl::BindBuffer(gl::ARRAY_BUFFER, vbo);
+        let verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        gl::BufferData(
+            gl::ARRAY_BUFFER,
+            (verts.len() * 4) as _,
+            verts.as_ptr() as *const _,
+            gl::STATIC_DRAW,
+        );
+        gl::EnableVertexAttribArray(0);
+        gl::VertexAttribPointer(0, 2, gl::FLOAT, gl::FALSE, 0, std::ptr::null());
+        gl::BindVertexArray(0);
+        gl::BindBuffer(gl::ARRAY_BUFFER, 0);
+        let u_tex = gl::GetUniformLocation(program, c"u_tex".as_ptr());
+        let u_flip = gl::GetUniformLocation(program, c"u_flip".as_ptr());
+        Ok(DirectPresent {
+            program,
+            vao,
+            vbo,
+            u_tex,
+            u_flip,
+        })
+    }
+}
+
+/// Blit the Vulkan AHB EGLImage texture straight onto the window back buffer.
+pub unsafe fn draw_direct_present(
+    state: &DirectPresent,
+    texture: u32,
+    drawable: (i32, i32),
+    viewport: (i32, i32, i32, i32),
+    flip_y: bool,
+) {
+    use PomeHLE_gl_bindings::gles30 as gl;
+    gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+    gl::Disable(gl::DEPTH_TEST);
+    gl::Disable(gl::STENCIL_TEST);
+    gl::Disable(gl::BLEND);
+    gl::Disable(gl::SCISSOR_TEST);
+    gl::Disable(gl::CULL_FACE);
+    gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
+    gl::Viewport(0, 0, drawable.0, drawable.1);
+    gl::ClearColor(0.0, 0.0, 0.0, 1.0);
+    gl::Clear(gl::COLOR_BUFFER_BIT);
+    gl::Viewport(viewport.0, viewport.1, viewport.2, viewport.3);
+
+    gl::UseProgram(state.program);
+    gl::ActiveTexture(gl::TEXTURE0);
+    gl::BindTexture(gl::TEXTURE_2D, texture);
+    gl::BindSampler(0, 0);
+    gl::Uniform1i(state.u_tex, 0);
+    gl::Uniform1i(state.u_flip, i32::from(flip_y));
+    gl::BindVertexArray(state.vao);
+    gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+    gl::BindVertexArray(0);
+    gl::BindTexture(gl::TEXTURE_2D, 0);
+    gl::UseProgram(0);
+}

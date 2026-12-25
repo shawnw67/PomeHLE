@@ -3266,56 +3266,6 @@ mod portable_dispatch {
         }
     }
 
-    impl MetalBackend for crate::arm64_metal_gles::HostMetal {
-        fn resolve_class(&mut self, name: &str) -> Option<u64> {
-            crate::arm64_metal_gles::HostMetal::resolve_class(self, name)
-        }
-        fn create_default_device(&mut self) -> u64 {
-            crate::arm64_metal_gles::HostMetal::create_default_device(self)
-        }
-        fn alloc_host_class(&mut self, class: u64, init: bool) -> Option<u64> {
-            crate::arm64_metal_gles::HostMetal::alloc_host_class(self, class, init)
-        }
-        fn is_host_receiver(&self, receiver: u64) -> bool {
-            crate::arm64_metal_gles::HostMetal::is_host_receiver(self, receiver)
-        }
-        fn system_framework_is_hosted(&self, path: &str) -> bool {
-            crate::arm64_metal_gles::HostMetal::system_framework_is_hosted(self, path)
-        }
-        fn frame_snapshot(&self) -> Option<(usize, usize, Vec<u8>)> {
-            crate::arm64_metal_gles::HostMetal::frame_snapshot(self)
-        }
-        fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
-            crate::arm64_metal_gles::HostMetal::frame_snapshot_ref(self)
-        }
-        fn set_direct_present(&mut self, on: bool) {
-            crate::arm64_metal_gles::HostMetal::set_direct_present(self, on)
-        }
-        fn frame_texture(&self) -> Option<(usize, usize, u32)> {
-            crate::arm64_metal_gles::HostMetal::frame_texture(self)
-        }
-        unsafe fn try_dispatch(
-            &mut self,
-            objc: &mut Objc64Runtime,
-            mem: &mut Mem64,
-            receiver: u64,
-            selector: &str,
-            args: &[u64],
-            vectors: &[[u64; 2]; 8],
-            stack_sp: u64,
-        ) -> Option<Result<MetalReply, String>> {
-            crate::arm64_metal_gles::HostMetal::try_dispatch(
-                self, objc, mem, receiver, selector, args, vectors, stack_sp,
-            )
-        }
-        fn take_present(&mut self) -> Option<(usize, usize, Vec<u8>)> {
-            crate::arm64_metal_gles::HostMetal::take_present(self)
-        }
-        fn take_completed_blocks(&mut self) -> Vec<u64> {
-            crate::arm64_metal_gles::HostMetal::take_completed_blocks(self)
-        }
-    }
-
     impl MetalBackend for crate::arm64_metal_vulkan::HostMetal {
         fn resolve_class(&mut self, name: &str) -> Option<u64> {
             crate::arm64_metal_vulkan::HostMetal::resolve_class(self, name)
@@ -3382,12 +3332,13 @@ mod portable_dispatch {
             .to_ascii_lowercase()
             .as_str()
         {
-            "gles" | "gl" | "1" => "gles",
             "vulkan" | "vk" => "vulkan",
-            "metal" | "native" => "metal",
+            "metal" | "native" if cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
+                "metal"
+            }
             _ => {
                 if cfg!(target_os = "android") {
-                    "gles"
+                    "vulkan"
                 } else {
                     "metal"
                 }
@@ -3406,19 +3357,16 @@ mod portable_dispatch {
             let (backend, kind): (Box<dyn MetalBackend>, &'static str) = match choice {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 "metal" => (Box::new(super::imp::HostMetal::new()), "native-metal"),
-                "vulkan" => match crate::arm64_metal_vulkan::HostMetal::try_new() {
+                _ => match crate::arm64_metal_vulkan::HostMetal::try_new() {
                     Ok(b) => (Box::new(b), "vulkan"),
                     Err(e) => {
-                        log!(
-                            "[arm64-metal] Vulkan backend unavailable ({e}); falling back to GLES"
-                        );
+                        log!("[arm64-metal] Vulkan init failed ({e}); Vulkan backend disabled");
                         (
-                            Box::new(crate::arm64_metal_gles::HostMetal::new()),
-                            "gles-fallback",
+                            Box::new(crate::arm64_metal_vulkan::HostMetal::new_disabled()),
+                            "vulkan-disabled",
                         )
                     }
                 },
-                _ => (Box::new(crate::arm64_metal_gles::HostMetal::new()), "gles"),
             };
             log!("[arm64-metal] backend selected: {kind}");
             Self { backend, kind }
@@ -3483,10 +3431,10 @@ mod portable_dispatch {
         }
     }
 
-    /// True when any portable (non-native-Metal) backend is selected, so the
-    /// window must load a GL context for direct present / shim glue.
+    /// True when the portable Vulkan backend is selected, so the window loads
+    /// the GLES3 context used for AHB direct presentation on Android.
     pub fn portable_selected() -> bool {
-        matches!(backend_choice(), "gles" | "vulkan")
+        backend_choice() == "vulkan"
     }
 
     #[cfg(target_os = "android")]

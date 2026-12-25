@@ -456,6 +456,18 @@ impl Mem64 {
         Some(out)
     }
 
+    /// Zero-copy direct slice into 1:1 native guest memory (returns `None` if
+    /// not in native mode or out of bounds).
+    pub fn native_slice(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        if !self.native || !self.native_contains(addr, len) {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
+    }
+
     /// Copy `len` bytes out of guest memory. Each guest page is looked up once
     /// instead of once per byte: the ARM64 interpreter executes every load and
     /// store through this map, so per-byte tree lookups made normal emulation

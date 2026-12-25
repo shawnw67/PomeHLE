@@ -71,6 +71,7 @@ pub struct PipelineKey {
     alpha_op: u32,
 }
 
+#[derive(Clone, Copy, Default)]
 pub struct StageTexture {
     pub image_binding: u32,
     pub sampler_binding: u32,
@@ -88,14 +89,14 @@ pub struct DrawCall<'a> {
     pub depth_state: Option<&'a DepthDesc>,
     pub front_stencil: Option<&'a StencilDesc>,
     pub back_stencil: Option<&'a StencilDesc>,
-    pub vertex_data: &'a [u8],
-    pub vertex_slices: &'a [(u32, u64, u32)],
-    pub ubos: Vec<(u32, Vec<u8>)>,
-    pub textures: Vec<StageTexture>,
-    pub index_data: &'a [u8],
+    pub vertex_binds: &'a [(u32, vk::Buffer, u64)],
+    pub ubo_binds: &'a [(u32, vk::Buffer, u64, u64)],
+    pub textures: &'a [StageTexture],
+    pub index_bind: Option<(vk::Buffer, u64)>,
     pub index32: bool,
     pub index_count: u32,
     pub instance_count: u32,
+    pub vertex_offset: i32,
     pub base_instance: u32,
     pub primitive: u32,
 }
@@ -143,9 +144,9 @@ struct FrameSlot {
 
 const FRAME_SLOTS: usize = 2;
 
-struct DynAlloc {
-    buffer: vk::Buffer,
-    offset: u64,
+pub struct DynAlloc {
+    pub buffer: vk::Buffer,
+    pub offset: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2610,10 +2611,7 @@ impl VkState {
         self.wait_slot(cur)?;
         let slot = &mut self.frame_slots[cur];
         self.device
-            .reset_command_pool(
-                slot.command_pool,
-                vk::CommandPoolResetFlags::RELEASE_RESOURCES,
-            )
+            .reset_command_pool(slot.command_pool, vk::CommandPoolResetFlags::empty())
             .map_err(|e| format!("vkResetCommandPool failed: {e:?}"))?;
         self.device
             .reset_descriptor_pool(slot.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
@@ -2695,8 +2693,16 @@ impl VkState {
         }
     }
 
-    unsafe fn alloc_dyn(&mut self, bytes: &[u8], align: u64) -> Result<DynAlloc, String> {
-        let needed = bytes.len() as u64;
+    pub fn ubo_align(&self) -> u64 {
+        self.ubo_align.max(16)
+    }
+
+    pub unsafe fn alloc_dyn_mut(
+        &mut self,
+        len: usize,
+        align: u64,
+    ) -> Result<(vk::Buffer, u64, &mut [u8]), String> {
+        let needed = len as u64;
         let align = align.max(1);
         let cur = self.cur_slot;
         let cur_size = self.frame_slots[cur].dyn_buf.size;
@@ -2711,20 +2717,20 @@ impl VkState {
             offset = 0;
         }
         let slot = &mut self.frame_slots[cur];
-        if !bytes.is_empty() {
-            ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                slot.dyn_buf.ptr.add(offset as usize),
-                bytes.len(),
-            );
-            self.stat_dyn_bytes
-                .set(self.stat_dyn_bytes.get() + bytes.len() as u64);
-        }
         slot.dyn_offset = offset + needed;
-        Ok(DynAlloc {
-            buffer: slot.dyn_buf.buffer,
-            offset,
-        })
+        if len > 0 {
+            self.stat_dyn_bytes.set(self.stat_dyn_bytes.get() + needed);
+        }
+        let slice = std::slice::from_raw_parts_mut(slot.dyn_buf.ptr.add(offset as usize), len);
+        Ok((slot.dyn_buf.buffer, offset, slice))
+    }
+
+    pub unsafe fn alloc_dyn(&mut self, bytes: &[u8], align: u64) -> Result<DynAlloc, String> {
+        let (buffer, offset, dst) = self.alloc_dyn_mut(bytes.len(), align)?;
+        if !bytes.is_empty() {
+            dst.copy_from_slice(bytes);
+        }
+        Ok(DynAlloc { buffer, offset })
     }
 
     pub fn record_draw(&mut self, call: DrawCall<'_>) -> Result<(), String> {
@@ -2860,24 +2866,7 @@ impl VkState {
                 p
             };
 
-            // Allocate per-draw dynamic data first (may grow the buffer).
-            let vb_alloc = if !call.vertex_data.is_empty() {
-                Some(self.alloc_dyn(call.vertex_data, 4)?)
-            } else {
-                None
-            };
-            let idx_alloc = if !call.index_data.is_empty() {
-                Some(self.alloc_dyn(call.index_data, 4)?)
-            } else {
-                None
-            };
-            let mut ubo_allocs = Vec::with_capacity(call.ubos.len());
-            for (binding, data) in &call.ubos {
-                let alloc = self.alloc_dyn(data, self.ubo_align.max(16))?;
-                ubo_allocs.push((*binding, alloc, data.len() as u64));
-            }
-
-            // Descriptor set update.
+            // Descriptor set update using zero-allocation stack arrays.
             self.stat_desc_allocs.set(self.stat_desc_allocs.get() + 1);
             let desc_pool = self.frame_slots[self.cur_slot].descriptor_pool;
             let set = self
@@ -2889,85 +2878,89 @@ impl VkState {
                     ..Default::default()
                 })
                 .map_err(|e| format!("vkAllocateDescriptorSets failed: {e:?}"))?[0];
-            let mut buffer_infos: Vec<(u32, vk::DescriptorBufferInfo)> = Vec::new();
-            for (binding, alloc, size) in &ubo_allocs {
-                buffer_infos.push((
-                    *binding,
-                    vk::DescriptorBufferInfo {
-                        buffer: alloc.buffer,
-                        offset: alloc.offset,
-                        range: *size,
-                    },
-                ));
-            }
-            let mut image_infos: Vec<(u32, vk::DescriptorImageInfo)> = Vec::new();
-            let mut sampler_infos: Vec<(u32, vk::DescriptorImageInfo)> = Vec::new();
-            let mut seen_images = std::collections::HashSet::new();
-            let mut seen_samplers = std::collections::HashSet::new();
-            for tex in &call.textures {
-                if seen_images.insert(tex.image_binding) {
-                    image_infos.push((
-                        tex.image_binding,
-                        vk::DescriptorImageInfo {
-                            sampler: vk::Sampler::null(),
-                            image_view: vk::ImageView::from_raw(tex.view),
-                            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        },
-                    ));
+
+            let mut buf_infos = [vk::DescriptorBufferInfo::default(); 32];
+            let mut img_infos = [vk::DescriptorImageInfo::default(); 32];
+            let mut smp_infos = [vk::DescriptorImageInfo::default(); 32];
+            let mut writes = [vk::WriteDescriptorSet::default(); 96];
+            let mut n_buf = 0usize;
+            let mut n_img = 0usize;
+            let mut n_smp = 0usize;
+            let mut n_writes = 0usize;
+
+            for &(binding, buffer, offset, size) in call.ubo_binds {
+                if n_buf >= buf_infos.len() {
+                    break;
                 }
-                if seen_samplers.insert(tex.sampler_binding) {
-                    sampler_infos.push((
-                        tex.sampler_binding,
-                        vk::DescriptorImageInfo {
-                            sampler: vk::Sampler::from_raw(tex.sampler),
-                            image_view: vk::ImageView::null(),
-                            image_layout: vk::ImageLayout::UNDEFINED,
-                        },
-                    ));
-                }
-            }
-            let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
-            for (binding, info) in &buffer_infos {
-                writes.push(vk::WriteDescriptorSet {
+                buf_infos[n_buf] = vk::DescriptorBufferInfo {
+                    buffer,
+                    offset,
+                    range: size,
+                };
+                writes[n_writes] = vk::WriteDescriptorSet {
                     dst_set: set,
-                    dst_binding: *binding,
+                    dst_binding: binding,
                     dst_array_element: 0,
                     descriptor_count: 1,
                     descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
                     p_image_info: ptr::null(),
-                    p_buffer_info: info as *const _,
+                    p_buffer_info: &buf_infos[n_buf] as *const _,
                     p_texel_buffer_view: ptr::null(),
                     ..Default::default()
-                });
+                };
+                n_buf += 1;
+                n_writes += 1;
             }
-            for (binding, info) in &image_infos {
-                writes.push(vk::WriteDescriptorSet {
-                    dst_set: set,
-                    dst_binding: *binding,
-                    dst_array_element: 0,
-                    descriptor_count: 1,
-                    descriptor_type: vk::DescriptorType::SAMPLED_IMAGE,
-                    p_image_info: info as *const _,
-                    p_buffer_info: ptr::null(),
-                    p_texel_buffer_view: ptr::null(),
-                    ..Default::default()
-                });
+            let mut seen_images = 0u128;
+            let mut seen_samplers = 0u128;
+            for tex in call.textures {
+                let ibit = 1u128.checked_shl(tex.image_binding).unwrap_or(0);
+                if ibit != 0 && (seen_images & ibit) == 0 && n_img < img_infos.len() {
+                    seen_images |= ibit;
+                    img_infos[n_img] = vk::DescriptorImageInfo {
+                        sampler: vk::Sampler::null(),
+                        image_view: vk::ImageView::from_raw(tex.view),
+                        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    };
+                    writes[n_writes] = vk::WriteDescriptorSet {
+                        dst_set: set,
+                        dst_binding: tex.image_binding,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: vk::DescriptorType::SAMPLED_IMAGE,
+                        p_image_info: &img_infos[n_img] as *const _,
+                        p_buffer_info: ptr::null(),
+                        p_texel_buffer_view: ptr::null(),
+                        ..Default::default()
+                    };
+                    n_img += 1;
+                    n_writes += 1;
+                }
+                let sbit = 1u128.checked_shl(tex.sampler_binding).unwrap_or(0);
+                if sbit != 0 && (seen_samplers & sbit) == 0 && n_smp < smp_infos.len() {
+                    seen_samplers |= sbit;
+                    smp_infos[n_smp] = vk::DescriptorImageInfo {
+                        sampler: vk::Sampler::from_raw(tex.sampler),
+                        image_view: vk::ImageView::null(),
+                        image_layout: vk::ImageLayout::UNDEFINED,
+                    };
+                    writes[n_writes] = vk::WriteDescriptorSet {
+                        dst_set: set,
+                        dst_binding: tex.sampler_binding,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: vk::DescriptorType::SAMPLER,
+                        p_image_info: &smp_infos[n_smp] as *const _,
+                        p_buffer_info: ptr::null(),
+                        p_texel_buffer_view: ptr::null(),
+                        ..Default::default()
+                    };
+                    n_smp += 1;
+                    n_writes += 1;
+                }
             }
-            for (binding, info) in &sampler_infos {
-                writes.push(vk::WriteDescriptorSet {
-                    dst_set: set,
-                    dst_binding: *binding,
-                    dst_array_element: 0,
-                    descriptor_count: 1,
-                    descriptor_type: vk::DescriptorType::SAMPLER,
-                    p_image_info: info as *const _,
-                    p_buffer_info: ptr::null(),
-                    p_texel_buffer_view: ptr::null(),
-                    ..Default::default()
-                });
-            }
-            if !writes.is_empty() {
-                self.device.update_descriptor_sets(&writes, &[]);
+            if n_writes > 0 {
+                self.device.update_descriptor_sets(&writes[..n_writes], &[]);
             }
 
             // Record commands.
@@ -3002,31 +2995,24 @@ impl VkState {
                 depth_bias_clamp,
                 enc.depth_bias[1],
             );
-            if let Some(alloc) = &vb_alloc {
-                for &(buffer_index, slice_base, _stride) in call.vertex_slices {
-                    let offset = alloc.offset + slice_base;
-                    self.device.cmd_bind_vertex_buffers(
-                        cmd,
-                        buffer_index,
-                        &[alloc.buffer],
-                        &[offset],
-                    );
-                }
+            for &(buffer_index, buffer, offset) in call.vertex_binds {
+                self.device
+                    .cmd_bind_vertex_buffers(cmd, buffer_index, &[buffer], &[offset]);
             }
-            if let Some(alloc) = &idx_alloc {
+            if let Some((buffer, offset)) = call.index_bind {
                 let index_type = if call.index32 {
                     vk::IndexType::UINT32
                 } else {
                     vk::IndexType::UINT16
                 };
                 self.device
-                    .cmd_bind_index_buffer(cmd, alloc.buffer, alloc.offset, index_type);
+                    .cmd_bind_index_buffer(cmd, buffer, offset, index_type);
                 self.device.cmd_draw_indexed(
                     cmd,
                     call.index_count,
                     call.instance_count.max(1),
                     0,
-                    0,
+                    call.vertex_offset,
                     call.base_instance,
                 );
             }

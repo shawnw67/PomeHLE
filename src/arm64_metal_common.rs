@@ -51,7 +51,7 @@ impl TexDesc {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DepthDesc {
     pub(crate) compare: u32,
     pub(crate) write: bool,
@@ -59,7 +59,7 @@ pub(crate) struct DepthDesc {
     pub(crate) back_stencil: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct StencilDesc {
     pub(crate) stencil_compare: u32,
     pub(crate) depth_stencil_pass: u32,

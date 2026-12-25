@@ -35,8 +35,6 @@ mod android_media;
 mod arch;
 mod arm64_metal;
 mod arm64_metal_common;
-#[cfg(any(target_os = "macos", target_os = "android"))]
-mod arm64_metal_gles;
 #[cfg(any(
     target_os = "android",
     all(target_os = "macos", target_arch = "aarch64")
