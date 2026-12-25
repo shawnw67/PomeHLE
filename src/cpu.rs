@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn test_unimplemented_asimd_fallback() {
         // 1. vqdmlal.s16 q4, d0, d17 (0xf2908921) followed by
-        //    vaddhn.i32 d0, q4, q4   (0xf2980408) — exact N.O.V.A. 3 sequence.
+        //    vaddhn.i32 d0, q4, q4 (0xf2980408) — exact N.O.V.A. 3 sequence.
         let mut ctx = CpuContext::default();
         // d0 = [1000i16, -2000i16, -32768i16, 100i16]
         let d0: u64 = (1000i16 as u16 as u64)

@@ -35,10 +35,18 @@ mod android_media;
 mod arch;
 mod arm64_fiber;
 mod arm64_metal;
+mod arm64_metal_common;
 #[cfg(any(target_os = "macos", target_os = "android"))]
 mod arm64_metal_gles;
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod arm64_metal_vulkan;
 mod arm64_msl;
+mod arm64_native;
 mod arm64_session;
+mod arm64_sqlite;
 mod arm64_unwind;
 #[cfg(any(target_os = "macos", target_os = "android"))]
 mod arm64_window;
@@ -169,12 +177,12 @@ Special options:
         Print basic information about the app bundle without running the app.
 ";
 
-/// Whether the app bundle's main executable is a 64-bit ARM Mach-O image
-/// with no 32-bit ARM slice. Used on Android to route ARM64-only apps to the
-/// experimental ARM64 backend while leaving the default 32-bit path untouched.
-#[cfg(target_os = "android")]
-fn bundle_is_arm64_only(bundle_path: &std::path::Path) -> bool {
-    const CPU_TYPE_ARM: u32 = 12;
+/// Whether the app bundle's main executable contains a 64-bit ARM (`arm64`)
+/// Mach-O slice. Used to route both 64-bit-only and dual-architecture
+/// (32-bit + 64-bit fat) apps to the ARM64 backend by default, while pure
+/// 32-bit apps continue using the 32-bit emulator.
+#[cfg(any(target_os = "android", target_os = "macos"))]
+fn bundle_has_arm64(bundle_path: &std::path::Path) -> bool {
     const CPU_TYPE_ARM64: u32 = 0x0100_000c;
     fn cpu_types(bytes: &[u8]) -> Vec<u32> {
         let le = |data: &[u8]| u32::from_le_bytes(data.try_into().unwrap());
@@ -239,7 +247,7 @@ fn bundle_is_arm64_only(bundle_path: &std::path::Path) -> bool {
         return false;
     };
     let cpus = cpu_types(&bytes);
-    cpus.contains(&CPU_TYPE_ARM64) && !cpus.contains(&CPU_TYPE_ARM)
+    cpus.contains(&CPU_TYPE_ARM64)
 }
 
 pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
@@ -284,6 +292,36 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
             return Ok(());
         } else if arg == "--info" {
             just_info = true;
+        } else if let Some(backend) = arg.strip_prefix("--arm64-metal-backend=") {
+            // Android's launcher passes this as an argv option because the
+            // app process cannot be given environment variables by adb.
+            std::env::set_var("POMEHLE_ARM64_METAL_BACKEND", backend);
+        } else if arg == "--arm64-vk-profile" {
+            std::env::set_var("POMEHLE_ARM64_VK_PROFILE", "1");
+        } else if arg == "--arm64-tick-profile" {
+            std::env::set_var("POMEHLE_ARM64_TICK_PROFILE", "1");
+        } else if arg == "--arm64-native" {
+            std::env::set_var("POMEHLE_ARM64_NATIVE", "1");
+        } else if arg == "--prefer-32bit" {
+            std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "0");
+        } else if arg == "--arm64-hle-profile" {
+            std::env::set_var("POMEHLE_ARM64_HLE_PROFILE", "1");
+        } else if arg == "--arm64-metal-trace" {
+            std::env::set_var("POMEHLE_ARM64_METAL_TRACE", "1");
+        } else if arg == "--arm64-metal-draw-trace" {
+            std::env::set_var("POMEHLE_ARM64_METAL_DRAW_TRACE", "1");
+        } else if arg == "--arm64-metal-frames" {
+            std::env::set_var("POMEHLE_ARM64_METAL_FRAMES", "1");
+        } else if arg == "--arm64-gles-tgt-trace" {
+            std::env::set_var("POMEHLE_ARM64_GLES_TGT_TRACE", "1");
+        } else if arg == "--arm64-gles-dump-shaders" {
+            std::env::set_var("POMEHLE_ARM64_GLES_DUMP_SHADERS", "1");
+        } else if let Some(spec) = arg.strip_prefix("--arm64-il2cpp-probe=") {
+            std::env::set_var("POMEHLE_ARM64_IL2CPP_PROBE", spec);
+        } else if let Some(spec) = arg.strip_prefix("--arm64-auto-touch=") {
+            std::env::set_var("POMEHLE_ARM64_AUTO_TOUCH", spec);
+        } else if let Some(spec) = arg.strip_prefix("--arm64-il2cpp-class-filter=") {
+            std::env::set_var("POMEHLE_ARM64_IL2CPP_CLASS_FILTER", spec);
         // Parse an option and store a backup in option_args so that we can
         // reapply them after file options are loaded. This ensures that
         // command line options take precedence over file options.
@@ -398,15 +436,8 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     );
     echo!();
 
-    #[cfg(target_os = "macos")]
-    if arm64_session::Arm64Session::experimental_enabled()
-        && std::env::var("POMEHLE_ARM64_WINDOW").ok().as_deref() == Some("1")
-    {
-        return arm64_window::run(&bundle_path, &mut options);
-    }
-
-    #[cfg(target_os = "android")]
-    if arm64_session::Arm64Session::experimental_enabled() && bundle_is_arm64_only(&bundle_path) {
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    if arm64_session::Arm64Session::experimental_enabled() && bundle_has_arm64(&bundle_path) {
         return arm64_window::run(&bundle_path, &mut options);
     }
 

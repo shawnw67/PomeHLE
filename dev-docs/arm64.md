@@ -3160,3 +3160,270 @@ ARMv6 HoldEm 因本地仅有不完整临时包无法有效复测；deep-on 未�
 - 遗留：`arm64_metal_gles.rs` 中为本轮调查加的 `POMEHLE_ARM64_MTL_CAPDRAW`/
   `VERTDUMP_QUADS2`/`TEXDUMP2`/prim+blend 摘要探针保留（均受环境变量门控，默认不生效）。
   本轮复查时华为无线 ADB（192.168.1.38:5555）不在局域网，未能再抓白天真机截图。
+
+## 28. 2026-12-22 ARM64 Vulkan 渲染后端（`POMEHLE_ARM64_METAL_BACKEND=vulkan`）
+
+- 目标与边界：仅作用于 ARM64 实验路径（32 位 ARM 零改动）；保留 macOS 原生 `metal`
+  与可移植 `gles` 后端，默认值不变（Android 仍默认 `gles`，macOS 仍默认 `metal`）；
+  `POMEHLE_ARM64_METAL_BACKEND=vulkan|gles|metal` 或命令行
+  `--arm64-metal-backend=vulkan` 可切换；Vulkan 初始化失败时记录日志并回退 `gles-fallback`。
+  不按游戏名或 Bundle ID 加渲染特判。
+- 代码结构与接口：
+  - `src/arm64_metal.rs`：新增内部 `MetalBackend` trait 与统一 `HostMetal` 分发，
+    `portable_dispatch` 同时覆盖 Android 与 macOS aarch64；`portable_backend_selected()`
+    在 macOS 上按 `gles|vulkan` 为真（窗口需要创建 GL 上下文做呈现），Android 恒为真
+    （GL 上下文同时服务 GLES 后端和 Vulkan 的 CPU 回读呈现）。
+  - `src/arm64_metal_vulkan.rs` + `src/arm64_metal_vulkan/vk_state.rs`：纯 Rust 动态加载
+    Vulkan（`ash 0.38` 的 `loaded` 特性：macOS 走 MoltenVK `libvulkan.dylib`，Android 走
+    系统 `libvulkan.so`），不新增 C++ 工具链依赖；`naga 31`（`glsl-in` + `spv-out`）
+    在进程内把 GLSL 450 编译为 SPIR-V。
+  - `src/arm64_msl.rs`：新增 `Dialect::Vulkan450`，输出 `#version 450` 的 GLSL；
+    `src/lib.rs`：模块注册与 `--arm64-metal-backend=` 参数处理。
+  - Android 测试入口：`LauncherActivity` 识别 `org.pomehle.android.ARM64_BACKEND` 的
+    intent extra（`--es org.pomehle.android.ARM64_BACKEND vulkan`），把它作为
+    `--arm64-metal-backend=vulkan` 追加到 `MainActivity.EXTRA_ARGS`，解决 adb 无法给
+    `:game` 进程注入环境变量的问题（`Os.setenv` 在 `:game` 中调用也未被 Rust 读到）。
+- 方案决策：
+  1. **Shader 链路**：`arm64_msl.rs` 生成 GLSL 450，再交给 `naga` 输出 SPIR-V，运行时
+     不依赖 `shaderc`/glslang；固定 `set=0` 绑定布局：vertex UBO 0..15、fragment UBO
+     16..31、vertex 采样图 32..47、fragment 采样图 48..63、vertex sampler 64..79、
+     fragment sampler 80..95。Metal 的 `[[texture(N)]]`/`[[sampler(N)]]` 合并的
+     `texture2D` 拆成独立的 sampled image + sampler，按阶段映射到上述绑定。
+     保持 Metal 深度 `[0,1]` 与 Y-up NDC，用负高度 viewport 在光栅化阶段完成 Y 翻转；
+     UBO 转换按 std140 对齐（含 `half`/`mat2` 列步长 16）。
+  2. **呈现链路**：第一版采用离屏 `VkImage` 渲染后在 commit 时回读 RGBA8 到
+     `latest_frame`，复用现有 `present_arm64_frame` 路径（macOS GL 纹理上传、Android
+     GLES direct-present 纹理通道）；`direct_present`/`frame_texture()` 暂未返回
+     Vulkan 图像，零回读的 `AHardwareBuffer`/swapchain 合成留待后续优化。
+  3. **`steelbrain/metal2vulkan` 评估**：浅克隆 `/tmp/metal2vulkan` 后确认它消费 Metal
+     AIR/metallib bitcode 并提供 Metal API on Vulkan runtime，**没有 MSL 文本前端**
+     （`RenderPipelineState` 需要 AIR `Function`，不支持 `newLibraryWithSource:`）。
+     PomeHLE 的 Unity 游戏在运行时给出 MSL 文本，Android 上也没有 Metal 编译器生成
+     AIR；此外它要求 Vulkan 1.3 + `bufferDeviceAddress`/`shaderInt64`，许可证
+     GPL-2.0-or-later OR LGPL-3.0-or-later 与本项目 MPL-2.0 链接分发存在合规冲突。
+     因此只把它作为 Metal→Vulkan 语义参考，不引入为依赖。
+- Metal 对象模型与命令编码覆盖（`src/arm64_metal_vulkan.rs`）：
+  Buffer（含 guest 内存影子/同步）、Texture（2D/Cube/sRGB/Depth/压缩格式映射，
+  `replaceRegion:` 上传）、Sampler、RenderPipelineState（SPIR-V 编译与管线缓存字典）、
+  DepthStencilState、RenderCommandEncoder（viewport/scissor/cull/blend/vertex/index/draw、
+  批量纹理/采样器绑定）、BlitCommandEncoder（`copyFromBuffer`→Texture 的整/分区拷贝；
+  `copyFromTexture` 目前仅记录日志，`generateMipmaps` 为 no-op）。
+  每次 commit 用 `queue_submit` + `queue_wait_idle` 同步；描述符池与动态 UBO 偏移按帧
+  重置。
+- 本轮定位并修复的问题：
+  1. **A8 蒙版纹理显示为白色块**：`MTLPixelFormatA8Unorm` 原映射到 `R8_UNORM` +
+     view swizzle `{ZERO,ZERO,ZERO,R}`，MoltenVK 对 swizzle 未按预期生效导致 alpha=1；
+     改为 `R8G8B8A8_UNORM` + identity swizzle，上传时把 A8 源字节展开为 `[0,0,0,a]`
+     RGBA8（与 GLES 后端语义一致，代价是 4 倍显存）。
+  2. **标题/字模白屏与 `_MainPalTex` 丢失（核心根因）**：Unity 大量调用
+     `setFragmentTextures:withRange:`（一次运行约 264,251 次），参数是 guest 内存里
+     的 C 数组 `id<MTLTexture> *`，原实现按 `Obj::ObjectArray` 查表永远 miss，导致
+     批量绑定的纹理全落到 1×1 白色 dummy；改为 `mem.read_bytes(a0, count * 8)` 解析
+     u64 对象数组后解决。`setVertexTextures:withRange:`、
+     `setVertexSamplerStates:withRange:`、`setFragmentSamplerStates:withRange:` 同类
+     修复。
+  3. `convert_ubo` 的 `mat2` std140 列步长由 8 改为 16；忽略
+     `setAlphaToCoverageEnabled:`、`setPixelFormat:`/`pixelFormat` 等无害 selector
+     日志噪音。
+- macOS（Apple M4，MoltenVK + Khronos Validation Layers）验证：
+  - 启动命令（在仓库根目录）：
+    `VK_LAYER_PATH=/tmp/vk_layers POMEHLE_ARM64_DEEP_FOUNDATION=0
+    POMEHLE_ARM64_EXPERIMENTAL=1 POMEHLE_ARM64_WINDOW=1
+    POMEHLE_ARM64_METAL_BACKEND=vulkan POMEHLE_ARM64_DOCUMENTS=/tmp/terraria_local_docs
+    POMEHLE_ARM64_APP_BUNDLE=/tmp/terraria_arm64_app/Payload/Terraria.app
+    target/release/PomeHLE /tmp/terraria_arm64_app/Payload/Terraria.app`
+    （`/tmp/vk_layers/VkLayer_khronos_validation.json` 需指向
+    `/opt/homebrew/lib/libVkLayer_khronos_validation.dylib` 绝对路径；相对路径会
+    `ERROR_LAYER_NOT_PRESENT`）。
+  - 日志确认 `[metal-vulkan] loaded Vulkan from /opt/homebrew/lib/libvulkan.dylib`、
+    `[metal-vulkan] initialized: Apple M4 (MoltenVK) validation=true`、
+    `[arm64-metal] backend selected: vulkan`，Validation **0 ERROR**（仅 3 条
+    ASTC 解压降级 WARNING 为 guest 日志）。
+  - 画面：标题（logo/天空/树/菜单/版本号）、选角（Hero）、选世界（两张世界卡片）、
+    世界加载（`Settling liquids 41%`）与实际游戏内（地表/树/云/天空/角色/热键栏/
+    红心魔力星/触控摇杆按钮）均正确渲染。截图归档：
+    `dev-docs/arm64-evidence/arm64-s28-vulkan-title.png`、
+    `arm64-s28-vulkan-player.png`、`arm64-s28-vulkan-world-select.png`、
+    `arm64-s28-vulkan-ingame.png`、`arm64-s28-vulkan-title-night.png`；GLES 同时段
+    对照 `arm64-s28-gles-title-night.png`。
+  - 性能对照（同一存档、`scale=1`，标题画面 5 s 窗口均值）：
+    | 后端 | FPS | 每帧 tick | 每帧 present |
+    | --- | --- | --- | --- |
+    | macOS GLES | 59.8 | 9.8 ms | 1.8 ms |
+    | macOS Vulkan (MoltenVK) | 58.9 | 11.1 ms | 2.1 ms |
+    Vulkan 略慢约 1 fps，主要来自每帧 CPU 回读与 `vkQueueWaitIdle`。
+- Android 状态：已用 `POMEHLE_BRANDING=arm64fx` 构建独立测试包
+  `PomeHLE_arm64fx_vulkan_Android_AArch64.apk`（78,395,977 B，SHA-256
+  `2dc23c8130c28b3bb2289fdf617a180a3332aa9de11130119f9127d67a8d1138`，包名
+  `org.pomehle.android.arm64fx`，debug signing）。手机恢复局域网后已真机验收：
+  `adb install -r` 成功，以
+  `am start -a org.pomehle.android.action.PLAY -n
+  org.pomehle.android.arm64fx/org.pomehle.android.LauncherActivity --es
+  org.pomehle.android.APP_PATH <Terraria.app> --es org.pomehle.android.BUNDLE_ID
+  com.505games.terraria --es org.pomehle.android.APP_NAME Terraria --es
+  org.pomehle.android.ARM64_BACKEND vulkan` 启动。
+  - 日志确认 `[metal-vulkan] initialized: Maleoon 920A (Vulkan) validation=false`、
+    `[arm64-metal] backend selected: vulkan`，guest 输出 `Initializing Metal device
+    caps: PomeHLE Vulkan`；无 `Vk* failed`、`record_draw failed` 或 panic。
+  - 画面：直接续玩上次世界（夜晚、死亡界面），地形/树木/墓地/背景/HUD/触控摇杆与按钮、
+    死亡提示 `Hero's journey was ended by Zombie.` 均正确渲染，scale=4.125 清晰；
+    截图 `dev-docs/arm64-evidence/arm64-s28-huawei-vulkan-ingame.png`。进程稳定存活。
+  - 性能：世界/死亡画面约 **10.8 fps**（每 5 s 均值，tick 83 ms、present 4 ms，
+    `dumpsys meminfo` TOTAL RSS 1.73 GB），明显低于 §27 GLES 同机世界 21–23 fps；
+    主要瓶颈是每帧全屏 RGBA（1980×1320）CPU 回读 + GL 上传 + 每次 commit
+    `vkQueueWaitIdle`，需后续优化。冷启动标题未单独计时（启动后直接进入上次世界）。
+  - Android 默认后端仍保持 `gles`，仅显式选择时走 Vulkan。
+- 已知限制/后续：`read_texture_region` 对 A8 仍按 RGBA8 原始字节读取（未做反向转换）；
+  A8 展开带来约 4 倍显存占用；无直接呈现（`direct_present` 未返回 Vulkan 图像，
+  仍走 CPU 回读 + GL 上传），Android 端尚未接 `AHardwareBuffer`/EGLImage；
+  每帧 `vkQueueWaitIdle`、管线缓存/多帧 fence 复用待优化；`copyFromTexture` 与
+  mipmap 生成未实现；macOS/Android 的 GLES vs Vulkan 世界内逐项性能对照、暂停菜单/
+  切后台恢复/设置界面/地下光照验证待补；未提交、未推送。
+
+## 29. 2026-12-22 Vulkan 后端性能优化（AHB 直呈 / 帧环复用 / 纹理引用清理）与清洁版真机验收
+
+- 目标与边界不变：32 位 ARM 零改动；macOS 默认 `metal`、Android 默认 `gles`；
+  `POMEHLE_ARM64_METAL_BACKEND=vulkan` 显式开启；不按游戏名/Bundle ID 加特判；
+  无 `AHardwareBuffer` 的平台继续走 CPU 回读回退。
+- Phase 1 分项统计：`POMEHLE_ARM64_VK_PROFILE=1` 每 5 s 输出
+  `profile: N frames/s; per frame: encode=... submit_wait=... readback=... draws=... desc=... upload=... staging=... cmds=... dyn=...`，
+  同时在 `debug:` 行输出 `pages/objects` 与各 Metal 对象存活计数、autorelease push/pop、
+  retain/release 计数。诊断用的 `src/alloc_track.rs`（全局 allocator）、逐纹理
+  `texwatch/texlife` 日志与 `dbg_recent_textures` 已删除；仅保留 `mem64::mapped_pages()`、
+  `objc64::debug_stats()` 等轻量计数。
+- Phase 2 零拷贝直呈（Android）：检测 `VK_ANDROID_external_memory_android_hardware_buffer`
+  与 `EGL_ANDROID_image_native_buffer`/`GL_OES_EGL_image` 后，Drawable 维护 3 张轮转
+  `AHardwareBuffer`，分别导入为 Vulkan 渲染目标 `VkImage` 与 GLES `EGLImage`→纹理，直接
+  接入现有 `DirectPresent`（`present_arm64_gl_texture`）；`uniform int u_flip` /
+  `frame_texture_flip_y` 修正上下颠倒。不支持 AHB 的 macOS 等平台回退 CPU 回读。
+  - 效果：华为真机 `readback` 由每帧 ~10.45 MB 降为 **0.00 ms**，`present` 降至
+    `submit_wait=0.11–0.21 ms`。
+- Phase 3 帧环与同步：`FrameSlot` 2 槽帧环（每槽独立 `VkCommandPool`、
+  per-frame `VkDescriptorPool`、16 MB 动态 uniform/vertex 环、staging 与 `VkFence`）；
+  commit 不再 `vkQueueWaitIdle`，只在复用槽位前等待其上一轮 fence；双缓冲延迟一帧呈现；
+  Metal `addCompletedHandler:`/`waitUntilCompleted` 按 fence 排队，并在
+  `arm64_session.rs::send_starting_at` 入队前把栈 block `copy_block` 到 guest heap，
+  修复栈 block 延迟回调崩溃。
+- 内存/纹理引用模型修复（清洁版保留）：
+  - 补齐 ObjC `autorelease`/`retain`/`release`/`autoreleasePoolPush/Pop` 的 ARM64 HLE 转发，
+    让 guest 的 `MTLRenderPassDescriptor`/`MTLCommandBuffer` 等按引用计数释放；
+    transient 对象改 eviction，RenderPassDesc 子对象显式 `refs=1`，`objc64::push_call`
+    上限 4096 防止无界增长。
+  - Texture 引入 refcount 模型（初始 1，Attachment/ObjectArray/Encoder retain），
+    `pending_texture_destroy` 延迟 6 帧销毁；补齐 `Obj::Encoder`/`Obj::CommandBuffer`
+    drop 时释放 `vt_textures/ft_textures`；`destroy_texture` 顺序
+    `destroy_image_view → destroy_image → free_memory`。
+  - 调查结论：guest 会对新建纹理 autorelease 并保留 1 个长期引用（约 180 个创建纹理中
+    仅 7 个自然归零），Unity/公共层大量 `mmap 0x7f000` 内存池不 `munmap`（`_munmap`
+    目前 no-op），因此 RSS 增长主要来自公共层/guest 内存池，而非 Vulkan 后端单独泄漏。
+- macOS 清洁版验证（Apple M4，MoltenVK + Khronos Validation Layers，25 s）：
+  `ERROR=0 VALID=0`；标题 `60.2 → 43.2 fps`，`encode=0.49/1.77 ms`、
+  `submit_wait=3.92/2.86 ms`、`readback=1.37/1.12 ms`、`draws=3 → 24.1`。
+- Android 清洁版验证（`POMEHLE_BRANDING=arm64fx`，SUP-AL90a / Maleoon 920A，
+  2760×1320，Terraria 4.4.14，`scale=4.125`，同一存档夜色墓园世界）：
+  | 场景/后端 | FPS（5 s 均值） | encode | submit_wait | readback | draws | 备注 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 标题 Vulkan | 58.8–58.9 | 1.62–1.78 ms | 0.11 ms | 0 ms | 28.5 | Texture=95，dyn≈150 KB |
+  | 选角 Vulkan | 51.1 | 2.74 ms | 0.10 ms | 0 ms | 48.1 | dyn≈1.4 MB |
+  | 世界 Vulkan | 18.7–21.1 | 3.6–5.4 ms | 0.12–0.21 ms | 0 ms | 58–62 | 世界加载后 `3.1 fps` 为瞬时读档 |
+  | 世界 GLES（同会话复测） | 13.4（67 帧/5 s，tick=69 ms，present=0.6 ms） | — | — | — | — | 同一存档夜色墓地场景；场景负载与 §27 的 21–23 fps 不同 |
+  | 优化前 Vulkan（§28） | 10.8（tick 83 ms，present 4 ms） | — | — | 每帧 10.45 MB | — | 旧版 CPU 回读 + `vkQueueWaitIdle` |
+  - 画面与交互：标题、选角、选世界、进入世界（夜色墓园、树/墓碑/角色/HUD/触控按钮）
+    均正确渲染；暂停菜单叠加层（快进/按键保持/截图/发送问题日志/返回游戏库/继续游戏）
+    正常显示并可继续，截图归档：
+    `dev-docs/arm64-evidence/hw_vk_clean_title.png`、
+    `hw_vk_clean_step1.png`、`hw_vk_clean_world3.png`、`hw_vk_clean_pause.png`、
+    `hw_gles_clean_world.png`。
+  - 内存采样（真机 `dumpsys meminfo :game`）：Vulkan 世界内 55 s 间隔
+    Native Heap `1,098,778 → 1,118,961 KB`、GL mtrack `202,244 → 227,236 KB`、
+    Unknown `175,718 → 210,358 KB`（`pages=134607 objects=2460 Texture=187`）；
+    GLES 同会话 Native Heap `1,204,052 KB`、GL mtrack `235,652 KB`、
+    Unknown `101,169 KB`。Native Heap 增长在 GLES 同样存在；Unknown 增量与 Vulkan
+    纹理/驱动相关，仍需后续惰性回收或 Mem64 `unmap_range` 决策。
+- 未提交、未推送；Android 默认后端仍为 `gles`。
+
+## 30. 2026-12-22 继续降卡顿：快速 TLS stub 默认启用 + HLE 热点分析 + 帧循环去扫描
+
+- 诊断补齐：`--arm64-tick-profile`（Android Intent extra
+  `org.pomehle.android.ARM64_TICK_PROFILE=true`，macOS 环境变量
+  `POMEHLE_ARM64_TICK_PROFILE=1`）每 5 s 输出
+  `[tick-prof] tick / link / cpu_run / hle/other / runs/frame / ns/run`；
+  `--arm64-hle-profile` / `POMEHLE_ARM64_HLE_PROFILE=1` 每 50k 次 SVC 输出 top 12
+  HLE 符号计数（已改为写入 `PomeHLE_log`）。
+- 热点定位（华为 SUP-AL90a，Terraria 4.4.14，`scale=4.125`，夜色墓园世界）：
+  - 世界内原 tick 35–52 ms；HLE 计数显示 `_pthread_getspecific` 占约 64% 的 SVC
+    （每 50k 桶 32k 次，IL2CPP 线程静态读取），其余为 `_objc_release/_objc_msgSend/
+    _memcpy/_objc_retain/_pthread_mutex_lock` 等。
+  - `dyld64.rs` 已有 `_pthread_getspecific`/`_pthread_self` 的 10 指令 guest stub
+    （`mrs x1, tpidr_el0; 范围检查 0x100..0x300; ldr x0,[x1,x2,lsl#3]; ret`），
+    此前被 `POMEHLE_ARM64_FAST_TLS` 环境变量门控；本次改为默认启用（`=0` 可回退），
+    并把 `_objc_unsafeClaimAutoreleasedReturnValue` 一并映射为单指令 `ret`。
+  - `arm64_window.rs` 每帧对 1980×1320 软件 framebuffer 做全量颜色集合扫描（仅用于
+    调试日志/软件呈现回退）；改为仅 trace 帧或实际软件呈现回退时扫描，直呈路径零扫描。
+- 优化后实测（同一存档/场景，清洁版 `POMEHLE_BRANDING=arm64fx` APK）：
+  - 标题 58.8–59 fps（不变）；世界 **27.4–27.7 fps**（优化前 18.7–21.1 fps，+35%），
+    `tick=35.5–36.8 ms`，`encode=4.3–4.6 ms`、`submit_wait=0.13 ms`、`readback=0`。
+  - `[tick-prof]`：`cpu_run=22–27 ms`、`hle/other=10–11 ms`、`runs/frame≈5.9–6.5k`；
+    `hle/other` 内 Vulkan encode 约 4.5 ms。剩余瓶颈是 guest ARM64 JIT 执行本身
+    （约占 tick 70%），不是 Vulkan 命令编码/呈现。
+  - 同期对比：GLES 同场景 13.4 fps（tick 69 ms）。
+- 无效/回退实验：关闭 dynarmic `enable_cycle_counting` 后 macOS 标题从 60 掉到
+  16–18 fps（guest 线程抢占/让出依赖 cycle budget），已回退；开启
+  `Unsafe_ReducedErrorFP/Unsafe_InaccurateNaN/Unsafe_IgnoreStandardFPCRValue` +
+  `wall_clock_cntpct` 对华为世界实测无收益（27.4–27.7 fps），已回退保持默认安全配置。
+  macOS MoltenVK + Validation 复核：`ERROR=0 VALID=0`。
+- 截图归档：`dev-docs/arm64-evidence/hw_vk_fasttls_world.png`。
+- 未提交、未推送；Android 默认后端仍为 `gles`（Vulkan 需显式选择）。
+
+## §31 Fieldrunners ARM64 回归修复
+
+- 回归现象：Fieldrunners（`Fieldrunners_v1.8.180368_armv7+arm64.ipa`，arm64 slice）
+  的 ARM64 冷启动测试在 `setDrawableProperties:` 处触发 ObjC
+  `doesNotRecognizeSelector:` → `Rust cannot catch foreign exceptions` abort。
+- 根因：`arm64_metal.rs` / `arm64_metal_gles.rs` / `arm64_metal_vulkan.rs` 的
+  `is_metal_layer_selector` 把 `setOpaque:` / `setContentsScale:` / `contentsScale`
+  等 `CAEAGLLayer` 与 `CAMetalLayer` 共有的 selector 也当作“guest CAEAGLLayer
+  应接管为宿主 CAMetalLayer”的触发条件；Fieldrunners 首次调用
+  `[CAEAGLLayer setOpaque:]` 即被接管，后续 EAGL selector 发到宿主 `CAMetalLayer`
+  上崩溃。
+- 修复：三处 `is_metal_layer_selector` 只保留 Metal 专属 selector（`setDevice:` /
+  `device` / `setPixelFormat:` / `pixelFormat` / `setFramebufferOnly:` /
+  `framebufferOnly` / `setDrawableSize:` / `drawableSize` / `nextDrawable` /
+  `setAllowsNextDrawableTimeout:` / `setMaximumDrawableCount:`），不再抢占 EAGL。
+- 第二现象：修复后调试测试线程（默认 2 MiB 栈）在 guest 调用深度 15 处宿主栈溢出；
+  属 debug 构建下 `send_starting_at -> call_guest` 大栈帧 + 正常嵌套深度，并非
+  guest 无限递归（`RUST_MIN_STACK=33554432` 即可通过；真实应用主线程 8 MiB / release
+  无影响）。临时 `[depth N]` 诊断已从 `arm64_session.rs` 移除。
+- 回归测试（macOS，`RUST_MIN_STACK=33554432 POMEHLE_ARM64_DEEP_FOUNDATION=0`，
+  `POMEHLE_ARM64_APP_BUNDLE` 指向解压的 Fieldrunners.app）：
+  `arm64_fieldrunners_strict_cold_start_reaches_map_selection`、
+  `arm64_fieldrunners_strict_interaction_reaches_game_hud`、
+  `arm64_fieldrunners_strict_start_draws_visible_map`、
+  `arm64_fieldrunners_strict_tower_placement`、
+  `arm64_fieldrunners_strict_tower_rejection` 全部通过；interaction 测试改为与
+  cold-start 一致地同时检查 `bg`/`popup` 字段是否到达 `map_selection`。
+- 未改动 32 位 ARM、macOS 原生 `metal` 与 `gles` 后端；未按游戏名/Bundle ID 加特判；
+  未提交、未推送。
+
+## §32 2026-12-23 新版 Unity Terraria（com.idreamsky.terraria 1.4.58003）真机启动打通
+
+- 目标：在既有 `org.pomehle.android.hyperhlesync` 测试包中启动 `/Users/wesley/Downloads/30d7928f194bfe01c499ebd8f42aefe2.ipa`（Unity 2021.3.45f2，主二进制 `Terraria`），不新建独立包、不动旧存档、不按游戏/Bundle ID 特判。
+- 启动链路修复：
+  - 将 `Window`、portable GL context 与 `gles30::load_with` 初始化提前到 `session.run_main()?` 之前；新 Unity 在 `didFinishLaunching` 阶段就创建/上传 Metal 纹理，此前 GL 函数表未加载导致 `gles2 function was not loaded` panic。
+  - `window.rs` Android `cached_gl_proc_address` 增加 `dlsym` 回退（`RTLD_DEFAULT` / `libGLESv3.so` / `libGLESv2.so`），保留 `make_gl_context_current` 复用。
+  - `arm64_msl.rs`：清理源字符串中的 NUL；支持 MSL 复合字面量 `(Type){ .field = expr, ... }` 与 `Type{...}` 指定初始化；新增顶层入口扫描 `find_entry_functions` 与 `translate_msl_library`，把同一份 MSL 中多个 `vertex`/`fragment` 入口拆成独立 stage 分别翻译；新增 `rint` → `pome_rint`（`roundEven`）重载，适配 GLES 3.00 无 `rint` 内建函数。
+  - `arm64_metal_gles.rs`：`LibraryData` 改为多函数列表、`newFunctionWithName:` 按名查找；`TextureData.depth` getter；支持非索引 `drawPrimitives:vertexStart:vertexCount[:instanceCount:]`；补充 ASTC/ETC 压缩纹理、cube 纹理、RGBA16F、`copyFromTexture:toBuffer:`、FBO slice 上传等新 Unity 纹理路径。
+- macOS 本地验证：`cargo test --lib arm64_msl::tests` 通过；抓取的 shader 4（含结尾 NUL、`clear_vprog` + `clear_fshader` 双入口）可成功拆分并翻译出两个 stage。
+- 华为真机（SUP-AL90a，Maleoon 920A，Android 12，`scale=4.125`）：
+  - 新版 Terraria 不再在 shader 4 翻译处报错，成功越过 `Initializing Metal device caps: PomeHLE GLES3`、Unity 引擎初始化与 ASTC 纹理上传，进入帧循环。
+  - 日志：`[arm64-window] fps 29.6 (148 frames in 5.0s) tick=26.9ms present=6.6ms scale=4.125`（启动早期有若干秒级加载帧，随后 29.6 fps）；`PomeHLE_log.txt` 中无未捕获异常。
+  - 仍有非阻塞未实现日志：`setDepthAttachment:` / `setStencilAttachment:` / `setDepthFailureOperation:`、`+currentHandler`、`-physicalMemory`、`-batteryState`、`-objectForInfoDictionaryKey:`、`+sharedManager` 等。
+  - `hyperhlesync` 清洁版 APK 已安装（`POMEHLE_BRANDING=hyperhlesync`，md5 `30a10e4d652aea2845ee50093151caf2`）；安装时手机正切在其他前台应用，未抢占屏幕做二次截图/2 分钟 RSS 采样，视觉与稳定性复测待用户切回后进行。
+- 未改动 32 位 ARM、macOS 原生 `metal` 与 `gles` 后端；Android 默认后端仍为 `gles`；未提交、未推送。
+
+### §32.1 黑屏与同意协议崩溃修复（2026-12-23 16:39 真机验收）
+
+- 黑屏根因：新版 Unity 只调用一次 `nextDrawable` 并复用同一 drawable 纹理，但从不调用 `presentDrawable:`；`latest_present_texture` 始终为 0。修复：`commit_command_buffer` 在 `direct_present && presents.is_empty() && screen_tex != 0` 时调用 `texture_present_info(screen_tex)`，直接把当前渲染目标作为 present 纹理；同时撤销了会触发 dynarmic `invoke_block` 断言的 `addScheduledHandler:` 块执行尝试。
+- 同意协议流程崩溃根因：新版 Unity 的 `httpGet` 路径使用空集合字面量 `@{}` / `@[]`，编译产物会加载 Foundation 数据符号 `___NSDictionary0__` / `___NSArray0__` 后解引用为 ObjC 对象；此前缺失符号被绑定到 HLE trampoline 代码地址，解引用得到指令字节 `0xd65f03c0d400dbe1` 作为 receiver，报 `objc_msgSend mutableCopy on unmapped receiver`。修复：`prepare_deep_data_symbols` 为这两个符号分配真实空 `NSDictionary` / `NSArray` 对象并写入指针槽。
+- 真机验证：标题画面正常显示（含泰拉瑞亚 logo、昼夜山林背景、XDSDK 同意协议勾选项与暂停按钮），帧循环稳定 `fps 58.4–60.8 (292–304 frames in 5.0s) tick=13.0–16.0ms present=0.3–0.5ms scale=4.125`，无 `errored` / panic；截图 `/tmp/hw_fix3c.png`、`/tmp/hw_fix3e.png`。触摸注入在本机未切换勾选框，后续玩法/进入世界待用户在真机点击“同意”后确认。
+- 未改动 32 位 ARM、macOS 原生 `metal` 与 `gles` 后端；未按游戏名/Bundle ID 特判；未提交、未推送。

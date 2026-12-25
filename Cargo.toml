@@ -112,5 +112,9 @@ cc = { workspace = true }
 cmake = { workspace = true }
 gl_generator = { workspace = true }
 
+[target.'cfg(any(target_os = "android", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
+naga = { version = "31.0.1", default-features = false, features = ["glsl-in", "spv-out"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni-sys = "=0.3.0"

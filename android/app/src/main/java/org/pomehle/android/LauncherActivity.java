@@ -1555,6 +1555,54 @@ public class LauncherActivity extends Activity {
         if (audioMode != null) {
             args.add("--audio-test=" + audioMode);
         }
+        if (pendingArm64Backend != null) {
+            args.add("--arm64-metal-backend=" + pendingArm64Backend);
+            pendingArm64Backend = null;
+        }
+        if (pendingArm64VkProfile) {
+            args.add("--arm64-vk-profile");
+            pendingArm64VkProfile = false;
+        }
+        if (pendingArm64TickProfile) {
+            args.add("--arm64-tick-profile");
+            pendingArm64TickProfile = false;
+        }
+        if (pendingArm64HleProfile) {
+            args.add("--arm64-hle-profile");
+            pendingArm64HleProfile = false;
+        }
+        if (pendingArm64MetalTrace) {
+            args.add("--arm64-metal-trace");
+            pendingArm64MetalTrace = false;
+        }
+        if (pendingArm64MetalDrawTrace) {
+            args.add("--arm64-metal-draw-trace");
+            pendingArm64MetalDrawTrace = false;
+        }
+        if (pendingArm64MetalFrames) {
+            args.add("--arm64-metal-frames");
+            pendingArm64MetalFrames = false;
+        }
+        if (pendingArm64GlesTgtTrace) {
+            args.add("--arm64-gles-tgt-trace");
+            pendingArm64GlesTgtTrace = false;
+        }
+        if (pendingArm64GlesDumpShaders) {
+            args.add("--arm64-gles-dump-shaders");
+            pendingArm64GlesDumpShaders = false;
+        }
+        if (pendingArm64Il2cppProbe != null) {
+            args.add("--arm64-il2cpp-probe=" + pendingArm64Il2cppProbe);
+            pendingArm64Il2cppProbe = null;
+        }
+        if (pendingArm64AutoTouch != null) {
+            args.add("--arm64-auto-touch=" + pendingArm64AutoTouch);
+            pendingArm64AutoTouch = null;
+        }
+        if (pendingArm64Il2cppClassFilter != null) {
+            args.add("--arm64-il2cpp-class-filter=" + pendingArm64Il2cppClassFilter);
+            pendingArm64Il2cppClassFilter = null;
+        }
         if (app.key == null) {
             app.key = Library.key(app.bundleId, app.path);
         }
@@ -1575,6 +1623,31 @@ public class LauncherActivity extends Activity {
     private static final String EXTRA_APP_PATH = "org.pomehle.android.APP_PATH";
     private static final String EXTRA_BUNDLE_ID = "org.pomehle.android.BUNDLE_ID";
     private static final String EXTRA_APP_NAME = "org.pomehle.android.APP_NAME";
+    /** Test hook: `--es org.pomehle.android.ARM64_BACKEND vulkan` picks the ARM64 backend. */
+    private static final String EXTRA_ARM64_BACKEND = "org.pomehle.android.ARM64_BACKEND";
+    private static final String EXTRA_ARM64_VK_PROFILE = "org.pomehle.android.ARM64_VK_PROFILE";
+    private static final String EXTRA_ARM64_TICK_PROFILE = "org.pomehle.android.ARM64_TICK_PROFILE";
+    private static final String EXTRA_ARM64_HLE_PROFILE = "org.pomehle.android.ARM64_HLE_PROFILE";
+    private static final String EXTRA_ARM64_METAL_TRACE = "org.pomehle.android.ARM64_METAL_TRACE";
+    private static final String EXTRA_ARM64_IL2CPP_PROBE = "org.pomehle.android.ARM64_IL2CPP_PROBE";
+    private static final String EXTRA_ARM64_AUTO_TOUCH = "org.pomehle.android.ARM64_AUTO_TOUCH";
+    private static final String EXTRA_ARM64_IL2CPP_CLASS_FILTER = "org.pomehle.android.ARM64_IL2CPP_CLASS_FILTER";
+    private static final String EXTRA_ARM64_METAL_DRAW_TRACE = "org.pomehle.android.ARM64_METAL_DRAW_TRACE";
+    private static final String EXTRA_ARM64_METAL_FRAMES = "org.pomehle.android.ARM64_METAL_FRAMES";
+    private static final String EXTRA_ARM64_GLES_TGT_TRACE = "org.pomehle.android.ARM64_GLES_TGT_TRACE";
+    private static final String EXTRA_ARM64_GLES_DUMP_SHADERS = "org.pomehle.android.ARM64_GLES_DUMP_SHADERS";
+    private String pendingArm64Backend;
+    private boolean pendingArm64VkProfile;
+    private boolean pendingArm64TickProfile;
+    private boolean pendingArm64HleProfile;
+    private boolean pendingArm64MetalTrace;
+    private boolean pendingArm64MetalDrawTrace;
+    private boolean pendingArm64MetalFrames;
+    private boolean pendingArm64GlesTgtTrace;
+    private boolean pendingArm64GlesDumpShaders;
+    private String pendingArm64Il2cppProbe;
+    private String pendingArm64AutoTouch;
+    private String pendingArm64Il2cppClassFilter;
 
     private void addShortcut(App app) {
         Intent play = new Intent(this, LauncherActivity.class)
@@ -1623,6 +1696,46 @@ public class LauncherActivity extends Activity {
             app.bundleId = "";
         }
         app.name = intent.getStringExtra(EXTRA_APP_NAME);
+        String arm64Backend = intent.getStringExtra(EXTRA_ARM64_BACKEND);
+        if (arm64Backend != null && !arm64Backend.isEmpty()) {
+            pendingArm64Backend = arm64Backend;
+        }
+        if (intent.getBooleanExtra(EXTRA_ARM64_VK_PROFILE, false)) {
+            pendingArm64VkProfile = true;
+        }
+        if (intent.getBooleanExtra(EXTRA_ARM64_TICK_PROFILE, false)) {
+            pendingArm64TickProfile = true;
+        }
+        if (intent.getBooleanExtra(EXTRA_ARM64_HLE_PROFILE, false)) {
+            pendingArm64HleProfile = true;
+        }
+        if (intent.getBooleanExtra(EXTRA_ARM64_METAL_TRACE, false)) {
+            pendingArm64MetalTrace = true;
+        }
+        if (intent.getBooleanExtra(EXTRA_ARM64_METAL_DRAW_TRACE, false)) {
+            pendingArm64MetalDrawTrace = true;
+        }
+        if (intent.getBooleanExtra(EXTRA_ARM64_METAL_FRAMES, false)) {
+            pendingArm64MetalFrames = true;
+        }
+        if (intent.getBooleanExtra(EXTRA_ARM64_GLES_TGT_TRACE, false)) {
+            pendingArm64GlesTgtTrace = true;
+        }
+        if (intent.getBooleanExtra(EXTRA_ARM64_GLES_DUMP_SHADERS, false)) {
+            pendingArm64GlesDumpShaders = true;
+        }
+        String il2cppProbe = intent.getStringExtra(EXTRA_ARM64_IL2CPP_PROBE);
+        if (il2cppProbe != null && !il2cppProbe.isEmpty()) {
+            pendingArm64Il2cppProbe = il2cppProbe;
+        }
+        String autoTouch = intent.getStringExtra(EXTRA_ARM64_AUTO_TOUCH);
+        if (autoTouch != null && !autoTouch.isEmpty()) {
+            pendingArm64AutoTouch = autoTouch;
+        }
+        String il2cppClassFilter = intent.getStringExtra(EXTRA_ARM64_IL2CPP_CLASS_FILTER);
+        if (il2cppClassFilter != null && !il2cppClassFilter.isEmpty()) {
+            pendingArm64Il2cppClassFilter = il2cppClassFilter;
+        }
         launch(app);
         return true;
     }

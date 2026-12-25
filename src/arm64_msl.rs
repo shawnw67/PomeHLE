@@ -19,6 +19,9 @@ use std::collections::HashMap;
 pub enum Dialect {
     Es300,
     Gl330,
+    /// GLSL 450 with explicit `layout(set, binding)` declarations for the
+    /// Vulkan backend (compiled to SPIR-V with naga).
+    Vulkan450,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1099,8 +1102,18 @@ impl Parser {
                             type_name: sname.clone(),
                             leaves,
                         });
-                        self.header_decls
-                            .push_str(&format!("uniform {} {};\n", sname, pname));
+                        match self.dialect {
+                            Dialect::Vulkan450 => {
+                                let bind = binding + if self.in_fragment { 16 } else { 0 };
+                                self.header_decls.push_str(&format!(
+                                    "layout(std140, set = 0, binding = {}) uniform {}_pome_block {{ {} {}; }};\n",
+                                    bind, sname, sname, pname
+                                ));
+                            }
+                            _ => self
+                                .header_decls
+                                .push_str(&format!("uniform {} {};\n", sname, pname)),
+                        }
                     } else {
                         return Err(format!(
                             "buffer param {pname} must be a constant struct reference"
@@ -1122,16 +1135,38 @@ impl Parser {
 
         // Declare texture uniforms now that all params are known.
         let textures_snapshot = self.textures.clone();
-        for (name, _idx, dim) in &textures_snapshot {
-            let sampler_ty = match dim.as_str() {
-                "Cube" => "samplerCube",
-                "3D" => "sampler3D",
-                "2DArray" => "sampler2DArray",
-                _ => "sampler2D",
-            };
-            let decl = format!("uniform {} {};\n", sampler_ty, name);
-            if !self.header_decls.contains(&decl) {
-                self.header_decls.push_str(&decl);
+        for (name, tidx, dim) in &textures_snapshot {
+            match self.dialect {
+                Dialect::Vulkan450 => {
+                    let tex_ty = match dim.as_str() {
+                        "Cube" => "textureCube",
+                        "3D" => "texture3D",
+                        "2DArray" => "texture2DArray",
+                        _ => "texture2D",
+                    };
+                    let stage_off = if self.in_fragment { 16 } else { 0 };
+                    let img_bind = 32 + stage_off + *tidx;
+                    let smp_bind = 64 + stage_off + *tidx;
+                    let decl = format!(
+                        "layout(set = 0, binding = {}) uniform {} {};\nlayout(set = 0, binding = {}) uniform sampler {}_pome_smp;\n",
+                        img_bind, tex_ty, name, smp_bind, name
+                    );
+                    if !self.header_decls.contains(&decl) {
+                        self.header_decls.push_str(&decl);
+                    }
+                }
+                _ => {
+                    let sampler_ty = match dim.as_str() {
+                        "Cube" => "samplerCube",
+                        "3D" => "sampler3D",
+                        "2DArray" => "sampler2DArray",
+                        _ => "sampler2D",
+                    };
+                    let decl = format!("uniform {} {};\n", sampler_ty, name);
+                    if !self.header_decls.contains(&decl) {
+                        self.header_decls.push_str(&decl);
+                    }
+                }
             }
         }
 
@@ -1182,6 +1217,18 @@ impl Parser {
             }
             if let Some(out_name) = self.output_struct.clone() {
                 if let Some(def) = self.structs.get(&out_name).cloned() {
+                    let mut varying_users: Vec<String> = def
+                        .fields
+                        .iter()
+                        .filter_map(|f| {
+                            f.attrs.iter().find_map(|a| match a {
+                                Attr::User(u) => Some(u.clone()),
+                                _ => None,
+                            })
+                        })
+                        .collect();
+                    varying_users.sort();
+                    varying_users.dedup();
                     for field in &def.fields {
                         let mut is_pos = false;
                         let mut user: Option<String> = None;
@@ -1199,15 +1246,31 @@ impl Parser {
                             }
                         }
                         if is_pos {
-                            epilogue.push_str(&format!(
-                                "    vec4 pome_pos = vec4(pome_output.{});\n    gl_Position = vec4(pome_pos.x, pome_pos.y, 2.0 * pome_pos.z - pome_pos.w, pome_pos.w);\n",
-                                field.name
-                            ));
+                            if self.dialect == Dialect::Vulkan450 {
+                                epilogue.push_str(&format!(
+                                    "    vec4 pome_pos = vec4(pome_output.{});\n    gl_Position = pome_pos;\n",
+                                    field.name
+                                ));
+                            } else {
+                                epilogue.push_str(&format!(
+                                    "    vec4 pome_pos = vec4(pome_output.{});\n    gl_Position = vec4(pome_pos.x, pome_pos.y, 2.0 * pome_pos.z - pome_pos.w, pome_pos.w);\n",
+                                    field.name
+                                ));
+                            }
                         } else if let Some(user) = user {
                             let var = format!("v_{}", sanitize_ident(&user));
                             let qual = if flat { "flat " } else { "" };
                             let glsl_ty = field.ty.glsl();
-                            prelude.push_str(&format!("{}out {} {};\n", qual, glsl_ty, var));
+                            if self.dialect == Dialect::Vulkan450 {
+                                let loc = varying_users.iter().position(|u| *u == user).unwrap_or(0)
+                                    as u32;
+                                prelude.push_str(&format!(
+                                    "layout(location = {}) {}out {} {};\n",
+                                    loc, qual, glsl_ty, var
+                                ));
+                            } else {
+                                prelude.push_str(&format!("{}out {} {};\n", qual, glsl_ty, var));
+                            }
                             epilogue
                                 .push_str(&format!("    {} = pome_output.{};\n", var, field.name));
                             self.varyings.push(VaryingBinding {
@@ -1230,6 +1293,18 @@ impl Parser {
         } else {
             if let Some(in_name) = self.input_struct.clone() {
                 if let Some(def) = self.structs.get(&in_name).cloned() {
+                    let mut varying_users: Vec<String> = def
+                        .fields
+                        .iter()
+                        .filter_map(|f| {
+                            f.attrs.iter().find_map(|a| match a {
+                                Attr::User(u) => Some(u.clone()),
+                                _ => None,
+                            })
+                        })
+                        .collect();
+                    varying_users.sort();
+                    varying_users.dedup();
                     for field in &def.fields {
                         let mut user: Option<String> = None;
                         let mut flat = false;
@@ -1248,7 +1323,16 @@ impl Parser {
                             let var = format!("v_{}", sanitize_ident(&user));
                             let qual = if flat { "flat " } else { "" };
                             let glsl_ty = field.ty.glsl();
-                            prelude.push_str(&format!("{}in {} {};\n", qual, glsl_ty, var));
+                            if self.dialect == Dialect::Vulkan450 {
+                                let loc = varying_users.iter().position(|u| *u == user).unwrap_or(0)
+                                    as u32;
+                                prelude.push_str(&format!(
+                                    "layout(location = {}) {}in {} {};\n",
+                                    loc, qual, glsl_ty, var
+                                ));
+                            } else {
+                                prelude.push_str(&format!("{}in {} {};\n", qual, glsl_ty, var));
+                            }
                             glue.push_str(&format!("    input.{} = {};\n", field.name, var));
                             if !self.varyings.iter().any(|v| v.user == user) {
                                 self.varyings.push(VaryingBinding {
@@ -1738,6 +1822,25 @@ impl Parser {
         self.parse_postfix()
     }
 
+    fn sampler_expr(&self, tex_expr: &str) -> String {
+        if self.dialect != Dialect::Vulkan450 {
+            return tex_expr.to_string();
+        }
+        let dim = self
+            .textures
+            .iter()
+            .find(|(n, _, _)| n == tex_expr)
+            .map(|(_, _, d)| d.as_str())
+            .unwrap_or("2D");
+        let ctor = match dim {
+            "Cube" => "samplerCube",
+            "3D" => "sampler3D",
+            "2DArray" => "sampler2DArray",
+            _ => "sampler2D",
+        };
+        format!("{}({}, {}_pome_smp)", ctor, tex_expr, tex_expr)
+    }
+
     fn parse_postfix(&mut self) -> Result<String, String> {
         let mut expr = self.parse_primary()?;
         loop {
@@ -1792,12 +1895,13 @@ impl Parser {
                             entry.push(*sidx);
                         }
                     }
+                    let sample_tex = self.sampler_expr(&expr);
                     if let Some(l) = lod {
-                        expr = format!("textureLod({}, {}, {})", expr, uv, l);
+                        expr = format!("textureLod({}, {}, {})", sample_tex, uv, l);
                     } else if let Some(b) = bias {
-                        expr = format!("texture({}, {}, {})", expr, uv, b);
+                        expr = format!("texture({}, {}, {})", sample_tex, uv, b);
                     } else {
-                        expr = format!("texture({}, {})", expr, uv);
+                        expr = format!("texture({}, {})", sample_tex, uv);
                     }
                 } else if member == "read" && is_texture {
                     self.expect_punct("(")?;
@@ -1805,7 +1909,8 @@ impl Parser {
                     self.expect_punct(",")?;
                     let lod = self.parse_expr()?;
                     self.expect_punct(")")?;
-                    expr = format!("texelFetch({}, ivec2({}), int({}))", expr, coord, lod);
+                    let sample_tex = self.sampler_expr(&expr);
+                    expr = format!("texelFetch({}, ivec2({}), int({}))", sample_tex, coord, lod);
                 } else {
                     expr = format!("{}.{}", expr, member);
                 }
@@ -1820,6 +1925,62 @@ impl Parser {
             }
         }
         Ok(expr)
+    }
+
+    /// Parse a C-style compound literal / designated initializer, e.g.
+    /// `(RasterizerData) { .pos = input.pos, .color = input.color }` or
+    /// `RasterizerData{ .pos = input.pos }`.
+    fn parse_compound_literal(&mut self, ty_name: &str) -> Result<String, String> {
+        self.expect_punct("{")?;
+        let mut positional: Vec<String> = Vec::new();
+        let mut designated: Vec<(String, String)> = Vec::new();
+        while !self.is_punct("}") && !matches!(self.peek(), Tok::Eof) {
+            if self.eat_punct(".") {
+                let field = self.expect_ident()?;
+                self.expect_punct("=")?;
+                let value = self.parse_expr()?;
+                designated.push((field, value));
+            } else {
+                let value = self.parse_expr()?;
+                positional.push(value);
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_punct("}")?;
+        let ctor_name = match Ty::from_msl_name(ty_name) {
+            Some(t) => t.glsl(),
+            None => ty_name.to_string(),
+        };
+        let args = if !designated.is_empty() {
+            let def = self
+                .structs
+                .get(ty_name)
+                .cloned()
+                .ok_or_else(|| format!("designated initializer for unknown type {ty_name}"))?;
+            let mut out = Vec::new();
+            for field in &def.fields {
+                if let Some((_, v)) = designated.iter().find(|(n, _)| n == &field.name) {
+                    out.push(v.clone());
+                } else {
+                    // MSL value-initializes omitted members.
+                    let zero = match &field.ty {
+                        Ty::Scalar(_) => "0.0".to_string(),
+                        Ty::Vector(_, _) | Ty::Matrix(_, _, _) => {
+                            format!("{}(0.0)", field.ty.glsl())
+                        }
+                        Ty::Struct(n) => format!("{}(0.0)", n),
+                        Ty::Void => String::new(),
+                    };
+                    out.push(zero);
+                }
+            }
+            out
+        } else {
+            positional
+        };
+        Ok(format!("{}({})", ctor_name, args.join(", ")))
     }
 
     fn parse_primary(&mut self) -> Result<String, String> {
@@ -1892,7 +2053,13 @@ impl Parser {
                         self.pos = save;
                     }
                 }
+                if self.is_punct("{") && self.structs.contains_key(&name) {
+                    return self.parse_compound_literal(&name);
+                }
                 if let Some(mapped) = Ty::from_msl_name(&name) {
+                    if self.is_punct("{") {
+                        return self.parse_compound_literal(&name);
+                    }
                     return Ok(mapped.glsl());
                 }
                 let intrinsic = match name.as_str() {
@@ -1906,6 +2073,7 @@ impl Parser {
                     "atan2" => "atan",
                     "rcp" => "pome_rcp",
                     "mad" => "pome_mad",
+                    "rint" => "pome_rint",
                     "dfdx" => "dFdx",
                     "dfdy" => "dFdy",
                     other => other,
@@ -1915,6 +2083,11 @@ impl Parser {
             Tok::Punct(p) if p == "(" => {
                 let e = self.parse_expr()?;
                 self.expect_punct(")")?;
+                if self.is_punct("{")
+                    && (self.structs.contains_key(&e) || Ty::from_msl_name(&e).is_some())
+                {
+                    return self.parse_compound_literal(&e);
+                }
                 Ok(format!("({})", e))
             }
             other => Err(format!(
@@ -1923,6 +2096,12 @@ impl Parser {
             )),
         }
     }
+}
+
+/// Sanitize a uniform leaf path (`Struct.field` / `Struct.arr[0].field`)
+/// with the same identifier rewriting applied to the emitted GLSL.
+pub fn sanitize_glsl_path(path: &str) -> String {
+    sanitize_glsl_identifiers(path)
 }
 
 fn sanitize_ident(s: &str) -> String {
@@ -1962,17 +2141,279 @@ float pome_rcp(float x) { return 1.0 / x; }
 vec2 pome_rcp(vec2 x) { return 1.0 / x; }
 vec3 pome_rcp(vec3 x) { return 1.0 / x; }
 vec4 pome_rcp(vec4 x) { return 1.0 / x; }
+float pome_rint(float x) { return roundEven(x); }
+vec2 pome_rint(vec2 x) { return roundEven(x); }
+vec3 pome_rint(vec3 x) { return roundEven(x); }
+vec4 pome_rint(vec4 x) { return roundEven(x); }
 "#;
 
 // ---------------------------------------------------------------------------
 // Public entry point
+
+struct EntrySpan {
+    name: String,
+    is_vertex: bool,
+    start: usize,
+    end: usize,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Find top-level `vertex`/`fragment` entry definitions in a Metal shader
+/// library source. This is deliberately a lightweight scanner (comments,
+/// strings and preprocessor lines are skipped) rather than a full parser: it
+/// only needs exact byte spans so multi-function libraries can be split into
+/// per-stage translation units.
+fn find_entry_functions(src: &str) -> Vec<EntrySpan> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0i64;
+    let mut out = Vec::new();
+    while i < n {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                let c = bytes[i];
+                i += 1;
+                if c == q {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'#' {
+            // Preprocessor line (may continue with backslashes).
+            while i < n {
+                if bytes[i] == b'\n' {
+                    let mut j = i;
+                    if j > 0 && bytes[j - 1] == b'\r' {
+                        j -= 1;
+                    }
+                    let mut k = j;
+                    while k > 0 && (bytes[k - 1] == b' ' || bytes[k - 1] == b'\t') {
+                        k -= 1;
+                    }
+                    let continued = k > 0 && bytes[k - 1] == b'\\';
+                    i += 1;
+                    if !continued {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        if depth == 0 && (b == b'v' || b == b'f') && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let start = i;
+            let mut j = i;
+            while j < n && is_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            let word = &src[start..j];
+            if word == "vertex" || word == "fragment" {
+                // Find the parameter list `(` before any `;`/`{`.
+                let mut k = j;
+                let mut open_paren = None;
+                while k < n {
+                    match bytes[k] {
+                        b'(' => {
+                            open_paren = Some(k);
+                            break;
+                        }
+                        b';' | b'{' => break,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let Some(op) = open_paren {
+                    // Function name is the identifier immediately before `(`.
+                    let mut e = op;
+                    while e > j && bytes[e - 1].is_ascii_whitespace() {
+                        e -= 1;
+                    }
+                    let mut name_start = e;
+                    while name_start > j && is_ident_byte(bytes[name_start - 1]) {
+                        name_start -= 1;
+                    }
+                    if name_start < e {
+                        let name = src[name_start..e].to_string();
+                        // Locate the opening brace of the body after the
+                        // parameter list/attributes.
+                        let mut p = op;
+                        let mut paren_depth = 0i64;
+                        while p < n {
+                            match bytes[p] {
+                                b'(' => paren_depth += 1,
+                                b')' => {
+                                    paren_depth -= 1;
+                                    if paren_depth == 0 {
+                                        p += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            p += 1;
+                        }
+                        let mut body_start = None;
+                        while p < n {
+                            match bytes[p] {
+                                b'{' => {
+                                    body_start = Some(p);
+                                    break;
+                                }
+                                b';' => break,
+                                _ => {}
+                            }
+                            p += 1;
+                        }
+                        if let Some(bs) = body_start {
+                            let mut q = bs;
+                            let mut d = 0i64;
+                            while q < n {
+                                if bytes[q] == b'/' && q + 1 < n && bytes[q + 1] == b'/' {
+                                    q += 2;
+                                    while q < n && bytes[q] != b'\n' {
+                                        q += 1;
+                                    }
+                                    continue;
+                                }
+                                if bytes[q] == b'/' && q + 1 < n && bytes[q + 1] == b'*' {
+                                    q += 2;
+                                    while q + 1 < n && !(bytes[q] == b'*' && bytes[q + 1] == b'/') {
+                                        q += 1;
+                                    }
+                                    q = (q + 2).min(n);
+                                    continue;
+                                }
+                                if bytes[q] == b'"' || bytes[q] == b'\'' {
+                                    let qc = bytes[q];
+                                    q += 1;
+                                    while q < n {
+                                        if bytes[q] == b'\\' {
+                                            q += 2;
+                                            continue;
+                                        }
+                                        let c = bytes[q];
+                                        q += 1;
+                                        if c == qc {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if bytes[q] == b'{' {
+                                    d += 1;
+                                }
+                                if bytes[q] == b'}' {
+                                    d -= 1;
+                                    if d == 0 {
+                                        out.push(EntrySpan {
+                                            name,
+                                            is_vertex: word == "vertex",
+                                            start,
+                                            end: q + 1,
+                                        });
+                                        i = q + 1;
+                                        break;
+                                    }
+                                }
+                                q += 1;
+                            }
+                            if i < bs {
+                                i = q;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Translate a Metal library source that may define multiple entry functions.
+/// Returns `(function_name, stage)` pairs; single-entry libraries return one.
+pub fn translate_msl_library(
+    source: &str,
+    dialect: Dialect,
+) -> Result<Vec<(String, TranslatedStage)>, String> {
+    let source = source.replace('\0', " ");
+    let entries = find_entry_functions(&source);
+    if entries.len() <= 1 {
+        let stage = translate_msl(&source, false, dialect)?;
+        let name = entries
+            .first()
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "main".to_string());
+        return Ok(vec![(name, stage)]);
+    }
+    let mut base = source.as_bytes().to_vec();
+    for e in &entries {
+        for b in &mut base[e.start..e.end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    let mut result = Vec::with_capacity(entries.len());
+    for e in &entries {
+        let mut bytes = base.clone();
+        bytes[e.start..e.end].copy_from_slice(&source.as_bytes()[e.start..e.end]);
+        let chunk = String::from_utf8_lossy(&bytes).into_owned();
+        let stage = translate_msl(&chunk, e.is_vertex, dialect)
+            .map_err(|err| format!("function {}: {err}", e.name))?;
+        result.push((e.name.clone(), stage));
+    }
+    Ok(result)
+}
 
 pub fn translate_msl(
     source: &str,
     is_vertex_hint: bool,
     dialect: Dialect,
 ) -> Result<TranslatedStage, String> {
-    let (preprocessed, macros) = preprocess(source);
+    let source = source.replace('\0', " ");
+    let (preprocessed, macros) = preprocess(&source);
     let toks = tokenize(&preprocessed);
     // A Unity source contains one stage, identified by `vertex`/`fragment`.
     let mut is_vertex = is_vertex_hint;
@@ -2004,6 +2445,9 @@ pub fn translate_msl(
         }
         Dialect::Gl330 => {
             glsl.push_str("#version 330 core\n");
+        }
+        Dialect::Vulkan450 => {
+            glsl.push_str("#version 450\n");
         }
     }
     glsl.push_str(SHADER_HELPERS);

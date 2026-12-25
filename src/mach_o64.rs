@@ -55,6 +55,13 @@ pub struct DyldInfo64 {
     pub export_size: u32,
 }
 
+/// Raw `LC_DYLD_CHAINED_FIXUPS` payload location in the image file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DyldChainedFixups64 {
+    pub data_off: u32,
+    pub data_size: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Section64Info {
     pub segname: String,
@@ -85,9 +92,8 @@ pub struct LoadedImage64 {
     /// Section table with final (slid) addresses, used to locate ObjC metadata.
     pub sections: Vec<Section64Info>,
     pub dyld_info: Option<DyldInfo64>,
-    /// Chained fixups use a different, pointer-format-dependent rebase/bind
-    /// scheme that this layer does not implement yet.
-    pub has_chained_fixups: bool,
+    /// `LC_DYLD_CHAINED_FIXUPS` payload location, when present.
+    pub chained_fixups: Option<DyldChainedFixups64>,
 }
 
 /// Load an ARM64 Mach-O (thin or FAT) into `mem`.
@@ -124,7 +130,7 @@ pub fn load_arm64_image(
     let mut dylibs = Vec::new();
     let mut sections = Vec::new();
     let mut dyld_info = None;
-    let mut has_chained_fixups = false;
+    let mut chained_fixups = None;
     let mut entryoff = None;
     let mut stack_size = 0u64;
     let mut thread_pc = None;
@@ -208,7 +214,12 @@ pub fn load_arm64_image(
                     export_size: *export_size,
                 });
             }
-            LoadCommand::DyldChainedFixups(_) => has_chained_fixups = true,
+            LoadCommand::DyldChainedFixups(data) => {
+                chained_fixups = Some(DyldChainedFixups64 {
+                    data_off: data.off,
+                    data_size: data.size,
+                });
+            }
             LoadCommand::UnixThread {
                 state: ThreadState::Arm64 { __pc, __sp, .. },
                 ..
@@ -256,6 +267,23 @@ pub fn load_arm64_image(
         let addr = segment.vmaddr + slide;
         mem.write_bytes(addr, data)
             .ok_or("Segment write fell outside mapped memory")?;
+        if mem.is_native() && segment.name == "__TEXT" {
+            let scan = crate::arm64_native::scan_darwin_text(data);
+            let patched = if scan.mrs_tpidr_el0 > 0 || scan.mrs_tpidrro_el0 > 0 {
+                crate::arm64_native::patch_darwin_tpidr_text(mem, addr, data.len())?
+            } else {
+                0
+            };
+            log!(
+                "[arm64-native] mapped __TEXT {name} at {addr:#x} size={:#x} mrs_tpidr_el0={} mrs_tpidrro_el0={} patched={} raw_svc_80={}",
+                segment.vmsize,
+                scan.mrs_tpidr_el0,
+                scan.mrs_tpidrro_el0,
+                patched,
+                scan.raw_svc_80
+            );
+            mem.make_executable(addr, segment.vmsize)?;
+        }
     }
 
     let base_address = text_vmaddr
@@ -309,7 +337,7 @@ pub fn load_arm64_image(
         dylibs,
         sections,
         dyld_info,
-        has_chained_fixups,
+        chained_fixups,
     })
 }
 

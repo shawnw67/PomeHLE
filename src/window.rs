@@ -587,7 +587,38 @@ fn cached_gl_proc_address(
     if let Some(&address) = cache.borrow().get(procname) {
         return address as *const _;
     }
-    let address = video_ctx.gl_get_proc_address(procname);
+    let mut address = video_ctx.gl_get_proc_address(procname);
+    if address.is_null() {
+        // SDL's Android GL loader delegates to eglGetProcAddress, which some
+        // drivers only honour for extension entry points. Core GLES3 symbols
+        // (e.g. glCompressedTexImage2D) still live in the loaded GLES library;
+        // fall back to dlsym so the bindings can resolve them.
+        if let Ok(c_name) = std::ffi::CString::new(procname) {
+            let mut handle = std::ptr::null_mut();
+            if let Ok(lib_name) = std::ffi::CString::new("libGLESv3.so") {
+                handle =
+                    unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
+            }
+            let mut p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c_name.as_ptr()) };
+            if p.is_null() && !handle.is_null() {
+                p = unsafe { libc::dlsym(handle, c_name.as_ptr()) };
+            }
+            if p.is_null() {
+                if let Ok(lib_name) = std::ffi::CString::new("libGLESv2.so") {
+                    let h2 = unsafe {
+                        libc::dlopen(lib_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL)
+                    };
+                    if !h2.is_null() {
+                        p = unsafe { libc::dlsym(h2, c_name.as_ptr()) };
+                    }
+                }
+            }
+            if !p.is_null() {
+                eprintln!("[pomehle] GL proc {procname} resolved via dlsym fallback");
+                address = p as _;
+            }
+        }
+    }
     cache
         .borrow_mut()
         .insert(procname.to_string(), address as usize);
@@ -2499,7 +2530,13 @@ impl Window {
     /// Unlike [Self::present_arm64_frame] this avoids the full-frame
     /// readback and re-upload.
     #[cfg(target_os = "android")]
-    pub unsafe fn present_arm64_gl_texture(&mut self, width: usize, height: usize, texture: u32) {
+    pub unsafe fn present_arm64_gl_texture(
+        &mut self,
+        width: usize,
+        height: usize,
+        texture: u32,
+        flip_y: bool,
+    ) {
         if width == 0 || height == 0 || texture == 0 {
             return;
         }
@@ -2528,6 +2565,7 @@ impl Window {
             texture,
             (draw_w.max(1) as i32, draw_h.max(1) as i32),
             viewport,
+            flip_y,
         );
         self.window.gl_swap_window();
     }

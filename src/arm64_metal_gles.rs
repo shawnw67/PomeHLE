@@ -15,8 +15,15 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 
-use crate::arm64_metal::MetalReply;
-use crate::arm64_msl::{translate_msl, Dialect, Scalar, TranslatedStage, Ty};
+use crate::arm64_metal::{compressed_block_geometry, region_upload_len, MetalReply};
+use crate::arm64_metal_common::{
+    dispatch_attachment, dispatch_blend_state, dispatch_depth_desc, dispatch_pipeline_desc,
+    dispatch_render_pass_desc, dispatch_stencil_desc, dispatch_tex_desc, dispatch_vertex_attr_desc,
+    dispatch_vertex_desc, dispatch_vertex_layout_desc, is_metal_layer_selector, AttachmentData,
+    BlendState, DepthDesc, DrawableData, LayerData, PipelineDescData, RenderPassData, StencilDesc,
+    TexDesc, VertexAttrDesc, VertexDescData, VertexLayoutDesc,
+};
+use crate::arm64_msl::{translate_msl_library, Dialect, Scalar, TranslatedStage, Ty};
 use crate::mem64::Mem64;
 use crate::objc64::Objc64Runtime;
 
@@ -106,6 +113,7 @@ const GL_UNSIGNED_INT: u32 = 0x1405;
 const GL_FLOAT: u32 = 0x1406;
 const GL_HALF_FLOAT: u32 = 0x140B;
 const GL_RGBA8: i32 = 0x8058;
+const GL_RGBA16F: i32 = 0x881A;
 const GL_R8: i32 = 0x8229;
 const GL_DEPTH_COMPONENT16: u32 = 0x81A5;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
@@ -126,7 +134,7 @@ const GL_INFO_LOG_LENGTH: u32 = 0x8B84;
 const GL_UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368;
 
 const HANDLE_BASE: u64 = 0x50_0000_0000;
-const SHADOW_BASE: u64 = 0x10_0000_0000;
+const SHADOW_BASE: u64 = 0xa_0000_0000;
 
 #[derive(Clone, Debug, Default)]
 struct BufferData {
@@ -140,6 +148,7 @@ struct BufferData {
 struct TextureData {
     width: u32,
     height: u32,
+    depth: u32,
     mip_levels: u32,
     array_length: u32,
     sample_count: u32,
@@ -157,6 +166,7 @@ impl TextureData {
         Self {
             width: d.width.max(1),
             height: d.height.max(1),
+            depth: d.depth.max(1),
             mip_levels: d.mip_levels.max(1),
             array_length: d.array_length.max(1),
             sample_count: d.sample_count.max(1),
@@ -167,37 +177,6 @@ impl TextureData {
             gl_tex: 0,
             gl_fbo: 0,
             max_alloc_level: 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct TexDesc {
-    width: u32,
-    height: u32,
-    depth: u32,
-    mip_levels: u32,
-    array_length: u32,
-    sample_count: u32,
-    pixel_format: u32,
-    texture_type: u32,
-    storage_mode: u32,
-    usage: u32,
-}
-
-impl TexDesc {
-    fn new() -> Self {
-        Self {
-            width: 0,
-            height: 0,
-            depth: 0,
-            mip_levels: 1,
-            array_length: 1,
-            sample_count: 1,
-            pixel_format: 0,
-            texture_type: 2,
-            storage_mode: 0,
-            usage: 0,
         }
     }
 }
@@ -229,107 +208,6 @@ impl SamplerDesc {
             gl_sampler: 0,
         }
     }
-}
-
-#[derive(Clone, Debug, Default)]
-struct DepthDesc {
-    compare: u32,
-    write: bool,
-    front_stencil: u64,
-    back_stencil: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-struct StencilDesc {
-    stencil_compare: u32,
-    depth_stencil_pass: u32,
-    stencil_failure: u32,
-    read_mask: u32,
-    write_mask: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-struct BlendState {
-    enabled: bool,
-    write_mask: u32,
-    rgb_op: u32,
-    alpha_op: u32,
-    src_rgb: u32,
-    src_alpha: u32,
-    dst_rgb: u32,
-    dst_alpha: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-struct AttachmentData {
-    kind: u8, // 0 color, 1 depth, 2 stencil
-    texture: u64,
-    resolve_texture: u64,
-    level: u64,
-    slice: u64,
-    depth_plane: u64,
-    load_action: u64,
-    store_action: u64,
-    clear_color: [f64; 4],
-    clear_depth: f64,
-    clear_stencil: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-struct RenderPassData {
-    color_array: u64,
-    depth_attachment: u64,
-    stencil_attachment: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-struct PipelineDescData {
-    vertex_fn: u64,
-    fragment_fn: u64,
-    vertex_desc: u64,
-    color_array: u64,
-    depth_format: u32,
-    stencil_format: u32,
-    sample_count: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-struct VertexAttrDesc {
-    format: u32,
-    offset: u32,
-    buffer_index: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-struct VertexLayoutDesc {
-    stride: u32,
-    step_function: u32,
-    step_rate: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-struct VertexDescData {
-    attributes: u64,
-    layouts: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-struct LayerData {
-    device: u64,
-    pixel_format: u32,
-    framebuffer_only: bool,
-    width: u32,
-    height: u32,
-    contents_scale: f64,
-    current_drawable: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-struct DrawableData {
-    texture: u64,
-    width: u32,
-    height: u32,
-    pixel_format: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -443,7 +321,7 @@ impl EncoderData {
 
 #[derive(Clone, Debug)]
 struct LibraryData {
-    stage: TranslatedStage,
+    functions: Vec<(String, TranslatedStage)>,
 }
 
 #[derive(Clone, Debug)]
@@ -535,6 +413,7 @@ pub struct HostMetal {
     unknown_selectors: HashSet<String>,
     warned_formats: HashSet<u32>,
     warned_vertex_formats: HashSet<u32>,
+    deferred_uploads: Vec<(u64, u32, u32, Region, Vec<u8>, usize)>,
 }
 
 impl HostMetal {
@@ -630,6 +509,7 @@ impl HostMetal {
             unknown_selectors: HashSet::new(),
             warned_formats: HashSet::new(),
             warned_vertex_formats: HashSet::new(),
+            deferred_uploads: Vec::new(),
         }
     }
 
@@ -1247,6 +1127,11 @@ impl HostMetal {
                     return reply(if a0 <= 1 { 1 } else { 0 });
                 }
                 "supportsFeatureSet:" => return reply(0),
+                "supportsFamily:" => return reply(0),
+                "supportsCounterSampling:" => return reply(0),
+                "maxBufferLength" => return reply(1u64 << 30),
+                "maxThreadgroupMemoryLength" => return reply(16384),
+                "recommendedMaxWorkingSetSize" => return reply(512u64 << 20),
                 "areProgrammableSamplePositionsSupported" => return reply(0),
                 "maxThreadsPerThreadgroup" => {
                     let mut bytes = Vec::with_capacity(24);
@@ -1366,7 +1251,20 @@ impl HostMetal {
                 "newFunctionWithName:" => {
                     let name = self.guest_string(objc, mem, a0);
                     let stage = match self.objects.get(&receiver) {
-                        Some(Obj::Library(lib)) => lib.stage.clone(),
+                        Some(Obj::Library(lib)) => {
+                            match lib.functions.iter().find(|(n, _)| *n == name) {
+                                Some((_, stage)) => stage.clone(),
+                                None => match lib.functions.first() {
+                                    Some((other, stage)) => {
+                                        log!(
+                                            "[metal-gles] function {name:?} not in library, using {other:?}"
+                                        );
+                                        stage.clone()
+                                    }
+                                    None => return reply(0),
+                                },
+                            }
+                        }
                         _ => return reply(0),
                     };
                     let token = self.new_obj(Obj::Function(FunctionData { stage, name }));
@@ -1451,354 +1349,84 @@ impl HostMetal {
             })
         };
         if let Some(obj) = self.objects.get_mut(&receiver) {
-            match obj {
-                Obj::TexDesc(d) => match selector {
-                    "setPixelFormat:" => {
-                        d.pixel_format = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "pixelFormat" => return Ok(scalar(d.pixel_format as u64)),
-                    "setWidth:" => {
-                        d.width = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "width" => return Ok(scalar(d.width as u64)),
-                    "setHeight:" => {
-                        d.height = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "height" => return Ok(scalar(d.height as u64)),
-                    "setDepth:" => {
-                        d.depth = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "depth" => return Ok(scalar(d.depth as u64)),
-                    "setMipmapLevelCount:" => {
-                        d.mip_levels = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "mipmapLevelCount" => return Ok(scalar(d.mip_levels as u64)),
-                    "setArrayLength:" => {
-                        d.array_length = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "arrayLength" => return Ok(scalar(d.array_length as u64)),
-                    "setSampleCount:" => {
-                        d.sample_count = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "sampleCount" => return Ok(scalar(d.sample_count as u64)),
-                    "setTextureType:" => {
-                        d.texture_type = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "textureType" => return Ok(scalar(d.texture_type as u64)),
-                    "setStorageMode:" | "setResourceOptions:" => {
-                        d.storage_mode = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "storageMode" | "resourceOptions" => return Ok(scalar(d.storage_mode as u64)),
-                    "setUsage:" => {
-                        d.usage = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "usage" => return Ok(scalar(d.usage as u64)),
-                    "setHazardTrackingMode:" => return Ok(Some(MetalReply::default())),
-                    _ => {}
-                },
+            let hit = match obj {
+                Obj::TexDesc(d) => dispatch_tex_desc(d, selector, a0),
                 Obj::SamplerDesc(s) => match selector {
                     "setMinFilter:" => {
                         s.min_filter = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
+                        Some(MetalReply::default())
                     }
-                    "minFilter" => return Ok(scalar(s.min_filter as u64)),
+                    "minFilter" => scalar(s.min_filter as u64),
                     "setMagFilter:" => {
                         s.mag_filter = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
+                        Some(MetalReply::default())
                     }
-                    "magFilter" => return Ok(scalar(s.mag_filter as u64)),
+                    "magFilter" => scalar(s.mag_filter as u64),
                     "setMipFilter:" => {
                         s.mip_filter = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
+                        Some(MetalReply::default())
                     }
-                    "mipFilter" => return Ok(scalar(s.mip_filter as u64)),
+                    "mipFilter" => scalar(s.mip_filter as u64),
                     "setSAddressMode:" => {
                         s.s_address = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
+                        Some(MetalReply::default())
                     }
-                    "sAddressMode" => return Ok(scalar(s.s_address as u64)),
+                    "sAddressMode" => scalar(s.s_address as u64),
                     "setTAddressMode:" => {
                         s.t_address = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
+                        Some(MetalReply::default())
                     }
-                    "tAddressMode" => return Ok(scalar(s.t_address as u64)),
+                    "tAddressMode" => scalar(s.t_address as u64),
                     "setRAddressMode:" => {
                         s.r_address = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
+                        Some(MetalReply::default())
                     }
-                    "rAddressMode" => return Ok(scalar(s.r_address as u64)),
+                    "rAddressMode" => scalar(s.r_address as u64),
                     "setMaxAnisotropy:" => {
                         s.max_anisotropy = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
+                        Some(MetalReply::default())
                     }
                     "setCompareFunction:" => {
                         s.compare_func = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
+                        Some(MetalReply::default())
                     }
-                    "setLodMinClamp:" | "setLodMaxClamp:" => {
-                        return Ok(Some(MetalReply::default()))
-                    }
-                    _ => {}
+                    "setLodMinClamp:" | "setLodMaxClamp:" => Some(MetalReply::default()),
+                    _ => None,
                 },
-                Obj::DepthStencilDesc(d) => match selector {
-                    "setDepthCompareFunction:" => {
-                        d.compare = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "depthCompareFunction" => return Ok(scalar(d.compare as u64)),
-                    "setDepthWriteEnabled:" => {
-                        d.write = a0 != 0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "depthWriteEnabled" => return Ok(scalar(d.write as u64)),
-                    "setFrontFaceStencil:" => {
-                        d.front_stencil = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setBackFaceStencil:" => {
-                        d.back_stencil = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    _ => {}
-                },
-                Obj::StencilDesc(s) => match selector {
-                    "setStencilCompareFunction:" => {
-                        s.stencil_compare = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setDepthStencilPassOperation:" => {
-                        s.depth_stencil_pass = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setStencilFailureOperation:" => {
-                        s.stencil_failure = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setReadMask:" => {
-                        s.read_mask = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setWriteMask:" => {
-                        s.write_mask = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    _ => {}
-                },
-                Obj::Attachment(att) => match selector {
-                    "setTexture:" => {
-                        att.texture = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "texture" => return Ok(scalar(att.texture)),
-                    "setResolveTexture:" => {
-                        att.resolve_texture = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "resolveTexture" => return Ok(scalar(att.resolve_texture)),
-                    "setLevel:" => {
-                        att.level = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "level" => return Ok(scalar(att.level)),
-                    "setSlice:" => {
-                        att.slice = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "slice" => return Ok(scalar(att.slice)),
-                    "setDepthPlane:" => {
-                        att.depth_plane = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "depthPlane" => return Ok(scalar(att.depth_plane)),
-                    "setLoadAction:" => {
-                        att.load_action = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "loadAction" => return Ok(scalar(att.load_action)),
-                    "setStoreAction:" => {
-                        att.store_action = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "storeAction" => return Ok(scalar(att.store_action)),
-                    "setClearColor:" => {
-                        att.clear_color = [
-                            f64::from_bits(vectors[0][0]),
-                            f64::from_bits(vectors[1][0]),
-                            f64::from_bits(vectors[2][0]),
-                            f64::from_bits(vectors[3][0]),
-                        ];
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setClearDepth:" => {
-                        att.clear_depth = f64::from_bits(vectors[0][0]);
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setClearStencil:" => {
-                        att.clear_stencil = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setStoreActionOptions:" => return Ok(Some(MetalReply::default())),
-                    _ => {}
-                },
-                Obj::RenderPassDesc(p) => match selector {
-                    "colorAttachments" => return Ok(scalar(p.color_array)),
-                    "depthAttachment" => return Ok(scalar(p.depth_attachment)),
-                    "stencilAttachment" => return Ok(scalar(p.stencil_attachment)),
-                    _ => {}
-                },
-                Obj::RenderPipelineDesc(p) => match selector {
-                    "setVertexFunction:" => {
-                        p.vertex_fn = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "vertexFunction" => return Ok(scalar(p.vertex_fn)),
-                    "setFragmentFunction:" => {
-                        p.fragment_fn = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "fragmentFunction" => return Ok(scalar(p.fragment_fn)),
-                    "setVertexDescriptor:" => {
-                        p.vertex_desc = a0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "vertexDescriptor" => return Ok(scalar(p.vertex_desc)),
-                    "colorAttachments" => return Ok(scalar(p.color_array)),
-                    "setDepthAttachmentPixelFormat:" => {
-                        p.depth_format = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "depthAttachmentPixelFormat" => return Ok(scalar(p.depth_format as u64)),
-                    "setStencilAttachmentPixelFormat:" => {
-                        p.stencil_format = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "stencilAttachmentPixelFormat" => return Ok(scalar(p.stencil_format as u64)),
-                    "setSampleCount:" => {
-                        p.sample_count = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "sampleCount" => return Ok(scalar(p.sample_count as u64)),
-                    "setRasterSampleCount:" => {
-                        p.sample_count = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setAlphaToCoverageEnabled:"
-                    | "setAlphaToOneEnabled:"
-                    | "setTessellationFactorScaleEnabled:" => {
-                        return Ok(Some(MetalReply::default()))
-                    }
-                    _ => {}
-                },
-                Obj::PipelineColorAttachment(b) => match selector {
-                    "setPixelFormat:" => return Ok(Some(MetalReply::default())),
-                    "setWriteMask:" => {
-                        b.write_mask = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "writeMask" => return Ok(scalar(b.write_mask as u64)),
-                    "setBlendingEnabled:" => {
-                        b.enabled = a0 != 0;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "isBlendingEnabled" | "blendingEnabled" => return Ok(scalar(b.enabled as u64)),
-                    "setRgbBlendOperation:" => {
-                        b.rgb_op = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setAlphaBlendOperation:" => {
-                        b.alpha_op = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setSourceRGBBlendFactor:" => {
-                        b.src_rgb = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setSourceAlphaBlendFactor:" => {
-                        b.src_alpha = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setDestinationRGBBlendFactor:" => {
-                        b.dst_rgb = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "setDestinationAlphaBlendFactor:" => {
-                        b.dst_alpha = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    _ => {}
-                },
-                Obj::VertexDesc(v) => match selector {
-                    "attributes" => return Ok(scalar(v.attributes)),
-                    "layouts" => return Ok(scalar(v.layouts)),
-                    _ => {}
-                },
-                Obj::VertexAttrDesc(v) => match selector {
-                    "setFormat:" => {
-                        v.format = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "format" => return Ok(scalar(v.format as u64)),
-                    "setOffset:" => {
-                        v.offset = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "offset" => return Ok(scalar(v.offset as u64)),
-                    "setBufferIndex:" => {
-                        v.buffer_index = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "bufferIndex" => return Ok(scalar(v.buffer_index as u64)),
-                    _ => {}
-                },
-                Obj::VertexLayoutDesc(v) => match selector {
-                    "setStride:" => {
-                        v.stride = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "stride" => return Ok(scalar(v.stride as u64)),
-                    "setStepFunction:" => {
-                        v.step_function = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "stepFunction" => return Ok(scalar(v.step_function as u64)),
-                    "setStepRate:" => {
-                        v.step_rate = a0 as u32;
-                        return Ok(Some(MetalReply::default()));
-                    }
-                    "stepRate" => return Ok(scalar(v.step_rate as u64)),
-                    _ => {}
-                },
+                Obj::DepthStencilDesc(d) => dispatch_depth_desc(d, selector, a0),
+                Obj::StencilDesc(s) => dispatch_stencil_desc(s, selector, a0),
+                Obj::Attachment(att) => dispatch_attachment(att, selector, a0, vectors),
+                Obj::RenderPassDesc(p) => dispatch_render_pass_desc(p, selector, a0),
+                Obj::RenderPipelineDesc(p) => dispatch_pipeline_desc(p, selector, a0),
+                Obj::PipelineColorAttachment(b) => dispatch_blend_state(b, selector, a0),
+                Obj::VertexDesc(v) => dispatch_vertex_desc(v, selector, a0),
+                Obj::VertexAttrDesc(v) => dispatch_vertex_attr_desc(v, selector, a0),
+                Obj::VertexLayoutDesc(v) => dispatch_vertex_layout_desc(v, selector, a0),
                 Obj::Buffer(_) => match selector {
-                    "storageMode" => return Ok(scalar(0)),
-                    "setLabel:" => return Ok(Some(MetalReply::default())),
-                    _ => {}
+                    "storageMode" => scalar(0),
+                    "setLabel:" => Some(MetalReply::default()),
+                    _ => None,
                 },
                 Obj::Texture(t) => match selector {
-                    "width" => return Ok(scalar(t.width as u64)),
-                    "height" => return Ok(scalar(t.height as u64)),
-                    "mipmapLevelCount" => return Ok(scalar(t.mip_levels as u64)),
-                    "arrayLength" => return Ok(scalar(t.array_length as u64)),
-                    "sampleCount" => return Ok(scalar(t.sample_count as u64)),
-                    "pixelFormat" => return Ok(scalar(t.pixel_format as u64)),
-                    "textureType" => return Ok(scalar(t.texture_type as u64)),
-                    "storageMode" => return Ok(scalar(t.storage_mode as u64)),
-                    "usage" => return Ok(scalar(t.usage as u64)),
-                    "heap" => return Ok(scalar(0)),
-                    "setPurgeableState:" => return Ok(scalar(a0)),
-                    "setLabel:" => return Ok(Some(MetalReply::default())),
-                    _ => {}
+                    "width" => scalar(t.width as u64),
+                    "height" => scalar(t.height as u64),
+                    "depth" => scalar(t.depth as u64),
+                    "mipmapLevelCount" => scalar(t.mip_levels as u64),
+                    "arrayLength" => scalar(t.array_length as u64),
+                    "sampleCount" => scalar(t.sample_count as u64),
+                    "pixelFormat" => scalar(t.pixel_format as u64),
+                    "textureType" => scalar(t.texture_type as u64),
+                    "storageMode" => scalar(t.storage_mode as u64),
+                    "usage" => scalar(t.usage as u64),
+                    "heap" => scalar(0),
+                    "setPurgeableState:" => scalar(a0),
+                    "setLabel:" => Some(MetalReply::default()),
+                    _ => None,
                 },
-                _ => {}
+                _ => None,
+            };
+            if hit.is_some() {
+                return Ok(hit);
             }
         }
         Ok(None)
@@ -1835,6 +1463,7 @@ impl HostMetal {
             let tex = self.new_obj(Obj::Texture(TextureData {
                 width,
                 height,
+                depth: 1,
                 mip_levels: 1,
                 array_length: 1,
                 sample_count: 1,
@@ -1952,7 +1581,6 @@ impl HostMetal {
             }
             "setFrame:"
             | "setBounds:"
-            | "setOpaque:"
             | "setAllowsNextDrawableTimeout:"
             | "setMaximumDrawableCount:"
             | "setMasksToBounds:"
@@ -1976,8 +1604,8 @@ impl HostMetal {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join(format!("shader-{idx}.msl")), source);
         }
-        let stage = match translate_msl(source, false, DIALECT) {
-            Ok(stage) => stage,
+        let functions = match translate_msl_library(source, DIALECT) {
+            Ok(functions) => functions,
             Err(err) => {
                 let msg = format!(
                     "MSL→GLSL translation failed (shader {idx}): {err}\n---MSL---\n{}",
@@ -1987,29 +1615,34 @@ impl HostMetal {
                 return Err(msg);
             }
         };
-        if self.trace || self.dump_shaders {
-            log!(
-                "[metal-gles] translated shader {idx}: vertex={} attrs={} varyings={} textures={} samplers={} outputs={} glsl={} bytes warnings={:?}",
-                stage.is_vertex,
-                stage.attributes.len(),
-                stage.varyings.len(),
-                stage.textures.len(),
-                stage.samplers.len(),
-                stage.outputs.len(),
-                stage.glsl.len(),
-                stage.warnings
-            );
+        for (name, stage) in &functions {
+            if self.trace || self.dump_shaders {
+                log!(
+                    "[metal-gles] translated shader {idx} {name}: vertex={} attrs={} varyings={} textures={} samplers={} outputs={} glsl={} bytes warnings={:?}",
+                    stage.is_vertex,
+                    stage.attributes.len(),
+                    stage.varyings.len(),
+                    stage.textures.len(),
+                    stage.samplers.len(),
+                    stage.outputs.len(),
+                    stage.glsl.len(),
+                    stage.warnings
+                );
+            }
+            if self.dump_shaders || self.trace {
+                let dir = if cfg!(target_os = "android") {
+                    crate::paths::user_data_base_path().join("pme_shaders")
+                } else {
+                    std::path::PathBuf::from("/tmp/pme_shaders")
+                };
+                let ext = if stage.is_vertex { "vert" } else { "frag" };
+                let _ = std::fs::write(
+                    dir.join(format!("shader-{idx}-{name}.{ext}.glsl")),
+                    &stage.glsl,
+                );
+            }
         }
-        if self.dump_shaders || self.trace {
-            let dir = if cfg!(target_os = "android") {
-                crate::paths::user_data_base_path().join("pme_shaders")
-            } else {
-                std::path::PathBuf::from("/tmp/pme_shaders")
-            };
-            let ext = if stage.is_vertex { "vert" } else { "frag" };
-            let _ = std::fs::write(dir.join(format!("shader-{idx}.{ext}.glsl")), &stage.glsl);
-        }
-        let token = self.new_obj(Obj::Library(LibraryData { stage }));
+        let token = self.new_obj(Obj::Library(LibraryData { functions }));
         Ok(MetalReply {
             x0: token,
             ..Default::default()
@@ -2189,7 +1822,7 @@ impl HostMetal {
             _ => return Err("render pass color attachment has no texture".into()),
         };
         let (w, h) = (tex.width.max(1), tex.height.max(1));
-        let fbo = self.ensure_fbo(tex_token)?;
+        let fbo = self.ensure_fbo(tex_token, att.slice as u32, att.level as u32)?;
         unsafe {
             gl::BindFramebuffer(GL_FRAMEBUFFER, fbo);
             gl::Viewport(0, 0, w as i32, h as i32);
@@ -2252,8 +1885,11 @@ impl HostMetal {
             "replaceRegion:mipmapLevel:withBytes:bytesPerRow:" => {
                 let region = read_region(mem, a0)?;
                 let row = a3 as usize;
-                let rows = region.size[1].max(1) as usize;
-                let len = row.saturating_mul(rows);
+                let pf = match self.objects.get(&receiver) {
+                    Some(Obj::Texture(t)) => t.pixel_format,
+                    _ => 0,
+                };
+                let len = region_upload_len(pf, region.size, a3, None);
                 let pixels = mem
                     .read_bytes(a2, len)
                     .ok_or_else(|| format!("replaceRegion: unreadable {len} bytes at {a2:#x}"))?;
@@ -2263,8 +1899,11 @@ impl HostMetal {
             "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:" => {
                 let region = read_region(mem, a0)?;
                 let row = a4 as usize;
-                let rows = region.size[1].max(1) as usize;
-                let len = row.saturating_mul(rows);
+                let pf = match self.objects.get(&receiver) {
+                    Some(Obj::Texture(t)) => t.pixel_format,
+                    _ => 0,
+                };
+                let len = region_upload_len(pf, region.size, a4, Some(a5));
                 let pixels = mem.read_bytes(a3, len).ok_or_else(|| {
                     format!("replaceRegion(slice): unreadable {len} bytes at {a3:#x}")
                 })?;
@@ -2307,7 +1946,18 @@ impl HostMetal {
         }
     }
 
+    fn flush_deferred_uploads(&mut self) {
+        if self.deferred_uploads.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.deferred_uploads);
+        for (tok, slice, level, region, pixels, bpr) in pending {
+            let _ = self.upload_region(tok, slice, level, region, &pixels, bpr);
+        }
+    }
+
     fn ensure_texture_gl(&mut self, token: u64) -> Result<u32, String> {
+        self.flush_deferred_uploads();
         let mut t = self.get_texture_clone(token)?;
         if t.gl_tex == 0 {
             unsafe {
@@ -2320,7 +1970,7 @@ impl HostMetal {
         Ok(t.gl_tex)
     }
 
-    fn ensure_fbo(&mut self, tex_token: u64) -> Result<u32, String> {
+    fn ensure_fbo(&mut self, tex_token: u64, slice: u32, level: u32) -> Result<u32, String> {
         let mut t = self.get_texture_clone(tex_token)?;
         if t.gl_tex == 0 {
             unsafe {
@@ -2331,17 +1981,24 @@ impl HostMetal {
             unsafe {
                 let mut fbo = 0u32;
                 gl::GenFramebuffers(1, &mut fbo);
-                gl::BindFramebuffer(GL_FRAMEBUFFER, fbo);
-                gl::FramebufferTexture2D(
-                    GL_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    t.gl_tex,
-                    0,
-                );
-                gl::BindFramebuffer(GL_FRAMEBUFFER, 0);
                 t.gl_fbo = fbo;
             }
+        }
+        unsafe {
+            let target = if is_cube_texture(&t) {
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X + (slice % 6)
+            } else {
+                GL_TEXTURE_2D
+            };
+            gl::BindFramebuffer(GL_FRAMEBUFFER, t.gl_fbo);
+            gl::FramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                target,
+                t.gl_tex,
+                level as i32,
+            );
+            gl::BindFramebuffer(GL_FRAMEBUFFER, 0);
         }
         if let Some(Obj::Texture(slot)) = self.objects.get_mut(&tex_token) {
             *slot = t.clone();
@@ -2367,22 +2024,83 @@ impl HostMetal {
             );
         }
         unsafe {
-            if t.gl_tex == 0 {
-                create_gl_texture(&mut t)?;
+            if t.gl_tex == 0 && create_gl_texture(&mut t).is_err() {
+                // Worker thread without an active EGL context: defer GL texture
+                // creation and pixel upload until SDLThread binds/renders it.
+                self.deferred_uploads.push((
+                    tex_token,
+                    slice,
+                    level,
+                    region,
+                    pixels.to_vec(),
+                    bytes_per_row,
+                ));
+                return Ok(());
             }
-            let target = if t.texture_type == 3 {
+            let target = if is_cube_texture(&t) {
                 GL_TEXTURE_CUBE_MAP
             } else {
                 GL_TEXTURE_2D
             };
             let (internal, format, type_) = gl_format_for(t.pixel_format);
-            let dst_target = if t.texture_type == 3 {
+            let dst_target = if is_cube_texture(&t) {
                 GL_TEXTURE_CUBE_MAP_POSITIVE_X + (slice % 6)
             } else {
                 target
             };
             let w = region.size[0].max(1) as usize;
             let h = region.size[1].max(1) as usize;
+            if let Some((cinternal, bw, bh, _)) = compressed_gl_format(t.pixel_format) {
+                let blocks_w = (w as u64 + bw - 1) / bw;
+                let blocks_h = (h as u64 + bh - 1) / bh;
+                let needed = bytes_per_row.saturating_mul(blocks_h as usize);
+                if pixels.len() < needed {
+                    return Err(format!(
+                        "compressed upload truncated: have {} need {needed} (fmt {} {}x{} bpr={bytes_per_row})",
+                        pixels.len(),
+                        t.pixel_format,
+                        w,
+                        h
+                    ));
+                }
+                let x = region.origin[0];
+                let y = region.origin[1];
+                let bx = (x / bw) as i32;
+                let by = (y / bh) as i32;
+                let mut sub_w = blocks_w;
+                let mut sub_h = blocks_h;
+                if x % bw != 0 || y % bh != 0 {
+                    sub_w = (sub_w.saturating_sub(1)).max(1);
+                    sub_h = (sub_h.saturating_sub(1)).max(1);
+                }
+                gl::BindTexture(target, t.gl_tex);
+                gl::PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                gl::CompressedTexSubImage2D(
+                    dst_target,
+                    level as i32,
+                    bx,
+                    by,
+                    sub_w as i32,
+                    sub_h as i32,
+                    cinternal as u32,
+                    needed as i32,
+                    pixels.as_ptr() as *const _,
+                );
+                if self.trace || self.draw_trace {
+                    let err = gl::GetError();
+                    if err != 0 && self.draw_log_budget > 0 {
+                        self.draw_log_budget -= 1;
+                        log!(
+                            "[metal-gles] compressed upload GL error {err:#x} tex={tex_token:#x} fmt={} lvl={level} slice={slice} org=({x},{y}) size=({w}x{h}) blocks=({blocks_w}x{blocks_h})",
+                            t.pixel_format
+                        );
+                    }
+                }
+                if let Some(Obj::Texture(slot)) = self.objects.get_mut(&tex_token) {
+                    *slot = t;
+                }
+                return Ok(());
+            }
             let (converted, upload_w, upload_h) =
                 convert_region(t.pixel_format, w, h, pixels, bytes_per_row)?;
             gl::BindTexture(target, t.gl_tex);
@@ -2447,13 +2165,15 @@ impl HostMetal {
                 );
                 gl::GenerateMipmap(target);
             }
-            let err = gl::GetError();
-            if err != 0 && self.draw_log_budget > 0 {
-                self.draw_log_budget -= 1;
-                log!(
-                    "[metal-gles] texture upload GL error {err:#x} tex={tex_token:#x} fmt={} region={:?}",
-                    t.pixel_format, region
-                );
+            if self.trace || self.draw_trace {
+                let err = gl::GetError();
+                if err != 0 && self.draw_log_budget > 0 {
+                    self.draw_log_budget -= 1;
+                    log!(
+                        "[metal-gles] texture upload GL error {err:#x} tex={tex_token:#x} fmt={} region={:?}",
+                        t.pixel_format, region
+                    );
+                }
             }
         }
         if let Some(Obj::Texture(slot)) = self.objects.get_mut(&tex_token) {
@@ -2561,6 +2281,17 @@ impl HostMetal {
         region: Region,
         row: usize,
     ) -> Result<Vec<u8>, String> {
+        self.read_texture_slice_region(tex_token, 0, 0, region, row)
+    }
+
+    fn read_texture_slice_region(
+        &mut self,
+        tex_token: u64,
+        slice: u32,
+        level: u32,
+        region: Region,
+        row: usize,
+    ) -> Result<Vec<u8>, String> {
         let mut t = self.get_texture_clone(tex_token)?;
         let w = region.size[0].max(1) as usize;
         let h = region.size[1].max(1) as usize;
@@ -2570,27 +2301,54 @@ impl HostMetal {
             if t.gl_tex == 0 {
                 create_gl_texture(&mut t)?;
             }
-            if t.gl_fbo == 0 {
-                let mut fbo = 0u32;
-                gl::GenFramebuffers(1, &mut fbo);
-                gl::BindFramebuffer(GL_FRAMEBUFFER, fbo);
-                gl::FramebufferTexture2D(
-                    GL_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    t.gl_tex,
-                    0,
-                );
-                t.gl_fbo = fbo;
-            }
+            let use_cube = is_cube_texture(&t);
+            let fbo = self.ensure_fbo(tex_token, if use_cube { slice % 6 } else { 0 }, level)?;
             let mut prev_fbo: i32 = 0;
             gl::GetIntegerv(GL_FRAMEBUFFER_BINDING, &mut prev_fbo);
-            gl::BindFramebuffer(GL_FRAMEBUFFER, t.gl_fbo);
+            gl::BindFramebuffer(GL_FRAMEBUFFER, fbo);
             gl::PixelStorei(GL_PACK_ALIGNMENT, 1);
-            if format == GL_RGBA && type_ == GL_UNSIGNED_BYTE {
+            let ox = region.origin[0] as i32;
+            let oy = region.origin[1] as i32;
+            if t.pixel_format == 115 {
+                // RGBA16Float: prefer a direct half-float readback; drivers
+                // that only allow RGBA8 reads fall back to an 8-bit expand.
+                while gl::GetError() != 0 {}
                 gl::ReadPixels(
-                    region.origin[0] as i32,
-                    region.origin[1] as i32,
+                    ox,
+                    oy,
+                    w as i32,
+                    h as i32,
+                    GL_RGBA,
+                    GL_HALF_FLOAT,
+                    out.as_mut_ptr() as *mut _,
+                );
+                let err = gl::GetError();
+                if err != 0 {
+                    let mut rgba = vec![0u8; w * h * 4];
+                    gl::ReadPixels(
+                        ox,
+                        oy,
+                        w as i32,
+                        h as i32,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        rgba.as_mut_ptr() as *mut _,
+                    );
+                    for (pi, px) in rgba.chunks_exact(4).enumerate() {
+                        for c in 0..4 {
+                            let hv = f32_to_f16(px[c] as f32 / 255.0);
+                            let o = pi * 8 + c * 2;
+                            if o + 1 < out.len() {
+                                out[o] = hv as u8;
+                                out[o + 1] = (hv >> 8) as u8;
+                            }
+                        }
+                    }
+                }
+            } else if format == GL_RGBA && type_ == GL_UNSIGNED_BYTE {
+                gl::ReadPixels(
+                    ox,
+                    oy,
                     w as i32,
                     h as i32,
                     GL_RGBA,
@@ -2606,8 +2364,8 @@ impl HostMetal {
                 // A8 stored expanded as RGBA (0,0,0,a).
                 let mut rgba = vec![0u8; w * h * 4];
                 gl::ReadPixels(
-                    region.origin[0] as i32,
-                    region.origin[1] as i32,
+                    ox,
+                    oy,
                     w as i32,
                     h as i32,
                     GL_RGBA,
@@ -2622,8 +2380,8 @@ impl HostMetal {
             } else if t.pixel_format == 20 {
                 let mut rgba = vec![0u8; w * h * 4];
                 gl::ReadPixels(
-                    region.origin[0] as i32,
-                    region.origin[1] as i32,
+                    ox,
+                    oy,
                     w as i32,
                     h as i32,
                     GL_RGBA,
@@ -2637,13 +2395,70 @@ impl HostMetal {
                     }
                 }
             }
-            let _ = internal;
+            let _ = (internal, slice);
             gl::BindFramebuffer(GL_FRAMEBUFFER, prev_fbo as u32);
         }
         if let Some(Obj::Texture(slot)) = self.objects.get_mut(&tex_token) {
             *slot = t;
         }
         Ok(out)
+    }
+
+    /// `copyFromTexture:...:toBuffer:...` for the GLES backend: read the
+    /// selected texture slice from the current GL state and write it into the
+    /// guest shadow buffer using the Metal destination row/image strides.
+    fn copy_texture_slice_to_guest_buffer(
+        &mut self,
+        mem: &mut Mem64,
+        tex_token: u64,
+        slice: u32,
+        level: u32,
+        origin: [u64; 3],
+        size: [u64; 3],
+        buffer_token: u64,
+        destination_offset: u64,
+        destination_bytes_per_row: usize,
+        destination_bytes_per_image: usize,
+    ) -> Result<(), String> {
+        let (guest_ptr, buf_len) = match self.objects.get(&buffer_token) {
+            Some(Obj::Buffer(b)) => (b.guest_ptr, b.length),
+            _ => return Err(format!("copyFromTexture: buffer {buffer_token:#x} missing")),
+        };
+        if guest_ptr == 0 {
+            return Ok(());
+        }
+        let pf = match self.objects.get(&tex_token) {
+            Some(Obj::Texture(t)) => t.pixel_format,
+            _ => return Err(format!("copyFromTexture: texture {tex_token:#x} missing")),
+        };
+        let region = Region { origin, size };
+        let tight_row = (size[0].max(1) as usize)
+            * match pf {
+                1 => 1usize,
+                20 => 2,
+                115 => 8,
+                _ => 4,
+            };
+        let data = self.read_texture_slice_region(tex_token, slice, level, region, tight_row)?;
+        let h = size[1].max(1) as usize;
+        let row = destination_bytes_per_row.max(tight_row);
+        let span = row.saturating_mul(h.max(1));
+        let base = destination_offset as usize;
+        if base + span > buf_len {
+            return Err(format!(
+                "copyFromTexture: guest buffer overflow buf={buffer_token:#x} off={base} span={span} len={buf_len}"
+            ));
+        }
+        for y in 0..h {
+            let src_start = y * tight_row;
+            let dst = guest_ptr + (base + y * row) as u64;
+            if src_start < data.len() {
+                let n = tight_row.min(data.len() - src_start);
+                let _ = mem.write_bytes(dst, &data[src_start..src_start + n]);
+            }
+        }
+        let _ = destination_bytes_per_image;
+        Ok(())
     }
 
     unsafe fn dispatch_encoder(
@@ -2951,6 +2766,93 @@ impl HostMetal {
                 self.draw_indexed(mem, receiver, args, stack_args)?;
                 return reply(0);
             }
+            "drawPrimitives:vertexStart:vertexCount:"
+            | "drawPrimitives:vertexStart:vertexCount:instanceCount:" => {
+                self.frame_draws += 1;
+                let primitive = a0;
+                let vertex_start = a1;
+                let vertex_count = a2;
+                let instance_count = if selector.contains("instanceCount") {
+                    a3.max(1)
+                } else {
+                    1
+                };
+                if vertex_count > 0 {
+                    let mut idx_bytes = Vec::with_capacity(vertex_count as usize * 4);
+                    for i in 0..vertex_count {
+                        let v = (vertex_start + i) as u32;
+                        idx_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let tok = self.create_internal_buffer(idx_bytes);
+                    let draw_args = [
+                        primitive,
+                        vertex_count,
+                        1u64,
+                        tok,
+                        0u64,
+                        instance_count,
+                    ];
+                    let res = self.draw_indexed(mem, receiver, &draw_args, 0);
+                    self.objects.remove(&tok);
+                    res?;
+                }
+                return reply(0);
+            }
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:" => {
+                let source_origin_ptr = a3;
+                let source_size_ptr = a4;
+                let to_buffer = a5;
+                let origin_bytes = if source_origin_ptr != 0 {
+                    mem.read_bytes(source_origin_ptr, 24).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let size_bytes = if source_size_ptr != 0 {
+                    mem.read_bytes(source_size_ptr, 24).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if origin_bytes.len() != 24 || size_bytes.len() != 24 {
+                    return Err(format!(
+                        "copyFromTexture: unreadable MTLOrigin/MTLSize at {source_origin_ptr:#x}/{source_size_ptr:#x}"
+                    ));
+                }
+                let mut source_origin = [0u64; 3];
+                let mut source_size = [0u64; 3];
+                for i in 0..3 {
+                    source_origin[i] =
+                        u64::from_le_bytes(origin_bytes[i * 8..i * 8 + 8].try_into().unwrap());
+                    source_size[i] =
+                        u64::from_le_bytes(size_bytes[i * 8..i * 8 + 8].try_into().unwrap());
+                }
+                let stack_bytes = mem
+                    .read_bytes(stack_sp, 24)
+                    .ok_or_else(|| format!("copyFromTexture: unreadable stack args at {stack_sp:#x}"))?;
+                let mut stack_words = [0u64; 3];
+                for i in 0..3 {
+                    stack_words[i] =
+                        u64::from_le_bytes(stack_bytes[i * 8..i * 8 + 8].try_into().unwrap());
+                }
+                if self.trace || self.draw_trace {
+                    log!(
+                        "[metal-gles] copyFromTexture tex={a0:#x} slice={a1} level={a2} origin={source_origin:?} size={source_size:?} buf={to_buffer:#x} off={} bpr={} bpi={}",
+                        stack_words[0], stack_words[1], stack_words[2]
+                    );
+                }
+                self.copy_texture_slice_to_guest_buffer(
+                    mem,
+                    a0,
+                    a1 as u32,
+                    a2 as u32,
+                    source_origin,
+                    source_size,
+                    to_buffer,
+                    stack_words[0],
+                    stack_words[1] as usize,
+                    stack_words[2] as usize,
+                )?;
+                return reply(0);
+            }
             "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:" => {
                 let source_buffer = a0;
                 let source_offset = a1;
@@ -3034,26 +2936,6 @@ fn read_region(mem: &Mem64, ptr: u64) -> Result<Region, String> {
     Ok(Region { origin, size })
 }
 
-fn is_metal_layer_selector(selector: &str) -> bool {
-    matches!(
-        selector,
-        "setDevice:"
-            | "device"
-            | "setPixelFormat:"
-            | "pixelFormat"
-            | "setFramebufferOnly:"
-            | "framebufferOnly"
-            | "setDrawableSize:"
-            | "drawableSize"
-            | "nextDrawable"
-            | "setContentsScale:"
-            | "contentsScale"
-            | "setAllowsNextDrawableTimeout:"
-            | "setMaximumDrawableCount:"
-            | "setOpaque:"
-    )
-}
-
 unsafe fn create_gl_texture(t: &mut TextureData) -> Result<(), String> {
     if t.gl_tex != 0 {
         return Ok(());
@@ -3063,12 +2945,11 @@ unsafe fn create_gl_texture(t: &mut TextureData) -> Result<(), String> {
     if tex == 0 {
         return Err("glGenTextures failed".into());
     }
-    let target = if t.texture_type == 3 {
+    let target = if is_cube_texture(t) {
         GL_TEXTURE_CUBE_MAP
     } else {
         GL_TEXTURE_2D
     };
-    let (internal, format, type_) = gl_format_for(t.pixel_format);
     gl::BindTexture(target, tex);
     gl::TexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
     gl::TexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
@@ -3082,11 +2963,59 @@ unsafe fn create_gl_texture(t: &mut TextureData) -> Result<(), String> {
     gl::TexParameteri(target, GL_TEXTURE_MAX_LEVEL, (mips - 1) as i32);
     let mut lw = w;
     let mut lh = h;
-    for level in 0..mips {
-        if target == GL_TEXTURE_CUBE_MAP {
-            for face in 0..6u32 {
+    if let Some((internal, bw, bh, bpb)) = compressed_gl_format(t.pixel_format) {
+        for level in 0..mips {
+            let blocks_w = ((lw.max(1) as u64) + bw - 1) / bw;
+            let blocks_h = ((lh.max(1) as u64) + bh - 1) / bh;
+            let image_size = (blocks_w * blocks_h * bpb) as i32;
+            if target == GL_TEXTURE_CUBE_MAP {
+                for face in 0..6u32 {
+                    gl::CompressedTexImage2D(
+                        GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                        level as i32,
+                        internal as u32,
+                        lw,
+                        lh,
+                        0,
+                        image_size,
+                        std::ptr::null(),
+                    );
+                }
+            } else {
+                gl::CompressedTexImage2D(
+                    target,
+                    level as i32,
+                    internal as u32,
+                    lw,
+                    lh,
+                    0,
+                    image_size,
+                    std::ptr::null(),
+                );
+            }
+            lw = (lw >> 1).max(1);
+            lh = (lh >> 1).max(1);
+        }
+    } else {
+        let (internal, format, type_) = gl_format_for(t.pixel_format);
+        for level in 0..mips {
+            if target == GL_TEXTURE_CUBE_MAP {
+                for face in 0..6u32 {
+                    gl::TexImage2D(
+                        GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                        level as i32,
+                        internal,
+                        lw,
+                        lh,
+                        0,
+                        format,
+                        type_,
+                        std::ptr::null(),
+                    );
+                }
+            } else {
                 gl::TexImage2D(
-                    GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                    target,
                     level as i32,
                     internal,
                     lw,
@@ -3097,21 +3026,9 @@ unsafe fn create_gl_texture(t: &mut TextureData) -> Result<(), String> {
                     std::ptr::null(),
                 );
             }
-        } else {
-            gl::TexImage2D(
-                target,
-                level as i32,
-                internal,
-                lw,
-                lh,
-                0,
-                format,
-                type_,
-                std::ptr::null(),
-            );
+            lw = (lw >> 1).max(1);
+            lh = (lh >> 1).max(1);
         }
-        lw = (lw >> 1).max(1);
-        lh = (lh >> 1).max(1);
     }
     t.gl_tex = tex;
     t.max_alloc_level = mips - 1;
@@ -3127,6 +3044,60 @@ unsafe fn create_gl_texture(t: &mut TextureData) -> Result<(), String> {
     Ok(())
 }
 
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let mant = (frac | 0x0080_0000) >> (1 - half_exp + 13);
+        return sign | (mant as u16);
+    }
+    sign | ((half_exp as u16) << 10) | ((frac >> 13) as u16)
+}
+
+fn is_cube_texture(t: &TextureData) -> bool {
+    // 3 was historically treated as cube by this backend (old Unity builds);
+    // modern Metal uses 5 for MTLTextureTypeCube.
+    t.texture_type == 3 || t.texture_type == 5
+}
+
+/// Compressed Metal formats mapped to GLES3 compressed internal formats.
+/// Returns (internal format, block width, block height, bytes per block).
+fn compressed_gl_format(pixel_format: u32) -> Option<(i32, u64, u64, u64)> {
+    let (bw, bh, bpb) = compressed_block_geometry(pixel_format)?;
+    let internal = match pixel_format {
+        // ETC2 / EAC
+        170 => 0x9274,
+        171 => 0x9275,
+        172 => 0x9276,
+        173 => 0x9277,
+        174 | 180 => 0x9278,
+        175 | 181 => 0x9279,
+        176 => 0x9270,
+        177 => 0x9271,
+        178 => 0x9272,
+        179 => 0x9273,
+        // ASTC sRGB (186..199), LDR (204..217), HDR (222..235). GLES has no
+        // separate HDR ASTC internal format; decode as LDR RGBA.
+        186..=199 => 0x93D0 + (pixel_format - 186) as i32,
+        204..=217 => 0x93B0 + (pixel_format - 204) as i32,
+        222..=235 => 0x93B0 + (pixel_format - 222) as i32,
+        _ => return None,
+    };
+    Some((internal, bw, bh, bpb))
+}
+
 /// Returns (internal format for allocation, upload format, upload type).
 fn gl_format_for(pixel_format: u32) -> (i32, u32, u32) {
     match pixel_format {
@@ -3139,6 +3110,7 @@ fn gl_format_for(pixel_format: u32) -> (i32, u32, u32) {
         30 => (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE), // RG8 approximated
         70 | 71 | 80 | 81 => (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE),
         90 => (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE),
+        115 => (GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT),
         _ => (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE),
     }
 }
@@ -3153,7 +3125,7 @@ fn convert_region(
     let bpp: usize = match pixel_format {
         1 | 10 => 1,
         20 => 2,
-        80 | 81 => 4,
+        115 => 8,
         _ => 4,
     };
     let needed = if height > 0 {
@@ -3167,7 +3139,7 @@ fn convert_region(
             src.len()
         ));
     }
-    let mut out = Vec::with_capacity(width * height * 4);
+    let mut out = Vec::with_capacity(width * height * bpp);
     match pixel_format {
         1 => {
             // A8 -> RGBA (0,0,0,a)
@@ -3212,12 +3184,13 @@ fn convert_region(
             Ok((out, width, height))
         }
         _ => {
-            // RGBA8 and unknown formats passed through.
-            if src_stride == width * 4 {
-                return Ok((src[..width * height * 4].to_vec(), width, height));
+            // RGBA8 / RGBA16Float and unknown formats passed through.
+            let row_bytes = width * bpp;
+            if src_stride == row_bytes {
+                return Ok((src[..row_bytes * height].to_vec(), width, height));
             }
             for y in 0..height {
-                let row = &src[y * src_stride..y * src_stride + width * 4];
+                let row = &src[y * src_stride..y * src_stride + row_bytes];
                 out.extend_from_slice(row);
             }
             Ok((out, width, height))
@@ -3234,6 +3207,7 @@ pub struct DirectPresent {
     vao: u32,
     vbo: u32,
     u_tex: i32,
+    u_flip: i32,
 }
 
 #[cfg(target_os = "android")]
@@ -3241,7 +3215,12 @@ pub fn init_direct_present() -> Result<DirectPresent, String> {
     const VS: &str = "#version 300 es\n\
 layout(location=0) in vec2 a_pos;\n\
 out vec2 v_uv;\n\
-void main() { v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+uniform int u_flip;\n\
+void main() {\n\
+  vec2 uv = a_pos * 0.5 + 0.5;\n\
+  v_uv = vec2(uv.x, u_flip != 0 ? 1.0 - uv.y : uv.y);\n\
+  gl_Position = vec4(a_pos, 0.0, 1.0);\n\
+}\n";
     const FS: &str = "#version 300 es\n\
 precision mediump float;\n\
 uniform sampler2D u_tex;\n\
@@ -3269,11 +3248,14 @@ void main() { o_color = vec4(texture(u_tex, v_uv).rgb, 1.0); }\n";
         gl::BindBuffer(gl::ARRAY_BUFFER, 0);
         let name = CString::new("u_tex").unwrap();
         let u_tex = gl::GetUniformLocation(program, name.as_ptr());
+        let flip_name = CString::new("u_flip").unwrap();
+        let u_flip = gl::GetUniformLocation(program, flip_name.as_ptr());
         Ok(DirectPresent {
             program,
             vao,
             vbo,
             u_tex,
+            u_flip,
         })
     }
 }
@@ -3286,6 +3268,7 @@ pub unsafe fn draw_direct_present(
     texture: u32,
     drawable: (i32, i32),
     viewport: (i32, i32, i32, i32),
+    flip_y: bool,
 ) {
     gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
     gl::Disable(gl::DEPTH_TEST);
@@ -3319,6 +3302,7 @@ pub unsafe fn draw_direct_present(
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
     gl::Uniform1i(state.u_tex, 0);
+    gl::Uniform1i(state.u_flip, if flip_y { 1 } else { 0 });
     gl::BindVertexArray(state.vao);
     gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
     gl::BindVertexArray(0);
@@ -3603,11 +3587,7 @@ impl HostMetal {
 
     /// Ensure the presentable texture for `drawable` exists and return its GL
     /// name and size. Used by the direct (no readback) present path.
-    fn drawable_texture(&mut self, drawable: u64) -> Option<(usize, usize, u32)> {
-        let tex_token = match self.objects.get(&drawable) {
-            Some(Obj::Drawable(d)) => d.texture,
-            _ => return None,
-        };
+    fn texture_present_info(&mut self, tex_token: u64) -> Option<(usize, usize, u32)> {
         let mut t = self.get_texture_clone(tex_token).ok()?;
         if t.gl_tex == 0 {
             unsafe {
@@ -3620,6 +3600,14 @@ impl HostMetal {
         Some((t.width.max(1) as usize, t.height.max(1) as usize, t.gl_tex))
     }
 
+    fn drawable_texture(&mut self, drawable: u64) -> Option<(usize, usize, u32)> {
+        let tex_token = match self.objects.get(&drawable) {
+            Some(Obj::Drawable(d)) => d.texture,
+            _ => return None,
+        };
+        self.texture_present_info(tex_token)
+    }
+
     unsafe fn read_drawable_frame(&mut self, drawable: u64) -> Option<(usize, usize, Vec<u8>)> {
         let tex_token = match self.objects.get(&drawable) {
             Some(Obj::Drawable(d)) => d.texture,
@@ -3628,7 +3616,7 @@ impl HostMetal {
         let t = self.get_texture_clone(tex_token).ok()?;
         let w = t.width.max(1) as usize;
         let h = t.height.max(1) as usize;
-        let fbo = self.ensure_fbo(tex_token).ok()?;
+        let fbo = self.ensure_fbo(tex_token, 0, 0).ok()?;
         // Reuse the previous frame's allocation when possible: at high guest
         // render scales the frame is several megabytes and allocating two
         // fresh buffers per frame was a significant part of the frame time.
@@ -3671,7 +3659,7 @@ impl HostMetal {
             ),
             _ => return Ok(()),
         };
-        if self.tgt_trace && !presents.is_empty() && !self.tgt_draws.is_empty() {
+        if self.tgt_trace && !self.tgt_draws.is_empty() {
             let mut items: Vec<_> = self.tgt_draws.drain().collect();
             items.sort();
             let desc: Vec<String> = items
@@ -3692,6 +3680,15 @@ impl HostMetal {
                     self.frame_no,
                     desc.join(" ")
                 );
+            }
+        }
+        if self.direct_present && presents.is_empty() && self.screen_tex != 0 {
+            // Unity 2021.3 reuses one CAMetalDrawable and updates its texture
+            // directly each frame without calling presentDrawable: again.
+            // Present the screen texture on commit so the window keeps showing
+            // the latest rendered frame.
+            if let Some(texture) = self.texture_present_info(self.screen_tex) {
+                self.latest_present_texture = Some(texture);
             }
         }
         for drawable in presents {

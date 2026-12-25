@@ -276,7 +276,27 @@ public:
     // significant speedup for interpreter-heavy guest code.
     user_config.check_halt_on_memory_access = false;
     user_config.check_halt_on_memory_fallback = true;
+    if (std::getenv("POMEHLE_ARM64_NO_GETSET_ELIM") != nullptr) {
+      user_config.optimizations &=
+          ~Dynarmic::OptimizationFlag::GetSetElimination;
+    }
+    if (std::getenv("POMEHLE_ARM64_STRICT_JIT") == nullptr) {
+      // Guest threads are cooperatively scheduled on a single CPU and
+      // rendering/gameplay math does not depend on strict NaN payloads or
+      // dynamic FPCR rounding modes; let Dynarmic emit direct host FP/SIMD
+      // instructions and skip global-monitor bookkeeping on ldxr/stxr.
+      user_config.unsafe_optimizations = true;
+      user_config.optimizations |=
+          Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP |
+          Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN |
+          Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue |
+          Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+    }
     user_config.enable_cycle_counting = true;
+    // Guest timing uses HLE mach_absolute_time/clock_gettime rather than
+    // CNTPCT, and FPCR rounding modes are not used for rendering-critical
+    // math here; skip the extra cycle bookkeeping on CNTPCT reads and allow
+    // dynarmic's accuracy-for-speed FP simplifications.
     user_config.tpidr_el0 = &tpidr_el0;
     user_config.tpidrro_el0 = &tpidrro_el0;
     cpu = std::make_unique<Dynarmic::A64::Jit>(user_config);

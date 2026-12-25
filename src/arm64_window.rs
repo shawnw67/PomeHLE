@@ -59,7 +59,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         };
         let fit = (display_w as f64 / f64::from(screen_size.0))
             .min(display_h as f64 / f64::from(screen_size.1));
-        fit.clamp(1.0, 4.5)
+        fit.clamp(1.0, 2.5)
     });
     #[cfg(not(target_os = "android"))]
     let screen_scale: f64 = env_screen_scale.unwrap_or(1.0);
@@ -67,17 +67,17 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     session.set_screen_size(screen_size);
     session.set_screen_scale(screen_scale);
     session.set_status_bar_orientation(interface_orientation);
-    session.run_main()?;
+
+    // Create the window and portable GL context before run_main(). Unity
+    // 2021.3 can create and upload Metal textures from inside
+    // didFinishLaunching (before run_main() returns), so GL entry points must
+    // already be loaded by the time the guest starts executing. The context
+    // is also made current before every tick/commit below.
     let mut window = Window::new("PomeHLE ARM64 (experimental)", None, None, options, None);
     // ARM64 targets iOS 11; its guest framebuffer is already rotated to the
     // interface orientation, so mouse coordinates must not be rotated again.
     window.set_ios8_coords(true);
 
-    // Portable Metal→GL backend (Android always; macOS when explicitly
-    // selected for testing): Unity creates its Metal device and compiles its
-    // shaders during run_main(), before the window exists. GL calls only
-    // happen once frames are ticked, so the GL context is created here and
-    // made current before every tick/commit.
     let portable_gl = if crate::arm64_metal::portable_backend_selected() {
         #[cfg(target_os = "android")]
         let version = GLVersion::GLES30;
@@ -103,6 +103,8 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     } else {
         None
     };
+
+    session.run_main()?;
 
     let mut last_frame = Instant::now();
     let mut fps_log_time = Instant::now();
@@ -214,13 +216,11 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
             None
         };
         let (width, height, pixels) = session.gles.framebuffer();
-        let colors = {
-            let mut colors = std::collections::HashSet::new();
-            for pixel in pixels.as_chunks::<4>().0 {
-                colors.insert((pixel[0], pixel[1], pixel[2]));
-            }
-            colors.len()
-        };
+        // Scanning the whole software framebuffer (e.g. 1980x1320) every frame
+        // just to detect an all-clear frame costs milliseconds on Android.
+        // Only do it for diagnostic frames or when the software framebuffer is
+        // actually going to be presented (non-direct-present fallback).
+        let mut colors: Option<usize> = trace_frame.then(|| count_framebuffer_colors(pixels));
         if let (Some(forms), Some(timers)) = (debug_forms, debug_timers) {
             let draw_diag = if std::env::var("POMEHLE_ARM64_GLES_RECENT").as_deref() == Ok("1") {
                 session.gles.draw_diagnostics()
@@ -228,9 +228,10 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 String::new()
             };
             eprintln!(
-                "[arm64-window] frame={frame_number} fb={}x{} colors={colors} calls={} unknown={} gl_state={gl_state:?} forms={forms:?} timers={timers:?} first_draw={:?} timer={:?} hud={:?} {draw_diag}",
+                "[arm64-window] frame={frame_number} fb={}x{} colors={} calls={} unknown={} gl_state={gl_state:?} forms={forms:?} timers={timers:?} first_draw={:?} timer={:?} hud={:?} {draw_diag}",
                 width,
                 height,
+                colors.unwrap_or(0),
                 session.gles.calls,
                 session.gles.unknown.len(),
                 session.gles.first_draw,
@@ -251,8 +252,9 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
             if let Some((metal_width, metal_height, texture)) = session.metal_frame_texture() {
                 // SAFETY: the portable GL context is current (made current
                 // above before tick) and owns `texture`.
+                let flip_y = session.metal_frame_texture_flip_y();
                 unsafe {
-                    window.present_arm64_gl_texture(metal_width, metal_height, texture);
+                    window.present_arm64_gl_texture(metal_width, metal_height, texture, flip_y);
                 }
                 true
             } else {
@@ -264,6 +266,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
             if let Some((metal_width, metal_height, metal_pixels)) = session.metal_frame_ref() {
                 window.present_arm64_frame(metal_width, metal_height, metal_pixels);
             } else {
+                let colors = *colors.get_or_insert_with(|| count_framebuffer_colors(pixels));
                 let present_pixels: &[u8] = if colors > 1 {
                     last_good_frame = Some(pixels.to_vec());
                     pixels
@@ -305,6 +308,14 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
             last_frame = now;
         }
     }
+}
+
+fn count_framebuffer_colors(pixels: &[u8]) -> usize {
+    let mut colors = std::collections::HashSet::new();
+    for pixel in pixels.as_chunks::<4>().0 {
+        colors.insert((pixel[0], pixel[1], pixel[2]));
+    }
+    colors.len()
 }
 
 /// Optional debug override for the guest screen size, `WxH` in interface

@@ -14,6 +14,71 @@ use std::collections::{HashMap, HashSet};
 use crate::mem64::Mem64;
 use crate::objc64::Objc64Runtime;
 
+/// Block geometry `(width, height, bytes_per_block)` for Metal compressed
+/// pixel formats. Metal's `MTLRegion` is always expressed in pixels, including
+/// for compressed textures, so the guest byte span of a `replaceRegion:` call
+/// must be computed in whole blocks rather than pixel rows.
+pub(crate) fn compressed_block_geometry(pixel_format: u32) -> Option<(u64, u64, u64)> {
+    // ETC2 / EAC (4x4 blocks). Values from MTLPixelFormat.h.
+    match pixel_format {
+        170 | 172 | 174 | 176 | 180 | 181 | 182 | 183 => Some((4, 4, 8)),
+        178 | 179 => Some((4, 4, 16)),
+        _ => {
+            // ASTC: sRGB, LDR and HDR families share block dimensions and
+            // 16-byte blocks; only the enum numbers differ.
+            let dims = match pixel_format {
+                186 | 204 | 222 => (4, 4),
+                187 | 205 | 223 => (5, 4),
+                188 | 206 | 224 => (5, 5),
+                189 | 207 | 225 => (6, 5),
+                190 | 208 | 226 => (6, 6),
+                192 | 210 | 228 => (8, 5),
+                193 | 211 | 229 => (8, 6),
+                194 | 212 | 230 => (8, 8),
+                195 | 213 | 231 => (10, 5),
+                196 | 214 | 232 => (10, 6),
+                197 | 215 | 233 => (10, 8),
+                198 | 216 | 234 => (10, 10),
+                199 | 217 | 235 => (12, 10),
+                200 | 218 | 236 => (12, 12),
+                _ => return None,
+            };
+            Some((dims.0, dims.1, 16))
+        }
+    }
+}
+
+/// Guest bytes consumed by a texture upload for `region_size = [w, h, depth]`.
+pub(crate) fn region_upload_len(
+    pixel_format: u32,
+    region_size: [u64; 3],
+    bytes_per_row: u64,
+    bytes_per_image: Option<u64>,
+) -> usize {
+    let depth = region_size[2].max(1) as usize;
+    let row_bytes = bytes_per_row as usize;
+    let (rows, slice_bytes) = match compressed_block_geometry(pixel_format) {
+        Some((_, block_h, _)) => {
+            let blocks_h = (region_size[1].max(1) + block_h - 1) / block_h;
+            let bytes = row_bytes.saturating_mul(blocks_h as usize);
+            (blocks_h as usize, bytes)
+        }
+        None => {
+            let rows = region_size[1].max(1) as usize;
+            (rows, row_bytes.saturating_mul(rows))
+        }
+    };
+    let _ = rows;
+    if depth <= 1 {
+        slice_bytes
+    } else {
+        let image_bytes = bytes_per_image.unwrap_or(slice_bytes as u64) as usize;
+        image_bytes
+            .saturating_mul(depth - 1)
+            .saturating_add(slice_bytes)
+    }
+}
+
 /// Reply from a host Metal call. Most methods return a scalar in x0, but
 /// CGFloat/CGSize/CGRect return in d0..d3 and MTLSize uses the indirect sret
 /// pointer in x8.
@@ -62,6 +127,21 @@ mod imp {
             destination_level: u64,
             destination_origin: *const u64,
             options: u64,
+        ) -> u64;
+
+        fn PomeHLE_metal_blit_copy_from_texture_to_buffer(
+            msg_send_addr: u64,
+            receiver: u64,
+            selector: u64,
+            source_texture: u64,
+            source_slice: u64,
+            source_level: u64,
+            source_origin: *const u64,
+            source_size: *const u64,
+            to_buffer: u64,
+            destination_offset: u64,
+            destination_bytes_per_row: u64,
+            destination_bytes_per_image: u64,
         ) -> u64;
     }
 
@@ -351,6 +431,8 @@ mod imp {
         released_buffers: Vec<u64>,
         completed_blocks: HashMap<u64, Vec<u64>>,
         completed_block_queue: Vec<u64>,
+        pending_buffer_readbacks: Vec<u64>,
+        command_readbacks: HashMap<u64, Vec<u64>>,
         pub(crate) latest_frame: Option<(usize, usize, Vec<u8>)>,
         class_cametal_layer: u64,
         class_nsstring: u64,
@@ -401,14 +483,17 @@ mod imp {
                     current_drawable: None,
                     command_presents: HashMap::new(),
                     temps: Vec::new(),
-                    // Well above the ARM64 guest's images, ObjC arena and heap.
-                    shadow_next: 0x10_0000_0000,
+                    // Well above the ARM64 guest's images, ObjC arena and heap,
+                    // while staying within 36-bit VA space on macOS & Android.
+                    shadow_next: 0xa_0000_0000,
                     shadow_ranges: Vec::new(),
                     shadow_free: Vec::new(),
                     frame_buffers: HashSet::new(),
                     released_buffers: Vec::new(),
                     completed_blocks: HashMap::new(),
                     completed_block_queue: Vec::new(),
+                    pending_buffer_readbacks: Vec::new(),
+                    command_readbacks: HashMap::new(),
                     latest_frame: None,
                     class_cametal_layer,
                     class_nsstring,
@@ -506,6 +591,9 @@ mod imp {
         pub fn frame_texture(&self) -> Option<(usize, usize, u32)> {
             None
         }
+        pub fn frame_texture_flip_y(&self) -> bool {
+            false
+        }
 
         unsafe fn host_string_to_owned(&mut self, obj: u64, sel_name: &str) -> Option<String> {
             let string = if sel_name == "name" && is_kind_of(obj, "NSString") {
@@ -562,11 +650,13 @@ mod imp {
             if self.host_objects.contains(&ptr) && is_kind_of(ptr, "NSString") {
                 return ptr;
             }
-            if let Ok(Some(text)) = objc.read_string_object(mem, ptr) {
-                let c = match CString::new(text) {
-                    Ok(c) => c,
-                    Err(_) => return 0,
-                };
+            if let Ok(Some(mut text)) = objc.read_string_object(mem, ptr) {
+                // Guest strings occasionally carry a trailing NUL in their
+                // explicit length (Unity's shader sources do). init methods
+                // that take C strings would truncate or reject them.
+                while text.ends_with('\0') {
+                    text.pop();
+                }
                 let cls = self.class_nsstring;
                 if cls == 0 {
                     return 0;
@@ -575,6 +665,20 @@ mod imp {
                 if allocated == 0 {
                     return 0;
                 }
+                if text.as_bytes().contains(&0) {
+                    let bytes = text.as_bytes();
+                    return send_u3(
+                        allocated,
+                        host_sel("initWithBytes:length:encoding:"),
+                        bytes.as_ptr() as u64,
+                        bytes.len() as u64,
+                        4, // NSUTF8StringEncoding
+                    );
+                }
+                let c = match CString::new(text) {
+                    Ok(c) => c,
+                    Err(_) => return 0,
+                };
                 return send_u1(
                     allocated,
                     host_sel("initWithUTF8String:"),
@@ -900,6 +1004,20 @@ mod imp {
             }
         }
 
+        /// Copy a host MTLBuffer's contents back into the guest-visible
+        /// shadow after a GPU blit has written into it (texture readback).
+        unsafe fn sync_buffer_from_host(&self, buffer: u64, mem: &mut Mem64) {
+            let Some(shadow) = self.buffers.get(&buffer) else {
+                return;
+            };
+            let contents = send_u0(buffer, host_sel("contents"));
+            if contents == 0 {
+                return;
+            }
+            let bytes = std::slice::from_raw_parts(contents as *const u8, shadow.length);
+            let _ = mem.write_bytes(shadow.guest_ptr, bytes);
+        }
+
         /// Copy the guest shadow of every buffer bound to the encoder (and,
         /// for indexed draws, the current slice of the index buffer) into the
         /// matching host MTLBuffer. Unity writes dynamic vertex/index data
@@ -1182,7 +1300,9 @@ mod imp {
                 }
                 if actual_receiver == receiver {
                     if let Some(class_name) = objc.object_class(receiver) {
-                        if class_name == "CAEAGLLayer" && is_metal_layer_selector(selector) {
+                        if class_name == "CAEAGLLayer"
+                            && crate::arm64_metal_common::is_metal_layer_selector(selector)
+                        {
                             // Adopt the guest layer object as a host
                             // CAMetalLayer.
                             let cls = self.class_cametal_layer;
@@ -1711,7 +1831,9 @@ mod imp {
                 _ => {}
             }
             let receiver_is_metal_layer = is_kind_of(receiver, "CAMetalLayer");
-            if is_metal_layer_selector(selector) && receiver_is_metal_layer {
+            if crate::arm64_metal_common::is_metal_layer_selector(selector)
+                && receiver_is_metal_layer
+            {
                 self.layers.entry(receiver).or_default();
             }
 
@@ -1863,6 +1985,17 @@ mod imp {
                 }
                 return reply(0);
             }
+            if selector == "waitUntilCompleted" || selector == "waitUntilScheduled" {
+                send_u0(receiver, host_sel(selector));
+                if selector == "waitUntilCompleted" {
+                    if let Some(buffers) = self.command_readbacks.remove(&receiver) {
+                        for buffer in buffers {
+                            self.sync_buffer_from_host(buffer, mem);
+                        }
+                    }
+                }
+                return reply(0);
+            }
             if selector == "commit" {
                 self.flush_draw_debug(mem, self.frame_no + 1, self.frame_draws);
                 self.sync_buffers(mem);
@@ -1874,12 +2007,23 @@ mod imp {
                 if self.trace {
                     eprintln!("[metal] commit host-call done");
                 }
+                let pending_readbacks = std::mem::take(&mut self.pending_buffer_readbacks);
+                if !pending_readbacks.is_empty() {
+                    self.command_readbacks
+                        .entry(receiver)
+                        .or_default()
+                        .extend(pending_readbacks);
+                }
                 let drawable = self.command_presents.remove(&receiver);
                 let has_completed_blocks = self
                     .completed_blocks
                     .get(&receiver)
                     .map_or(false, |blocks| !blocks.is_empty());
-                if drawable.is_some() || has_completed_blocks {
+                let has_readbacks = self
+                    .command_readbacks
+                    .get(&receiver)
+                    .map_or(false, |buffers| !buffers.is_empty());
+                if drawable.is_some() || has_completed_blocks || has_readbacks {
                     // Wait for GPU completion before reading back the drawable.
                     if self.trace {
                         eprintln!("[metal] commit wait begin");
@@ -1887,6 +2031,11 @@ mod imp {
                     send_u0(receiver, host_sel("waitUntilCompleted"));
                     if self.trace {
                         eprintln!("[metal] commit wait done");
+                    }
+                }
+                if let Some(buffers) = self.command_readbacks.remove(&receiver) {
+                    for buffer in buffers {
+                        self.sync_buffer_from_host(buffer, mem);
                     }
                 }
                 if let Some(blocks) = self.completed_blocks.remove(&receiver) {
@@ -1962,8 +2111,17 @@ mod imp {
             if selector == "newLibraryWithSource:options:error:" {
                 let source = self.guest_string_to_host(objc, mem, a0);
                 if source == 0 {
+                    let raw = mem.read_bytes(a0, 64).unwrap_or_default();
+                    let parsed = objc.read_string_object(mem, a0);
+                    let preview = parsed.as_ref().ok().and_then(|o| o.as_ref()).map(|s| {
+                        format!(
+                            "len={} head={:?}",
+                            s.len(),
+                            s.chars().take(40).collect::<String>()
+                        )
+                    });
                     return Err(format!(
-                        "newLibraryWithSource: could not convert source string at {a0:#x}"
+                        "newLibraryWithSource: could not convert source string at {a0:#x} raw={raw:02x?} parsed={parsed:?} preview={preview:?}"
                     ));
                 }
                 let mut host_error: u64 = 0;
@@ -2182,12 +2340,12 @@ mod imp {
                 }
                 let region = MtlRegion { origin, size };
                 let row = a3 as usize;
-                let rows = size[1].max(1) as usize;
-                let len = row.saturating_mul(rows);
+                let pf = send_u0(receiver, host_sel("pixelFormat")) as u32;
+                let len = region_upload_len(pf, size, a3, None);
                 let pixels = mem.read_bytes(a2, len).unwrap_or_default();
                 if pixels.len() < len {
                     return Err(format!(
-                        "replaceRegion: could not read {len} guest bytes at {a2:#x}"
+                        "replaceRegion: could not read {len} guest bytes at {a2:#x} fmt={pf} origin={origin:?} size={size:?} row={row}"
                     ));
                 }
                 if self.trace || self.draw_trace {
@@ -2214,12 +2372,12 @@ mod imp {
                 }
                 let region = MtlRegion { origin, size };
                 let row = a4 as usize;
-                let rows = size[1].max(1) as usize;
-                let len = row.saturating_mul(rows);
+                let pf = send_u0(receiver, host_sel("pixelFormat")) as u32;
+                let len = region_upload_len(pf, size, a4, Some(a5));
                 let pixels = mem.read_bytes(a3, len).unwrap_or_default();
                 if pixels.len() < len {
                     return Err(format!(
-                        "replaceRegion(slice): could not read {len} guest bytes at {a3:#x}"
+                        "replaceRegion(slice): could not read {len} guest bytes at {a3:#x} fmt={pf} origin={origin:?} size={size:?} row={row} image={a5}"
                     ));
                 }
                 if self.trace || self.draw_trace {
@@ -2301,6 +2459,81 @@ mod imp {
             }
 
             // --- Blit copies ---------------------------------------------
+            if selector
+                == "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"
+            {
+                let origin_bytes = if a3 != 0 {
+                    mem.read_bytes(a3, 24).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let size_bytes = if a4 != 0 {
+                    mem.read_bytes(a4, 24).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if origin_bytes.len() != 24 || size_bytes.len() != 24 {
+                    return Err(format!(
+                        "copyFromTexture: could not read guest MTLOrigin/MTLSize at {a3:#x}/{a4:#x}"
+                    ));
+                }
+                let mut source_origin = [0u64; 3];
+                let mut source_size = [0u64; 3];
+                for index in 0..3 {
+                    source_origin[index] = u64::from_le_bytes(
+                        origin_bytes[index * 8..index * 8 + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    source_size[index] = u64::from_le_bytes(
+                        size_bytes[index * 8..index * 8 + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                }
+                // destinationOffset, destinationBytesPerRow and
+                // destinationBytesPerImage are stack arguments beyond x2..x7.
+                let stack_bytes = mem.read_bytes(stack_sp, 24).unwrap_or_default();
+                if stack_bytes.len() != 24 {
+                    return Err(format!(
+                        "copyFromTexture: could not read guest stack args at {stack_sp:#x}"
+                    ));
+                }
+                let mut stack_words = [0u64; 3];
+                for index in 0..3 {
+                    stack_words[index] = u64::from_le_bytes(
+                        stack_bytes[index * 8..index * 8 + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                }
+                let destination_offset = stack_words[0];
+                let destination_bytes_per_row = stack_words[1];
+                let destination_bytes_per_image = stack_words[2];
+                if self.trace || self.draw_trace {
+                    eprintln!(
+                        "[metal] copyFromTexture tex={a0:#x} slice={a1} level={a2} origin={source_origin:?} size={source_size:?} buf={a5:#x} off={destination_offset} bpr={destination_bytes_per_row} bpi={destination_bytes_per_image} sp={stack_sp:#x}"
+                    );
+                }
+                let ret = PomeHLE_metal_blit_copy_from_texture_to_buffer(
+                    msg_send_addr() as u64,
+                    receiver,
+                    host_sel(selector),
+                    a0,
+                    a1,
+                    a2,
+                    source_origin.as_ptr(),
+                    source_size.as_ptr(),
+                    a5,
+                    destination_offset,
+                    destination_bytes_per_row,
+                    destination_bytes_per_image,
+                );
+                if a5 != 0 && self.buffers.contains_key(&a5) {
+                    self.pending_buffer_readbacks.push(a5);
+                }
+                return reply(ret);
+            }
             if selector
                 == "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:"
             {
@@ -2937,112 +3170,297 @@ mod imp {
             std::mem::take(&mut self.completed_block_queue)
         }
     }
-
-    fn is_metal_layer_selector(selector: &str) -> bool {
-        matches!(
-            selector,
-            "setDevice:"
-                | "device"
-                | "setPixelFormat:"
-                | "pixelFormat"
-                | "setFramebufferOnly:"
-                | "framebufferOnly"
-                | "setDrawableSize:"
-                | "drawableSize"
-                | "nextDrawable"
-                | "setContentsScale:"
-                | "contentsScale"
-                | "setAllowsNextDrawableTimeout:"
-                | "setMaximumDrawableCount:"
-                | "setOpaque:"
-        )
-    }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// Common interface between the Metal HLE backends. Implemented by the
+/// native macOS Metal host, the portable Metal→GL(ES) host and the portable
+/// Metal→Vulkan host so `HostMetal` can select any of them at runtime.
+pub trait MetalBackend {
+    fn resolve_class(&mut self, name: &str) -> Option<u64>;
+    fn create_default_device(&mut self) -> u64;
+    fn alloc_host_class(&mut self, class: u64, init: bool) -> Option<u64>;
+    fn is_host_receiver(&self, receiver: u64) -> bool;
+    fn system_framework_is_hosted(&self, path: &str) -> bool;
+    fn frame_snapshot(&self) -> Option<(usize, usize, Vec<u8>)>;
+    fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])>;
+    fn set_direct_present(&mut self, on: bool);
+    fn frame_texture(&self) -> Option<(usize, usize, u32)>;
+    /// Whether the direct-present texture is top-down (Vulkan AHB) and must
+    /// be flipped by the host present shader.
+    fn frame_texture_flip_y(&self) -> bool {
+        false
+    }
+    /// Objective-C autorelease pool hooks used by HLE `_objc_autoreleasePool*`
+    /// calls so host Metal objects are not leaked when a pool drains.
+    fn autorelease_pool_push(&mut self) {}
+    fn autorelease_pool_pop(&mut self) {}
+    unsafe fn try_dispatch(
+        &mut self,
+        objc: &mut Objc64Runtime,
+        mem: &mut Mem64,
+        receiver: u64,
+        selector: &str,
+        args: &[u64],
+        vectors: &[[u64; 2]; 8],
+        stack_sp: u64,
+    ) -> Option<Result<MetalReply, String>>;
+    fn take_present(&mut self) -> Option<(usize, usize, Vec<u8>)>;
+    fn take_completed_blocks(&mut self) -> Vec<u64>;
+}
+
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 mod portable_dispatch {
     use super::*;
 
-    /// True when the portable Metal→GL backend is selected on macOS for
-    /// development/testing (`POMEHLE_ARM64_METAL_BACKEND=gles`).
-    pub fn portable_selected() -> bool {
-        matches!(
-            std::env::var("POMEHLE_ARM64_METAL_BACKEND").as_deref(),
-            Ok("gles") | Ok("gl") | Ok("1")
-        )
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    impl MetalBackend for super::imp::HostMetal {
+        fn resolve_class(&mut self, name: &str) -> Option<u64> {
+            super::imp::HostMetal::resolve_class(self, name)
+        }
+        fn create_default_device(&mut self) -> u64 {
+            super::imp::HostMetal::create_default_device(self)
+        }
+        fn alloc_host_class(&mut self, class: u64, init: bool) -> Option<u64> {
+            super::imp::HostMetal::alloc_host_class(self, class, init)
+        }
+        fn is_host_receiver(&self, receiver: u64) -> bool {
+            super::imp::HostMetal::is_host_receiver(self, receiver)
+        }
+        fn system_framework_is_hosted(&self, path: &str) -> bool {
+            super::imp::HostMetal::system_framework_is_hosted(self, path)
+        }
+        fn frame_snapshot(&self) -> Option<(usize, usize, Vec<u8>)> {
+            super::imp::HostMetal::frame_snapshot(self)
+        }
+        fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
+            super::imp::HostMetal::frame_snapshot_ref(self)
+        }
+        fn set_direct_present(&mut self, on: bool) {
+            super::imp::HostMetal::set_direct_present(self, on)
+        }
+        fn frame_texture(&self) -> Option<(usize, usize, u32)> {
+            super::imp::HostMetal::frame_texture(self)
+        }
+        unsafe fn try_dispatch(
+            &mut self,
+            objc: &mut Objc64Runtime,
+            mem: &mut Mem64,
+            receiver: u64,
+            selector: &str,
+            args: &[u64],
+            vectors: &[[u64; 2]; 8],
+            stack_sp: u64,
+        ) -> Option<Result<MetalReply, String>> {
+            super::imp::HostMetal::try_dispatch(
+                self, objc, mem, receiver, selector, args, vectors, stack_sp,
+            )
+        }
+        fn take_present(&mut self) -> Option<(usize, usize, Vec<u8>)> {
+            super::imp::HostMetal::take_present(self)
+        }
+        fn take_completed_blocks(&mut self) -> Vec<u64> {
+            super::imp::HostMetal::take_completed_blocks(self)
+        }
+    }
+
+    impl MetalBackend for crate::arm64_metal_gles::HostMetal {
+        fn resolve_class(&mut self, name: &str) -> Option<u64> {
+            crate::arm64_metal_gles::HostMetal::resolve_class(self, name)
+        }
+        fn create_default_device(&mut self) -> u64 {
+            crate::arm64_metal_gles::HostMetal::create_default_device(self)
+        }
+        fn alloc_host_class(&mut self, class: u64, init: bool) -> Option<u64> {
+            crate::arm64_metal_gles::HostMetal::alloc_host_class(self, class, init)
+        }
+        fn is_host_receiver(&self, receiver: u64) -> bool {
+            crate::arm64_metal_gles::HostMetal::is_host_receiver(self, receiver)
+        }
+        fn system_framework_is_hosted(&self, path: &str) -> bool {
+            crate::arm64_metal_gles::HostMetal::system_framework_is_hosted(self, path)
+        }
+        fn frame_snapshot(&self) -> Option<(usize, usize, Vec<u8>)> {
+            crate::arm64_metal_gles::HostMetal::frame_snapshot(self)
+        }
+        fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
+            crate::arm64_metal_gles::HostMetal::frame_snapshot_ref(self)
+        }
+        fn set_direct_present(&mut self, on: bool) {
+            crate::arm64_metal_gles::HostMetal::set_direct_present(self, on)
+        }
+        fn frame_texture(&self) -> Option<(usize, usize, u32)> {
+            crate::arm64_metal_gles::HostMetal::frame_texture(self)
+        }
+        unsafe fn try_dispatch(
+            &mut self,
+            objc: &mut Objc64Runtime,
+            mem: &mut Mem64,
+            receiver: u64,
+            selector: &str,
+            args: &[u64],
+            vectors: &[[u64; 2]; 8],
+            stack_sp: u64,
+        ) -> Option<Result<MetalReply, String>> {
+            crate::arm64_metal_gles::HostMetal::try_dispatch(
+                self, objc, mem, receiver, selector, args, vectors, stack_sp,
+            )
+        }
+        fn take_present(&mut self) -> Option<(usize, usize, Vec<u8>)> {
+            crate::arm64_metal_gles::HostMetal::take_present(self)
+        }
+        fn take_completed_blocks(&mut self) -> Vec<u64> {
+            crate::arm64_metal_gles::HostMetal::take_completed_blocks(self)
+        }
+    }
+
+    impl MetalBackend for crate::arm64_metal_vulkan::HostMetal {
+        fn resolve_class(&mut self, name: &str) -> Option<u64> {
+            crate::arm64_metal_vulkan::HostMetal::resolve_class(self, name)
+        }
+        fn create_default_device(&mut self) -> u64 {
+            crate::arm64_metal_vulkan::HostMetal::create_default_device(self)
+        }
+        fn alloc_host_class(&mut self, class: u64, init: bool) -> Option<u64> {
+            crate::arm64_metal_vulkan::HostMetal::alloc_host_class(self, class, init)
+        }
+        fn is_host_receiver(&self, receiver: u64) -> bool {
+            crate::arm64_metal_vulkan::HostMetal::is_host_receiver(self, receiver)
+        }
+        fn system_framework_is_hosted(&self, path: &str) -> bool {
+            crate::arm64_metal_vulkan::HostMetal::system_framework_is_hosted(self, path)
+        }
+        fn frame_snapshot(&self) -> Option<(usize, usize, Vec<u8>)> {
+            crate::arm64_metal_vulkan::HostMetal::frame_snapshot(self)
+        }
+        fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
+            crate::arm64_metal_vulkan::HostMetal::frame_snapshot_ref(self)
+        }
+        fn set_direct_present(&mut self, on: bool) {
+            crate::arm64_metal_vulkan::HostMetal::set_direct_present(self, on)
+        }
+        fn frame_texture(&self) -> Option<(usize, usize, u32)> {
+            crate::arm64_metal_vulkan::HostMetal::frame_texture(self)
+        }
+        fn frame_texture_flip_y(&self) -> bool {
+            crate::arm64_metal_vulkan::HostMetal::frame_texture_flip_y(self)
+        }
+        fn autorelease_pool_push(&mut self) {
+            crate::arm64_metal_vulkan::HostMetal::autorelease_pool_push(self)
+        }
+        fn autorelease_pool_pop(&mut self) {
+            crate::arm64_metal_vulkan::HostMetal::autorelease_pool_pop(self)
+        }
+        unsafe fn try_dispatch(
+            &mut self,
+            objc: &mut Objc64Runtime,
+            mem: &mut Mem64,
+            receiver: u64,
+            selector: &str,
+            args: &[u64],
+            vectors: &[[u64; 2]; 8],
+            stack_sp: u64,
+        ) -> Option<Result<MetalReply, String>> {
+            crate::arm64_metal_vulkan::HostMetal::try_dispatch(
+                self, objc, mem, receiver, selector, args, vectors, stack_sp,
+            )
+        }
+        fn take_present(&mut self) -> Option<(usize, usize, Vec<u8>)> {
+            crate::arm64_metal_vulkan::HostMetal::take_present(self)
+        }
+        fn take_completed_blocks(&mut self) -> Vec<u64> {
+            crate::arm64_metal_vulkan::HostMetal::take_completed_blocks(self)
+        }
+    }
+
+    fn backend_choice() -> &'static str {
+        match std::env::var("POMEHLE_ARM64_METAL_BACKEND")
+            .ok()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "gles" | "gl" | "1" => "gles",
+            "vulkan" | "vk" => "vulkan",
+            "metal" | "native" => "metal",
+            _ => {
+                if cfg!(target_os = "android") {
+                    "gles"
+                } else {
+                    "metal"
+                }
+            }
+        }
     }
 
     pub struct HostMetal {
-        backend: Backend,
-    }
-
-    enum Backend {
-        Native(super::imp::HostMetal),
-        Gles(crate::arm64_metal_gles::HostMetal),
+        backend: Box<dyn MetalBackend>,
+        kind: &'static str,
     }
 
     impl HostMetal {
         pub fn new() -> Self {
-            let backend = if portable_selected() {
-                Backend::Gles(crate::arm64_metal_gles::HostMetal::new())
-            } else {
-                Backend::Native(super::imp::HostMetal::new())
+            let choice = backend_choice();
+            let (backend, kind): (Box<dyn MetalBackend>, &'static str) = match choice {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                "metal" => (Box::new(super::imp::HostMetal::new()), "native-metal"),
+                "vulkan" => match crate::arm64_metal_vulkan::HostMetal::try_new() {
+                    Ok(b) => (Box::new(b), "vulkan"),
+                    Err(e) => {
+                        log!(
+                            "[arm64-metal] Vulkan backend unavailable ({e}); falling back to GLES"
+                        );
+                        (
+                            Box::new(crate::arm64_metal_gles::HostMetal::new()),
+                            "gles-fallback",
+                        )
+                    }
+                },
+                _ => (Box::new(crate::arm64_metal_gles::HostMetal::new()), "gles"),
             };
-            Self { backend }
+            log!("[arm64-metal] backend selected: {kind}");
+            Self { backend, kind }
+        }
+        pub fn kind(&self) -> &'static str {
+            self.kind
         }
         pub fn resolve_class(&mut self, name: &str) -> Option<u64> {
-            match &mut self.backend {
-                Backend::Native(b) => b.resolve_class(name),
-                Backend::Gles(b) => b.resolve_class(name),
-            }
+            self.backend.resolve_class(name)
         }
         pub fn create_default_device(&mut self) -> u64 {
-            match &mut self.backend {
-                Backend::Native(b) => b.create_default_device(),
-                Backend::Gles(b) => b.create_default_device(),
-            }
+            self.backend.create_default_device()
         }
         pub fn alloc_host_class(&mut self, class: u64, init: bool) -> Option<u64> {
-            match &mut self.backend {
-                Backend::Native(b) => b.alloc_host_class(class, init),
-                Backend::Gles(b) => b.alloc_host_class(class, init),
-            }
+            self.backend.alloc_host_class(class, init)
         }
         pub fn is_host_receiver(&self, receiver: u64) -> bool {
-            match &self.backend {
-                Backend::Native(b) => b.is_host_receiver(receiver),
-                Backend::Gles(b) => b.is_host_receiver(receiver),
-            }
+            self.backend.is_host_receiver(receiver)
         }
         pub fn system_framework_is_hosted(&self, path: &str) -> bool {
-            match &self.backend {
-                Backend::Native(b) => b.system_framework_is_hosted(path),
-                Backend::Gles(b) => b.system_framework_is_hosted(path),
-            }
+            self.backend.system_framework_is_hosted(path)
         }
         pub fn frame_snapshot(&self) -> Option<(usize, usize, Vec<u8>)> {
-            match &self.backend {
-                Backend::Native(b) => b.frame_snapshot(),
-                Backend::Gles(b) => b.frame_snapshot(),
-            }
+            self.backend.frame_snapshot()
         }
         pub fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
-            match &self.backend {
-                Backend::Native(b) => b.frame_snapshot_ref(),
-                Backend::Gles(b) => b.frame_snapshot_ref(),
-            }
+            self.backend.frame_snapshot_ref()
         }
         pub fn set_direct_present(&mut self, on: bool) {
-            match &mut self.backend {
-                Backend::Native(b) => b.set_direct_present(on),
-                Backend::Gles(b) => b.set_direct_present(on),
-            }
+            self.backend.set_direct_present(on)
         }
         pub fn frame_texture(&self) -> Option<(usize, usize, u32)> {
-            match &self.backend {
-                Backend::Native(b) => b.frame_texture(),
-                Backend::Gles(b) => b.frame_texture(),
-            }
+            self.backend.frame_texture()
+        }
+        pub fn frame_texture_flip_y(&self) -> bool {
+            self.backend.frame_texture_flip_y()
+        }
+        pub fn autorelease_pool_push(&mut self) {
+            self.backend.autorelease_pool_push()
+        }
+        pub fn autorelease_pool_pop(&mut self) {
+            self.backend.autorelease_pool_pop()
         }
         pub unsafe fn try_dispatch(
             &mut self,
@@ -3054,41 +3472,41 @@ mod portable_dispatch {
             vectors: &[[u64; 2]; 8],
             stack_sp: u64,
         ) -> Option<Result<MetalReply, String>> {
-            match &mut self.backend {
-                Backend::Native(b) => {
-                    b.try_dispatch(objc, mem, receiver, selector, args, vectors, stack_sp)
-                }
-                Backend::Gles(b) => {
-                    b.try_dispatch(objc, mem, receiver, selector, args, vectors, stack_sp)
-                }
-            }
+            self.backend
+                .try_dispatch(objc, mem, receiver, selector, args, vectors, stack_sp)
         }
         pub fn take_present(&mut self) -> Option<(usize, usize, Vec<u8>)> {
-            match &mut self.backend {
-                Backend::Native(b) => b.take_present(),
-                Backend::Gles(b) => b.take_present(),
-            }
+            self.backend.take_present()
         }
         pub fn take_completed_blocks(&mut self) -> Vec<u64> {
-            match &mut self.backend {
-                Backend::Native(b) => b.take_completed_blocks(),
-                Backend::Gles(b) => b.take_completed_blocks(),
-            }
+            self.backend.take_completed_blocks()
         }
+    }
+
+    /// True when any portable (non-native-Metal) backend is selected, so the
+    /// window must load a GL context for direct present / shim glue.
+    pub fn portable_selected() -> bool {
+        matches!(backend_choice(), "gles" | "vulkan")
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn portable_backend_selected() -> bool {
+        // Android always creates the GL context: it is used both by the GLES
+        // backend and by the CPU-readback present path of the Vulkan backend.
+        true
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use portable_dispatch::{portable_selected as portable_backend_selected, HostMetal};
-
-#[cfg(target_os = "android")]
-pub use crate::arm64_metal_gles::HostMetal;
-
-#[cfg(target_os = "android")]
-pub fn portable_backend_selected() -> bool {
-    true
-}
-
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub use portable_dispatch::portable_selected as portable_backend_selected;
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub use portable_dispatch::HostMetal;
 #[cfg(not(any(
     target_os = "android",
     all(target_os = "macos", target_arch = "aarch64")
@@ -3126,6 +3544,9 @@ mod stub {
         pub fn set_direct_present(&mut self, _on: bool) {}
         pub fn frame_texture(&self) -> Option<(usize, usize, u32)> {
             None
+        }
+        pub fn frame_texture_flip_y(&self) -> bool {
+            false
         }
         pub unsafe fn try_dispatch(
             &mut self,

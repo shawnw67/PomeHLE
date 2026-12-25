@@ -168,6 +168,26 @@ uint64_t PomeHLE_metal_blit_copy_from_buffer(
             destination_level, origin, options);
 }
 
+typedef uint64_t (*PomeHLEBlitCopyTexToBufFn)(
+    uint64_t, uint64_t, uint64_t source_texture, uint64_t source_slice,
+    uint64_t source_level, PomeHLEMtlOrigin source_origin,
+    PomeHLEMtlSize source_size, uint64_t to_buffer, uint64_t destination_offset,
+    uint64_t destination_bytes_per_row, uint64_t destination_bytes_per_image);
+
+uint64_t PomeHLE_metal_blit_copy_from_texture_to_buffer(
+    uint64_t msg_send_addr, uint64_t self, uint64_t sel,
+    uint64_t source_texture, uint64_t source_slice, uint64_t source_level,
+    const uint64_t *source_origin, const uint64_t *source_size,
+    uint64_t to_buffer, uint64_t destination_offset,
+    uint64_t destination_bytes_per_row, uint64_t destination_bytes_per_image) {
+  PomeHLEMtlOrigin origin{source_origin[0], source_origin[1], source_origin[2]};
+  PomeHLEMtlSize size{source_size[0], source_size[1], source_size[2]};
+  auto fn = reinterpret_cast<PomeHLEBlitCopyTexToBufFn>(msg_send_addr);
+  return fn(self, sel, source_texture, source_slice, source_level, origin, size,
+            to_buffer, destination_offset, destination_bytes_per_row,
+            destination_bytes_per_image);
+}
+
 } // extern "C"
 
 #elif defined(__ANDROID__) && defined(__aarch64__)
@@ -340,6 +360,26 @@ uint64_t PomeHLE_metal_blit_copy_from_buffer(
   return fn(self, sel, source_buffer, source_offset, source_bytes_per_row,
             source_bytes_per_image, size, to_texture, destination_slice,
             destination_level, origin, options);
+}
+
+typedef uint64_t (*PomeHLEBlitCopyTexToBufFn)(
+    uint64_t, uint64_t, uint64_t source_texture, uint64_t source_slice,
+    uint64_t source_level, PomeHLEMtlOrigin source_origin,
+    PomeHLEMtlSize source_size, uint64_t to_buffer, uint64_t destination_offset,
+    uint64_t destination_bytes_per_row, uint64_t destination_bytes_per_image);
+
+uint64_t PomeHLE_metal_blit_copy_from_texture_to_buffer(
+    uint64_t msg_send_addr, uint64_t self, uint64_t sel,
+    uint64_t source_texture, uint64_t source_slice, uint64_t source_level,
+    const uint64_t *source_origin, const uint64_t *source_size,
+    uint64_t to_buffer, uint64_t destination_offset,
+    uint64_t destination_bytes_per_row, uint64_t destination_bytes_per_image) {
+  PomeHLEMtlOrigin origin{source_origin[0], source_origin[1], source_origin[2]};
+  PomeHLEMtlSize size{source_size[0], source_size[1], source_size[2]};
+  auto fn = reinterpret_cast<PomeHLEBlitCopyTexToBufFn>(msg_send_addr);
+  return fn(self, sel, source_texture, source_slice, source_level, origin, size,
+            to_buffer, destination_offset, destination_bytes_per_row,
+            destination_bytes_per_image);
 }
 
 } // extern "C"
