@@ -664,6 +664,8 @@ fn is_deep_foundation_method(method: NativeMethod) -> bool {
             | NativeMethod::UuidString
             | NativeMethod::TimeZoneLocal
             | NativeMethod::TimeZoneName
+            | NativeMethod::DictInitWithObjectsForKeys
+            | NativeMethod::DictInitWithDictionary
             | NativeMethod::CharSetIsSupersetOfSet
             | NativeMethod::DictWithObjectForKey
             | NativeMethod::DateDistantPast
