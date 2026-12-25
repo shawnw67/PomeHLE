@@ -7912,13 +7912,17 @@ impl Objc64Runtime {
                     .ok_or("UIImage is not registered")?;
                 let object = self.alloc_for_class(mem, class)?;
                 let (width, height) = image.dimensions();
+                let lower_path = path.to_ascii_lowercase();
+                let is_jpeg = lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg");
                 self.images.insert(
                     object,
                     ImageInfo {
                         width,
                         height,
                         pixels: image.pixels().to_vec(),
-                        alpha_info: 1,
+                        // Real iOS reports kCGImageAlphaNoneSkipLast (5) for
+                        // JPEGs (no alpha channel), not PremultipliedLast (1).
+                        alpha_info: if is_jpeg { 5 } else { 1 },
                     },
                 );
                 log!("UIImage imageWithContentsOfFile: {path} -> {width}x{height}");

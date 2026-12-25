@@ -118,6 +118,23 @@ fn multiply(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     out
 }
 
+#[inline]
+fn blend_factor(factor: u32, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+    match factor {
+        0x0000 => [0.0; 4],                                         // GL_ZERO
+        0x0001 => [1.0; 4],                                         // GL_ONE
+        0x0300 => s,                                                // GL_SRC_COLOR
+        0x0301 => [1.0 - s[0], 1.0 - s[1], 1.0 - s[2], 1.0 - s[3]], // GL_ONE_MINUS_SRC_COLOR
+        0x0302 => [s[3]; 4],                                        // GL_SRC_ALPHA
+        0x0303 => [1.0 - s[3]; 4],                                  // GL_ONE_MINUS_SRC_ALPHA
+        0x0304 => [d[3]; 4],                                        // GL_DST_ALPHA
+        0x0305 => [1.0 - d[3]; 4],                                  // GL_ONE_MINUS_DST_ALPHA
+        0x0306 => d,                                                // GL_DST_COLOR
+        0x0307 => [1.0 - d[0], 1.0 - d[1], 1.0 - d[2], 1.0 - d[3]], // GL_ONE_MINUS_DST_COLOR
+        _ => [1.0; 4],
+    }
+}
+
 pub struct Gles64 {
     next_object: u32,
     framebuffers: HashSet<u32>,
@@ -127,6 +144,8 @@ pub struct Gles64 {
     bound_texture: u32,
     texture_2d_enabled: bool,
     blend_enabled: bool,
+    blend_src: u32,
+    blend_dst: u32,
     tex_env_mode: u32,
     vertex_pointer: Option<Pointer64>,
     texcoord_pointer: Option<Pointer64>,
@@ -191,6 +210,8 @@ impl Gles64 {
             bound_texture: 0,
             texture_2d_enabled: false,
             blend_enabled: false,
+            blend_src: 0x0302, // GL_SRC_ALPHA
+            blend_dst: 0x0303, // GL_ONE_MINUS_SRC_ALPHA
             tex_env_mode: GL_MODULATE,
             vertex_pointer: None,
             texcoord_pointer: None,
@@ -457,6 +478,11 @@ impl Gles64 {
                         eprintln!("[gles-enable] {name} GL_BLEND -> {enabled}");
                     }
                 }
+                Ok(0)
+            }
+            "glBlendFunc" => {
+                self.blend_src = u32_at(0);
+                self.blend_dst = u32_at(1);
                 Ok(0)
             }
             "glEnableClientState" | "glDisableClientState" => {
@@ -1015,32 +1041,45 @@ impl Gles64 {
                 if index + 4 > self.framebuffer.len() {
                     continue;
                 }
-                let alpha = color[3].clamp(0.0, 1.0);
+                let sr = color[0].clamp(0.0, 1.0);
+                let sg = color[1].clamp(0.0, 1.0);
+                let sb = color[2].clamp(0.0, 1.0);
+                let sa = color[3].clamp(0.0, 1.0);
                 if !self.blend_enabled {
-                    for (dst, src) in self.framebuffer[index..index + 3]
-                        .iter_mut()
-                        .zip(&color[..3])
-                    {
-                        *dst = (src.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    }
+                    self.framebuffer[index] = (sr * 255.0 + 0.5) as u8;
+                    self.framebuffer[index + 1] = (sg * 255.0 + 0.5) as u8;
+                    self.framebuffer[index + 2] = (sb * 255.0 + 0.5) as u8;
                     self.framebuffer[index + 3] = 255;
                     continue;
                 }
-                if alpha <= 0.0 {
-                    continue;
+                if self.blend_src == 0x0302 && self.blend_dst == 0x0303 {
+                    // Fast path: standard GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA.
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let inv = 1.0 - sa;
+                    let dr = self.framebuffer[index] as f32;
+                    let dg = self.framebuffer[index + 1] as f32;
+                    let db = self.framebuffer[index + 2] as f32;
+                    let da = self.framebuffer[index + 3] as f32 * (1.0 / 255.0);
+                    self.framebuffer[index] = (sr * 255.0 * sa + dr * inv + 0.5) as u8;
+                    self.framebuffer[index + 1] = (sg * 255.0 * sa + dg * inv + 0.5) as u8;
+                    self.framebuffer[index + 2] = (sb * 255.0 * sa + db * inv + 0.5) as u8;
+                    self.framebuffer[index + 3] = ((sa + da * inv) * 255.0).clamp(0.0, 255.0) as u8;
+                } else {
+                    let dr = self.framebuffer[index] as f32 * (1.0 / 255.0);
+                    let dg = self.framebuffer[index + 1] as f32 * (1.0 / 255.0);
+                    let db = self.framebuffer[index + 2] as f32 * (1.0 / 255.0);
+                    let da = self.framebuffer[index + 3] as f32 * (1.0 / 255.0);
+                    let s = [sr, sg, sb, sa];
+                    let d = [dr, dg, db, da];
+                    let sf = blend_factor(self.blend_src, s, d);
+                    let df = blend_factor(self.blend_dst, s, d);
+                    for c in 0..4 {
+                        let out = (s[c] * sf[c] + d[c] * df[c]).clamp(0.0, 1.0);
+                        self.framebuffer[index + c] = (out * 255.0 + 0.5) as u8;
+                    }
                 }
-                for (dst, src) in self.framebuffer[index..index + 3]
-                    .iter_mut()
-                    .zip(&color[..3])
-                {
-                    let source = src.clamp(0.0, 1.0) * 255.0;
-                    let destination = *dst as f32;
-                    *dst = (source * alpha + destination * (1.0 - alpha)).round() as u8;
-                }
-                self.framebuffer[index + 3] = ((alpha
-                    + (self.framebuffer[index + 3] as f32 / 255.0) * (1.0 - alpha))
-                    * 255.0)
-                    .clamp(0.0, 255.0) as u8;
             }
         }
         let _ = mem;
