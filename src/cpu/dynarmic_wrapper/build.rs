@@ -128,13 +128,9 @@ fn main() {
 
     cc::Build::new()
         .file(package_root.join("lib.cpp"))
-        .file(package_root.join("lib64.cpp"))
-        .file(package_root.join("fiber64.cpp"))
         .cpp(true)
         .std("c++17")
         .include(dynarmic_out.join("include"))
         .compile("dynarmic_wrapper");
     rerun_if_changed(&package_root.join("lib.cpp"));
-    rerun_if_changed(&package_root.join("lib64.cpp"));
-    rerun_if_changed(&package_root.join("fiber64.cpp"));
 }

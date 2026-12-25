@@ -17,7 +17,6 @@
 //! replace it with the region/allocator model once the ARM64 loader needs it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicPtr, Ordering};
 
 pub const PAGE_BITS: u32 = 12;
 pub const PAGE_SIZE: usize = 1 << PAGE_BITS;
@@ -57,15 +56,9 @@ pub struct Mem64 {
     high: HashMap<u64, Page>,
     highest_page: Option<u64>,
     page_count: usize,
-    /// Optional flat page table shared with dynarmic's A64 backend. Entries are
-    /// direct host pointers to the page (4 KiB) at the same guest page index,
-    /// so the JIT can load/store without calling back into Rust. Allocated
-    /// zeroed and updated when pages are mapped; 64 GiB of guest space maps to
-    /// 2^24 entries (128 MiB of virtual address space, lazily committed).
-    page_table: Option<Box<[AtomicPtr<u8>]>>,
     /// When true, guest addresses are mapped 1:1 into the host process's real
     /// virtual address space via `mmap` so AArch64 guest code can execute
-    /// natively on host CPU cores without Dynarmic translation.
+    /// natively on host CPU cores.
     native: bool,
     native_regions: Vec<(u64, usize)>,
 }
@@ -87,7 +80,6 @@ impl Mem64 {
             high: HashMap::new(),
             highest_page: None,
             page_count: 0,
-            page_table: None,
             native: false,
             native_regions: Vec::new(),
         }
@@ -101,7 +93,6 @@ impl Mem64 {
             high: HashMap::new(),
             highest_page: None,
             page_count: 0,
-            page_table: None,
             native: true,
             native_regions: Vec::new(),
         }
@@ -109,28 +100,6 @@ impl Mem64 {
 
     pub fn is_native(&self) -> bool {
         self.native
-    }
-
-    /// Create a memory with a 2^24-entry page table for the A64 JIT's inline
-    /// page-table fast path. `PAGE_TABLE_ADDRESS_BITS` in lib64.cpp must match
-    /// the 36-bit guest address space this covers.
-    pub fn new_with_page_table() -> Self {
-        let count = 1usize << 24;
-        let layout = std::alloc::Layout::array::<AtomicPtr<u8>>(count).unwrap();
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) as *mut AtomicPtr<u8> };
-        if raw.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        let table = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(raw, count)) };
-        Self {
-            l1: Box::new(std::array::from_fn(|_| None)),
-            high: HashMap::new(),
-            highest_page: None,
-            page_count: 0,
-            page_table: Some(table),
-            native: false,
-            native_regions: Vec::new(),
-        }
     }
 
     fn native_contains(&self, addr: u64, len: usize) -> bool {
@@ -295,15 +264,6 @@ impl Mem64 {
         Ok(())
     }
 
-    /// Raw pointer to the flat page table, or null if this memory was created
-    /// without one. Layout matches dynarmic's `void** page_table`.
-    pub fn page_table_ptr(&self) -> *mut *mut u8 {
-        match &self.page_table {
-            Some(table) => table.as_ptr() as *mut *mut u8,
-            None => std::ptr::null_mut(),
-        }
-    }
-
     fn lookup(&self, page_base: u64) -> Option<&Page> {
         let page = page_base >> PAGE_BITS;
         if page >> 24 == 0 {
@@ -357,16 +317,6 @@ impl Mem64 {
         if inserted {
             self.page_count += 1;
             self.highest_page = Some(self.highest_page.map_or(page_base, |h| h.max(page_base)));
-            let page_index = (page_base >> PAGE_BITS) as usize;
-            if let Some(table) = &self.page_table {
-                if page_index < table.len() {
-                    let ptr = self
-                        .lookup(page_base)
-                        .map(|page| page.as_ptr() as *mut u8)
-                        .unwrap_or(std::ptr::null_mut());
-                    table[page_index].store(ptr, Ordering::Release);
-                }
-            }
         }
         inserted
     }

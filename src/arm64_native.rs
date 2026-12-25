@@ -1113,9 +1113,6 @@ impl NativeThreadRuntime {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
-    use crate::cpu::arm64::Cpu64;
-    use crate::cpu::CpuState;
-    use crate::mem64::Mem64;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static BRIDGE_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -1132,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn native_hle_bridge_and_multithreaded_speedup_vs_dynarmic() {
+    fn native_hle_bridge_and_multithreaded_execution() {
         let arena = NativeExecArena::new(64 * 1024).unwrap();
         let bridge_addr = emit_native_hle_bridge(&arena, 0x0, test_hle_dispatch).unwrap();
         let tramp_addr = emit_native_trampoline_slot(&arena, 0x100, 42, bridge_addr).unwrap();
@@ -1144,17 +1141,7 @@ mod tests {
         assert_eq!(res, 165); // 100 + 23 + 42
         assert_eq!(BRIDGE_CALLS.load(Ordering::Relaxed), 1);
 
-        // 2. Benchmark: Terraria-like tight CPU compute loop (20,000,000 iters)
-        //    f(x0=iters) -> sum:
-        //      mov x1, #0
-        //    loop:
-        //      eor x2, x0, x1
-        //      add x1, x1, x2, lsr #3
-        //      add x1, x1, #1
-        //      subs x0, x0, #1
-        //      b.ne loop
-        //      mov x0, x1
-        //      ret
+        // 2. Native AArch64 compute loop (20,000,000 iters)
         let kernel_insns: [u32; 8] = [
             0xd280_0001, // mov x1, #0
             0xca01_0002, // eor x2, x0, x1
@@ -1168,41 +1155,24 @@ mod tests {
         let native_kernel = arena.write_insns(0x200, &kernel_insns).unwrap();
         let iters: u64 = 20_000_000;
 
-        // 2a. Dynarmic A64 single-thread baseline
-        let mut mem = Mem64::new_with_page_table();
-        let code_addr: u64 = 0x2_0000_0000;
-        let sentinel: u64 = 0x2_0000_1000;
-        mem.map_zeroed_range(code_addr, 0x4000).unwrap();
-        let mut bytes = Vec::with_capacity(kernel_insns.len() * 4);
-        for insn in kernel_insns {
-            bytes.extend_from_slice(&insn.to_le_bytes());
+        // Reference result for small N to verify correctness.
+        let mut expected = 0u64;
+        for rem in (1..=100u64).rev() {
+            let x2 = rem ^ expected;
+            expected = expected.wrapping_add(x2 >> 3).wrapping_add(1);
         }
-        mem.write_bytes(code_addr, &bytes).unwrap();
-        mem.write_bytes(sentinel, &0xd41f_ffe1u32.to_le_bytes())
-            .unwrap();
-        let mut cpu = Cpu64::new_with_page_table(mem.page_table_ptr());
-        cpu.set_pc(code_addr);
-        cpu.set_reg(30, sentinel);
-        cpu.set_reg(0, iters);
-        let t_dyn = Instant::now();
-        loop {
-            match cpu.run(&mut mem, 20_000_000) {
-                CpuState::Svc(0xffff) => break,
-                CpuState::Normal => continue,
-                other => panic!("unexpected Dynarmic state: {other:?}"),
-            }
-        }
-        let dyn_ms = t_dyn.elapsed().as_secs_f64() * 1000.0;
-        let dyn_result = cpu.reg(0);
+        assert_eq!(
+            unsafe { call_native_guest(native_kernel, 100, 0, 0, 0) },
+            expected
+        );
 
-        // 2b. Native AArch64 direct execution (1 thread)
+        // 2a. Native AArch64 direct execution (1 thread)
         let t_nat1 = Instant::now();
         let nat_result = unsafe { call_native_guest(native_kernel, iters, 0, 0, 0) };
         let nat1_ms = t_nat1.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(nat_result, dyn_result);
+        assert_ne!(nat_result, 0);
 
-        // 2c. Native AArch64 + Real Host Multithreading (4 threads splitting
-        // 20M iters)
+        // 2b. Native AArch64 + Real Host Multithreading (4 threads)
         let rt = Arc::new(NativeThreadRuntime::new());
         let t_nat4 = Instant::now();
         for tid in 1..=4u64 {
@@ -1215,7 +1185,7 @@ mod tests {
         }
         let nat4_ms = t_nat4.elapsed().as_secs_f64() * 1000.0;
 
-        // 2d. Verify real host mutex + semaphore across threads
+        // 2c. Verify real host mutex + semaphore across threads
         rt.semaphore_create(0x100, 0);
         assert_eq!(rt.mutex_lock(0x200, 1, false), 0);
         assert_eq!(rt.mutex_unlock(0x200, 1), 0);
@@ -1223,9 +1193,7 @@ mod tests {
         assert!(rt.semaphore_wait(0x100, Some(Duration::from_millis(50))));
 
         eprintln!(
-            "ARM64 NATIVE VS DYNARMIC BENCH (20M iters): Dynarmic-1T={dyn_ms:.2} ms vs Native-1T={nat1_ms:.2} ms ({:.1}x) vs Native-4T={nat4_ms:.2} ms ({:.1}x)!",
-            dyn_ms / nat1_ms.max(0.0001),
-            dyn_ms / nat4_ms.max(0.0001)
+            "ARM64 NATIVE BENCH (20M iters): Native-1T={nat1_ms:.2} ms vs Native-4T={nat4_ms:.2} ms"
         );
     }
 }

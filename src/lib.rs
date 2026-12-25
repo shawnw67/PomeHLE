@@ -33,7 +33,6 @@ mod android_jni;
 mod android_launcher;
 mod android_media;
 mod arch;
-mod arm64_fiber;
 mod arm64_metal;
 mod arm64_metal_common;
 #[cfg(any(target_os = "macos", target_os = "android"))]
@@ -300,8 +299,6 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
             std::env::set_var("POMEHLE_ARM64_VK_PROFILE", "1");
         } else if arg == "--arm64-tick-profile" {
             std::env::set_var("POMEHLE_ARM64_TICK_PROFILE", "1");
-        } else if arg == "--arm64-native" {
-            std::env::set_var("POMEHLE_ARM64_NATIVE", "1");
         } else if arg == "--prefer-32bit" {
             std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "0");
         } else if arg == "--arm64-hle-profile" {

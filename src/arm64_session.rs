@@ -13,7 +13,6 @@
 //! bundle launcher.
 
 use crate::arch::GuestArch;
-use crate::arm64_fiber::FiberContext;
 use crate::audio::openal::{
     OpenALContext, OpenALManager, AL_BUFFERS_PROCESSED, AL_FORMAT_STEREO16, AL_PLAYING,
     AL_SOURCE_STATE,
@@ -1383,7 +1382,6 @@ struct GuestThread {
     mach_port: u32,
     cpu: SavedCpu,
     status: ThreadStatus,
-    fiber: FiberContext,
     is_main: bool,
     return_value: u64,
     name: Option<String>,
@@ -1391,36 +1389,6 @@ struct GuestThread {
     stack_size: u64,
     detached: bool,
     stack_recycled: bool,
-}
-
-/// The scheduler fiber entry needs access to the session that owns it. Only
-/// one host thread executes at a time; this pointer is refreshed before every
-/// switch to the scheduler so moving the session between host calls is safe
-/// while no guest thread is active.
-static ACTIVE_ARM64_SESSION: AtomicPtr<Arm64Session> = AtomicPtr::new(std::ptr::null_mut());
-
-extern "C" fn arm64_scheduler_entry(_arg: *mut c_void) {
-    thread_trace("scheduler fiber entered");
-    loop {
-        let pointer = ACTIVE_ARM64_SESSION.load(Ordering::SeqCst);
-        if pointer.is_null() {
-            return;
-        }
-        // SAFETY: only one guest thread or the scheduler runs on the host at
-        // any time, and ACTIVE_ARM64_SESSION is refreshed before every switch.
-        let session = unsafe { &mut *pointer };
-        session.scheduler_loop_step();
-    }
-}
-
-extern "C" fn arm64_worker_entry(arg: *mut c_void) {
-    thread_trace(&format!("worker fiber entered arg={arg:p}"));
-    let pointer = ACTIVE_ARM64_SESSION.load(Ordering::SeqCst);
-    if pointer.is_null() {
-        return;
-    }
-    let session = unsafe { &mut *pointer };
-    session.run_worker_thread(arg as usize as u64);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1885,18 +1853,12 @@ pub struct Arm64Session {
     /// Guest-visible `pthread_t` of the currently executing thread.
     pthread_self: u64,
     next_pthread_key: u64,
-    /// Cooperative guest threads and the scheduler fiber that switches them.
-    /// The main guest thread runs on the caller's host stack and uses a host
-    /// context; pthread-created threads get their own host fiber stack.
+    /// Native guest threads (each pthread runs on its own real host thread).
     guest_threads: PtrMap<GuestThread>,
     guest_thread_order: Vec<u64>,
     current_thread: u64,
     main_thread_id: u64,
     next_mach_port: u32,
-    scheduler_fiber: Option<FiberContext>,
-    scheduler_error: Option<String>,
-    scheduler_last_thread: u64,
-    scheduler_switches: u64,
     /// Guest heap allocation sizes, for realloc/malloc_size.
     heap_allocations: PtrMap<u64>,
     /// Freed guest heap blocks (address -> size), coalesced on release.
@@ -1935,7 +1897,6 @@ pub struct Arm64Session {
     preferred_thread: Option<u64>,
     worker_budget_deadline: Option<std::time::Instant>,
     svc_prof_counts: Vec<u64>,
-    native_mode: bool,
     native_unwind_target: Option<(u64, u64, [u64; 31])>,
     /// Next wall-clock instant at which a continuously running guest thread
     /// checks whether it should yield to other runnable guest threads. Real
@@ -2221,8 +2182,6 @@ impl Arm64Session {
     const GUEST_PTHREAD_SIZE: u64 = 0x2000;
     /// Guest stack mapped for each pthread-created thread.
     const GUEST_THREAD_STACK_SIZE: u64 = 0x8_0000;
-    /// Host stack for each guest thread's Rust call frames and the scheduler.
-    const HOST_FIBER_STACK_SIZE: usize = 4 * 1024 * 1024;
 
     /// Whether ARM64 support is enabled. Enabled by default for 64-bit and
     /// dual-architecture (fat 32+64) apps; set `POMEHLE_ARM64_EXPERIMENTAL=0`
@@ -2256,374 +2215,352 @@ impl Arm64Session {
                 "ARM64 experimental support is disabled; set POMEHLE_ARM64_EXPERIMENTAL=1".into(),
             );
         }
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        let native_mode = std::env::var("POMEHLE_ARM64_NATIVE").as_deref() != Ok("0");
-        #[cfg(all(not(target_os = "android"), target_arch = "aarch64"))]
-        let native_mode = std::env::var("POMEHLE_ARM64_NATIVE").as_deref() == Ok("1");
         #[cfg(not(target_arch = "aarch64"))]
-        let native_mode = false;
-        let mut mem = if native_mode {
-            Mem64::new_native()
-        } else {
-            Mem64::new_with_page_table()
-        };
-        let main_slide: u64 = if native_mode { 0x3_0000_0000 } else { 0 };
-        let image = load_arm64_image(bytes, &mut mem, main_slide, "TestApp")?;
-        let mut dyld = Arm64Dyld::new(&mut mem)?;
+        {
+            let _ = bytes;
+            return Err("ARM64 native execution requires an AArch64 host".into());
+        }
         #[cfg(target_arch = "aarch64")]
-        if native_mode {
+        {
+            let mut mem = Mem64::new_native();
+            let main_slide: u64 = 0x3_0000_0000;
+            let image = load_arm64_image(bytes, &mut mem, main_slide, "TestApp")?;
+            let mut dyld = Arm64Dyld::new(&mut mem)?;
             let _ = NATIVE_THREADS.get_or_init(|| {
                 std::sync::Arc::new(crate::arm64_native::NativeThreadRuntime::new())
             });
             dyld.enable_native_mode(&mut mem, arm64_native_hle_dispatch)?;
             log!("[arm64-native] native AArch64 execution + host multithreading enabled");
-        }
-        let mut objc = Objc64Runtime::new(&mut mem)?;
-        let gles = Gles64::new(&mut mem)?;
+            let mut objc = Objc64Runtime::new(&mut mem)?;
+            let gles = Gles64::new(&mut mem)?;
 
-        for (name, superclass) in [
-            ("NSObject", None),
-            ("NSAutoreleasePool", Some("NSObject")),
-            ("NSString", Some("NSObject")),
-            ("__NSCFConstantString", Some("NSString")),
-            ("NSNumber", Some("NSObject")),
-            ("NSArray", Some("NSObject")),
-            ("NSMutableArray", Some("NSArray")),
-            ("NSSet", Some("NSObject")),
-            ("NSMutableSet", Some("NSSet")),
-            ("UITouch", Some("NSObject")),
-            ("UIEvent", Some("NSObject")),
-            ("NSMethodSignature", Some("NSObject")),
-            ("NSInvocation", Some("NSObject")),
-            ("NSDictionary", Some("NSObject")),
-            ("NSMutableDictionary", Some("NSDictionary")),
-            ("CXMLDocument", Some("NSObject")),
-            ("CXMLElement", Some("NSObject")),
-            ("CXMLNode", Some("NSObject")),
-            ("UIImage", Some("NSObject")),
-            ("NSBundle", Some("NSObject")),
-            ("NSUserDefaults", Some("NSObject")),
-            ("NSFileManager", Some("NSObject")),
-            ("NSProcessInfo", Some("NSObject")),
-            ("AVAudioSession", Some("NSObject")),
-            ("NSURL", Some("NSObject")),
-            ("NSDate", Some("NSObject")),
-            ("NSNotificationCenter", Some("NSObject")),
-            ("UIDevice", Some("NSObject")),
-            ("NSKeyedArchiver", Some("NSObject")),
-            ("NSKeyedUnarchiver", Some("NSObject")),
-            ("NSNull", Some("NSObject")),
-            ("NSError", Some("NSObject")),
-            ("UIUserNotificationSettings", Some("NSObject")),
-            ("NSLocale", Some("NSObject")),
-            ("NSData", Some("NSObject")),
-            ("NSMutableData", Some("NSData")),
-            ("NSEnumerator", Some("NSObject")),
-            ("UIResponder", Some("NSObject")),
-            ("UIViewController", Some("UIResponder")),
-            ("UINavigationController", Some("UIViewController")),
-            ("UIView", Some("UIResponder")),
-            ("UITextField", Some("UIView")),
-            ("UIWindow", Some("UIView")),
-            ("UIApplication", Some("UIResponder")),
-            ("EAGLContext", Some("NSObject")),
-            ("CAEAGLLayer", Some("NSObject")),
-            ("UIScreen", Some("NSObject")),
-            ("CADisplayLink", Some("NSObject")),
-            ("NSTimer", Some("NSObject")),
-            ("NSThread", Some("NSObject")),
-            ("NSCharacterSet", Some("NSObject")),
-            ("NSScanner", Some("NSObject")),
-            ("UIFont", Some("NSObject")),
-            ("NSLock", Some("NSObject")),
-        ] {
-            objc.register_hle_class(name, superclass)?;
-        }
-        // Foundation classes whose HLE implementations were added with the
-        // post-launch deep layer. They stay unregistered by default so the
-        // verified launch path sees the same stub classes it always did.
-        let deep_foundation = matches!(
-            std::env::var("POMEHLE_ARM64_DEEP_FOUNDATION").as_deref(),
-            Ok("1")
-        );
-        if deep_foundation {
             for (name, superclass) in [
-                ("NSUUID", "NSObject"),
-                ("NSTimeZone", "NSObject"),
-                ("UIColor", "NSObject"),
-                ("NSOperationQueue", "NSObject"),
-                ("NSDateFormatter", "NSObject"),
-                ("NSMutableString", "NSString"),
-                ("NSJSONSerialization", "NSObject"),
+                ("NSObject", None),
+                ("NSAutoreleasePool", Some("NSObject")),
+                ("NSString", Some("NSObject")),
+                ("__NSCFConstantString", Some("NSString")),
+                ("NSNumber", Some("NSObject")),
+                ("NSArray", Some("NSObject")),
+                ("NSMutableArray", Some("NSArray")),
+                ("NSSet", Some("NSObject")),
+                ("NSMutableSet", Some("NSSet")),
+                ("UITouch", Some("NSObject")),
+                ("UIEvent", Some("NSObject")),
+                ("NSMethodSignature", Some("NSObject")),
+                ("NSInvocation", Some("NSObject")),
+                ("NSDictionary", Some("NSObject")),
+                ("NSMutableDictionary", Some("NSDictionary")),
+                ("CXMLDocument", Some("NSObject")),
+                ("CXMLElement", Some("NSObject")),
+                ("CXMLNode", Some("NSObject")),
+                ("UIImage", Some("NSObject")),
+                ("NSBundle", Some("NSObject")),
+                ("NSUserDefaults", Some("NSObject")),
+                ("NSFileManager", Some("NSObject")),
+                ("NSProcessInfo", Some("NSObject")),
+                ("AVAudioSession", Some("NSObject")),
+                ("NSURL", Some("NSObject")),
+                ("NSDate", Some("NSObject")),
+                ("NSNotificationCenter", Some("NSObject")),
+                ("UIDevice", Some("NSObject")),
+                ("NSKeyedArchiver", Some("NSObject")),
+                ("NSKeyedUnarchiver", Some("NSObject")),
+                ("NSNull", Some("NSObject")),
+                ("NSError", Some("NSObject")),
+                ("UIUserNotificationSettings", Some("NSObject")),
+                ("NSLocale", Some("NSObject")),
+                ("NSData", Some("NSObject")),
+                ("NSMutableData", Some("NSData")),
+                ("NSEnumerator", Some("NSObject")),
+                ("UIResponder", Some("NSObject")),
+                ("UIViewController", Some("UIResponder")),
+                ("UINavigationController", Some("UIViewController")),
+                ("UIView", Some("UIResponder")),
+                ("UITextField", Some("UIView")),
+                ("UIWindow", Some("UIView")),
+                ("UIApplication", Some("UIResponder")),
+                ("EAGLContext", Some("NSObject")),
+                ("CAEAGLLayer", Some("NSObject")),
+                ("UIScreen", Some("NSObject")),
+                ("CADisplayLink", Some("NSObject")),
+                ("NSTimer", Some("NSObject")),
+                ("NSThread", Some("NSObject")),
+                ("NSCharacterSet", Some("NSObject")),
+                ("NSScanner", Some("NSObject")),
+                ("UIFont", Some("NSObject")),
+                ("NSLock", Some("NSObject")),
             ] {
-                objc.register_hle_class(name, Some(superclass))?;
+                objc.register_hle_class(name, superclass)?;
             }
-        }
-
-        // Classes must exist before binding: otherwise `_OBJC_CLASS_$_Foo`
-        // would resolve to a stub and every classref in the image would point
-        // at that stub instead of the real class.
-        let objc_classes = objc.load_image(&image, &mem)?;
-        // `CXMLNode`/`CXMLElement` may already exist as guest TouchXML classes.
-        // Their guest `kind` expects a libxml node, so install our native
-        // overrides after image loading to keep fake XML objects safe.
-        for class_name in ["CXMLNode", "CXMLElement"] {
-            objc.install_native(
-                class_name,
-                "kind",
-                false,
-                crate::objc64::NativeMethod::XmlKind,
+            // Foundation classes whose HLE implementations were added with the
+            // post-launch deep layer. They stay unregistered by default so the
+            // verified launch path sees the same stub classes it always did.
+            let deep_foundation = matches!(
+                std::env::var("POMEHLE_ARM64_DEEP_FOUNDATION").as_deref(),
+                Ok("1")
             );
+            if deep_foundation {
+                for (name, superclass) in [
+                    ("NSUUID", "NSObject"),
+                    ("NSTimeZone", "NSObject"),
+                    ("UIColor", "NSObject"),
+                    ("NSOperationQueue", "NSObject"),
+                    ("NSDateFormatter", "NSObject"),
+                    ("NSMutableString", "NSString"),
+                    ("NSJSONSerialization", "NSObject"),
+                ] {
+                    objc.register_hle_class(name, Some(superclass))?;
+                }
+            }
+
+            // Classes must exist before binding: otherwise `_OBJC_CLASS_$_Foo`
+            // would resolve to a stub and every classref in the image would
+            // point at that stub instead of the real class.
+            let objc_classes = objc.load_image(&image, &mem)?;
+            // `CXMLNode`/`CXMLElement` may already exist as guest TouchXML
+            // classes. Their guest `kind` expects a libxml node, so install our
+            // native overrides after image loading to keep fake XML objects
+            // safe.
+            for class_name in ["CXMLNode", "CXMLElement"] {
+                objc.install_native(
+                    class_name,
+                    "kind",
+                    false,
+                    crate::objc64::NativeMethod::XmlKind,
+                );
+            }
+            // `NSMutableString` ships in the guest Foundation; attach mutators
+            // to the guest class instead of registering an HLE replacement,
+            // which would hide its real ivars and class hierarchy.
+            objc.install_native(
+                "NSMutableString",
+                "appendString:",
+                false,
+                crate::objc64::NativeMethod::StringAppendTo,
+            );
+            objc.install_native(
+                "NSMutableString",
+                "appendFormat:",
+                false,
+                crate::objc64::NativeMethod::StringAppendFormatTo,
+            );
+            objc.install_native(
+                "NSMutableString",
+                "setString:",
+                false,
+                crate::objc64::NativeMethod::StringSet,
+            );
+            objc.prepare_deep_data_symbols(&mut mem)?;
+            let report =
+                dyld.bind_image(bytes, &image, &mut mem, main_slide, &mut |name| match objc
+                    .resolve_symbol(name)
+                {
+                    Some(address) => SymbolResolution::Address(address),
+                    None => SymbolResolution::Trampoline,
+                })?;
+            objc.refresh_superclasses(&mem)?;
+            // Non-fragile ivar offsets are relative to the superclass size the
+            // linker saw; libobjc slides them when realizing the class. Do the
+            // same here after superclass pointers are bound.
+            objc.realize_class_layout(&mut mem)?;
+
+            mem.map_zeroed_range(STACK_BASE, STACK_SIZE)
+                .map_err(|e| format!("Could not map guest stack: {e}"))?;
+
+            let stack_top = STACK_BASE + STACK_SIZE;
+            let mut cpu = Cpu64::new();
+            cpu.set_pc(image.entry_point);
+            cpu.set_sp(stack_top - 16);
+            cpu.set_pstate(0);
+            cpu.invalidate_cache_range(image.entry_point, 0x1000);
+
+            let main_image_end = image
+                .all_segments
+                .iter()
+                .map(|segment| segment.vmaddr.saturating_add(segment.vmsize))
+                .max()
+                .unwrap_or(image.base_address);
+            let (main_unwind_addr, main_unwind_size) = unwind_section_of(&image);
+            let (http_tx, http_rx) = std::sync::mpsc::channel();
+            let mut session = Self {
+                cpu,
+                mem,
+                dyld,
+                objc,
+                gles,
+                screen_size: (320, 480),
+                screen_scale: 1.0,
+                trace: Vec::new(),
+                stack_top,
+                entry_point: image.entry_point,
+                image_stats: (
+                    image.segments.len(),
+                    image.sections.len(),
+                    report.bound.len(),
+                    report.bound.iter().filter(|symbol| symbol.direct).count(),
+                    report.unresolved.len(),
+                ),
+                app: None,
+                delegate: None,
+                main_nib: None,
+                heap_next: HEAP_BASE,
+                stop_after_ui_main: false,
+                pending_threads: Vec::new(),
+                pending_thread_objects: Vec::new(),
+                pending_blocks: VecDeque::new(),
+                delayed_blocks: VecDeque::new(),
+                pending_block_calls: VecDeque::new(),
+                notification_block_observers: Vec::new(),
+                nsurl_requests: HashMap::new(),
+                nsurl_tasks: HashMap::new(),
+                nsurl_responses: HashMap::new(),
+                nsurl_session_object: None,
+                http_tx,
+                http_rx,
+                dispatch_semaphores: PtrMap::default(),
+                sec_certificates: HashMap::new(),
+                sec_trusts: HashMap::new(),
+                next_sec_handle: 0x5EC0_0000_0000_0001,
+                mach_semaphores: PtrMap::default(),
+                next_mach_semaphore: 0x1000,
+                pthread_mutexes: PtrMap::default(),
+                pthread_conds: PtrMap::default(),
+                pthread_mutex_attrs: PtrMap::default(),
+                pending_performs: Vec::new(),
+                deep_foundation: std::env::var("POMEHLE_ARM64_DEEP_FOUNDATION").as_deref()
+                    == Ok("1"),
+                in_deferred_work: false,
+                once_blocks_run: 0,
+                blocks_run: 0,
+                finished_threads: PtrSet::default(),
+                threads: PtrMap::default(),
+                files: PtrMap::default(),
+                next_file: 0x0f00_0000_0000,
+                open_files: HashMap::new(),
+                open_sockets: HashMap::new(),
+                next_open_fd: 3,
+                open_dirs: PtrMap::default(),
+                next_dir_handle: 1,
+                dirent_buffer: 0,
+                bitmap_contexts: PtrMap::default(),
+                next_bitmap_context: 0x0e00_0000_0000,
+                graphics_contexts: Vec::new(),
+                guest_language_tags: None,
+                gray_color_spaces: PtrSet::default(),
+                next_color_space: 0x0d00_0000_0000,
+                graphics_states: Vec::new(),
+                text_draws: 0,
+                gray_bitmap_contexts: 0,
+                binary_heaps: PtrMap::default(),
+                next_binary_heap: 0x0b00_0000_0000,
+                tm_tmp: None,
+                tm_zone: None,
+                guest_call_vectors: [[0; 2]; 8],
+                metal: crate::arm64_metal::HostMetal::new(),
+                timers: Vec::new(),
+                timer_epoch: std::time::Instant::now(),
+                timer_clock_override: None,
+                last_timer_fire: None,
+                active_touch: None,
+                guest_depth: 0,
+                recent_selectors: VecDeque::new(),
+                regex_host_len: 0,
+                nil_sends: VecDeque::new(),
+                uncaught_exception_handler: 0,
+                pthread_self: 0,
+                next_pthread_key: 0x100,
+                guest_threads: PtrMap::default(),
+                guest_thread_order: Vec::new(),
+                current_thread: 0,
+                main_thread_id: 0,
+                next_mach_port: 0x104,
+                heap_allocations: PtrMap::default(),
+                heap_free_blocks: std::collections::BTreeMap::new(),
+                heap_free_sizes: std::collections::BTreeSet::new(),
+                swift_metadata_cache: HashMap::new(),
+                free_thread_stacks: Vec::new(),
+                watch_calls: false,
+                watch_lines: 0,
+                last_svc_lr: 0,
+                run_deadline: None,
+                worker_quantum_deadline: None,
+                preferred_thread: None,
+                worker_budget_deadline: None,
+                svc_prof_counts: Vec::new(),
+                native_unwind_target: None,
+                next_preempt_check: std::time::Instant::now(),
+                image_records: vec![GuestImageRecord {
+                    path: image.name.clone(),
+                    executable_path: image.name.clone(),
+                    kind: "main".into(),
+                    mapped: true,
+                    load_address: image.base_address,
+                    slide: main_slide,
+                    load_end: main_image_end,
+                    unwind_info_addr: main_unwind_addr,
+                    unwind_info_size: main_unwind_size,
+                    objc_classes,
+                    class_names: Vec::new(),
+                    bound_symbols: report.bound.len(),
+                    direct_bindings: report.bound.iter().filter(|symbol| symbol.direct).count(),
+                    first_missing_symbol: report.unresolved.first().cloned(),
+                    module_initializers: 0,
+                    load_methods: 0,
+                    load_calls: 1,
+                    error: None,
+                }],
+                next_image_base: 0x4_1000_0000,
+                main_bundle_path: None,
+                loaded_frameworks: HashMap::new(),
+                failed_frameworks: HashMap::new(),
+                loading_frameworks: HashSet::new(),
+                dyld_add_image_callbacks: Vec::new(),
+                dyld_remove_image_callbacks: Vec::new(),
+                tlv_blocks: HashMap::new(),
+                cpp_thread_local_data: 0,
+                guest_passwd: 0,
+                framework_bundles: HashMap::new(),
+                cpp_trace_image: None,
+                cpp_exceptions: PtrMap::default(),
+                cpp_caught_exceptions: Vec::new(),
+                arm64_audio_format: None,
+                arm64_audio_callback: 0,
+                arm64_audio_refcon: 0,
+                arm64_audio_active: false,
+                arm64_audio_next_pump: None,
+                arm64_audio_abl: 0,
+                arm64_audio_data: 0,
+                arm64_audio_flags: 0,
+                arm64_audio_timestamp: 0,
+                arm64_audio_output: None,
+            };
+            session.pthread_self = session.alloc_heap(Self::GUEST_PTHREAD_SIZE, 16)?;
+            let thread_pointer = session.pthread_self;
+            session.cpu.set_tpidr(thread_pointer);
+            session.main_thread_id = thread_pointer;
+            session.current_thread = thread_pointer;
+            session
+                .dyld
+                .set_current_thread(&mut session.mem, thread_pointer);
+            session.guest_threads.insert(
+                thread_pointer,
+                GuestThread {
+                    id: thread_pointer,
+                    mach_port: 0x103,
+                    cpu: SavedCpu::capture(&session.cpu),
+                    status: ThreadStatus::Running,
+                    is_main: true,
+                    return_value: 0,
+                    name: Some("main".into()),
+                    stack_top: session.stack_top,
+                    stack_size: STACK_SIZE,
+                    detached: false,
+                    stack_recycled: false,
+                },
+            );
+            session.guest_thread_order.push(thread_pointer);
+            Ok(session)
         }
-        // `NSMutableString` ships in the guest Foundation; attach mutators to
-        // the guest class instead of registering an HLE replacement, which
-        // would hide its real ivars and class hierarchy.
-        objc.install_native(
-            "NSMutableString",
-            "appendString:",
-            false,
-            crate::objc64::NativeMethod::StringAppendTo,
-        );
-        objc.install_native(
-            "NSMutableString",
-            "appendFormat:",
-            false,
-            crate::objc64::NativeMethod::StringAppendFormatTo,
-        );
-        objc.install_native(
-            "NSMutableString",
-            "setString:",
-            false,
-            crate::objc64::NativeMethod::StringSet,
-        );
-        objc.prepare_deep_data_symbols(&mut mem)?;
-        let report =
-            dyld.bind_image(bytes, &image, &mut mem, main_slide, &mut |name| match objc
-                .resolve_symbol(name)
-            {
-                Some(address) => SymbolResolution::Address(address),
-                None => SymbolResolution::Trampoline,
-            })?;
-        objc.refresh_superclasses(&mem)?;
-        // Non-fragile ivar offsets are relative to the superclass size the
-        // linker saw; libobjc slides them when realizing the class. Do the
-        // same here after superclass pointers are bound.
-        objc.realize_class_layout(&mut mem)?;
-
-        mem.map_zeroed_range(STACK_BASE, STACK_SIZE)
-            .map_err(|e| format!("Could not map guest stack: {e}"))?;
-        if !native_mode {
-            mem.map_zeroed_range(RETURN_SENTINEL, 0x1000)
-                .map_err(|e| format!("Could not map return sentinel: {e}"))?;
-            let svc = 0xd400_0001u32 | (RETURN_SVC << 5);
-            mem.write_bytes(RETURN_SENTINEL, &svc.to_le_bytes())
-                .ok_or("Could not install return sentinel")?;
-        }
-
-        let stack_top = STACK_BASE + STACK_SIZE;
-        let mut cpu = Cpu64::new_with_page_table(mem.page_table_ptr());
-        cpu.set_pc(image.entry_point);
-        cpu.set_sp(stack_top - 16);
-        cpu.set_pstate(0);
-        cpu.invalidate_cache_range(image.entry_point, 0x1000);
-
-        let main_image_end = image
-            .all_segments
-            .iter()
-            .map(|segment| segment.vmaddr.saturating_add(segment.vmsize))
-            .max()
-            .unwrap_or(image.base_address);
-        let (main_unwind_addr, main_unwind_size) = unwind_section_of(&image);
-        let (http_tx, http_rx) = std::sync::mpsc::channel();
-        let mut session = Self {
-            cpu,
-            mem,
-            dyld,
-            objc,
-            gles,
-            screen_size: (320, 480),
-            screen_scale: 1.0,
-            trace: Vec::new(),
-            stack_top,
-            entry_point: image.entry_point,
-            image_stats: (
-                image.segments.len(),
-                image.sections.len(),
-                report.bound.len(),
-                report.bound.iter().filter(|symbol| symbol.direct).count(),
-                report.unresolved.len(),
-            ),
-            app: None,
-            delegate: None,
-            main_nib: None,
-            heap_next: HEAP_BASE,
-            stop_after_ui_main: false,
-            pending_threads: Vec::new(),
-            pending_thread_objects: Vec::new(),
-            pending_blocks: VecDeque::new(),
-            delayed_blocks: VecDeque::new(),
-            pending_block_calls: VecDeque::new(),
-            notification_block_observers: Vec::new(),
-            nsurl_requests: HashMap::new(),
-            nsurl_tasks: HashMap::new(),
-            nsurl_responses: HashMap::new(),
-            nsurl_session_object: None,
-            http_tx,
-            http_rx,
-            dispatch_semaphores: PtrMap::default(),
-            sec_certificates: HashMap::new(),
-            sec_trusts: HashMap::new(),
-            next_sec_handle: 0x5EC0_0000_0000_0001,
-            mach_semaphores: PtrMap::default(),
-            next_mach_semaphore: 0x1000,
-            pthread_mutexes: PtrMap::default(),
-            pthread_conds: PtrMap::default(),
-            pthread_mutex_attrs: PtrMap::default(),
-            pending_performs: Vec::new(),
-            deep_foundation: std::env::var("POMEHLE_ARM64_DEEP_FOUNDATION").as_deref() == Ok("1"),
-            in_deferred_work: false,
-            once_blocks_run: 0,
-            blocks_run: 0,
-            finished_threads: PtrSet::default(),
-            threads: PtrMap::default(),
-            files: PtrMap::default(),
-            next_file: 0x0f00_0000_0000,
-            open_files: HashMap::new(),
-            open_sockets: HashMap::new(),
-            next_open_fd: 3,
-            open_dirs: PtrMap::default(),
-            next_dir_handle: 1,
-            dirent_buffer: 0,
-            bitmap_contexts: PtrMap::default(),
-            next_bitmap_context: 0x0e00_0000_0000,
-            graphics_contexts: Vec::new(),
-            guest_language_tags: None,
-            gray_color_spaces: PtrSet::default(),
-            next_color_space: 0x0d00_0000_0000,
-            graphics_states: Vec::new(),
-            text_draws: 0,
-            gray_bitmap_contexts: 0,
-            binary_heaps: PtrMap::default(),
-            next_binary_heap: 0x0b00_0000_0000,
-            tm_tmp: None,
-            tm_zone: None,
-            guest_call_vectors: [[0; 2]; 8],
-            metal: crate::arm64_metal::HostMetal::new(),
-            timers: Vec::new(),
-            timer_epoch: std::time::Instant::now(),
-            timer_clock_override: None,
-            last_timer_fire: None,
-            active_touch: None,
-            guest_depth: 0,
-            recent_selectors: VecDeque::new(),
-            regex_host_len: 0,
-            nil_sends: VecDeque::new(),
-            uncaught_exception_handler: 0,
-            pthread_self: 0,
-            next_pthread_key: 0x100,
-            guest_threads: PtrMap::default(),
-            guest_thread_order: Vec::new(),
-            current_thread: 0,
-            main_thread_id: 0,
-            next_mach_port: 0x104,
-            scheduler_fiber: None,
-            scheduler_error: None,
-            scheduler_last_thread: 0,
-            scheduler_switches: 0,
-            heap_allocations: PtrMap::default(),
-            heap_free_blocks: std::collections::BTreeMap::new(),
-            heap_free_sizes: std::collections::BTreeSet::new(),
-            swift_metadata_cache: HashMap::new(),
-            free_thread_stacks: Vec::new(),
-            watch_calls: false,
-            watch_lines: 0,
-            last_svc_lr: 0,
-            run_deadline: None,
-            worker_quantum_deadline: None,
-            preferred_thread: None,
-            worker_budget_deadline: None,
-            svc_prof_counts: Vec::new(),
-            native_mode,
-            native_unwind_target: None,
-            next_preempt_check: std::time::Instant::now(),
-            image_records: vec![GuestImageRecord {
-                path: image.name.clone(),
-                executable_path: image.name.clone(),
-                kind: "main".into(),
-                mapped: true,
-                load_address: image.base_address,
-                slide: main_slide,
-                load_end: main_image_end,
-                unwind_info_addr: main_unwind_addr,
-                unwind_info_size: main_unwind_size,
-                objc_classes,
-                class_names: Vec::new(),
-                bound_symbols: report.bound.len(),
-                direct_bindings: report.bound.iter().filter(|symbol| symbol.direct).count(),
-                first_missing_symbol: report.unresolved.first().cloned(),
-                module_initializers: 0,
-                load_methods: 0,
-                load_calls: 1,
-                error: None,
-            }],
-            next_image_base: if native_mode {
-                0x4_1000_0000
-            } else {
-                0x2_0000_0000
-            },
-            main_bundle_path: None,
-            loaded_frameworks: HashMap::new(),
-            failed_frameworks: HashMap::new(),
-            loading_frameworks: HashSet::new(),
-            dyld_add_image_callbacks: Vec::new(),
-            dyld_remove_image_callbacks: Vec::new(),
-            tlv_blocks: HashMap::new(),
-            cpp_thread_local_data: 0,
-            guest_passwd: 0,
-            framework_bundles: HashMap::new(),
-            cpp_trace_image: None,
-            cpp_exceptions: PtrMap::default(),
-            cpp_caught_exceptions: Vec::new(),
-            arm64_audio_format: None,
-            arm64_audio_callback: 0,
-            arm64_audio_refcon: 0,
-            arm64_audio_active: false,
-            arm64_audio_next_pump: None,
-            arm64_audio_abl: 0,
-            arm64_audio_data: 0,
-            arm64_audio_flags: 0,
-            arm64_audio_timestamp: 0,
-            arm64_audio_output: None,
-        };
-        session.pthread_self = session.alloc_heap(Self::GUEST_PTHREAD_SIZE, 16)?;
-        let thread_pointer = session.pthread_self;
-        session.cpu.set_tpidr(thread_pointer);
-        session.main_thread_id = thread_pointer;
-        session.current_thread = thread_pointer;
-        session
-            .dyld
-            .set_current_thread(&mut session.mem, thread_pointer);
-        let main_context =
-            FiberContext::new_host().ok_or("could not create main thread context")?;
-        session.guest_threads.insert(
-            thread_pointer,
-            GuestThread {
-                id: thread_pointer,
-                mach_port: 0x103,
-                cpu: SavedCpu::capture(&session.cpu),
-                status: ThreadStatus::Running,
-                fiber: main_context,
-                is_main: true,
-                return_value: 0,
-                name: Some("main".into()),
-                stack_top: session.stack_top,
-                stack_size: STACK_SIZE,
-                detached: false,
-                stack_recycled: false,
-            },
-        );
-        session.guest_thread_order.push(thread_pointer);
-        Ok(session)
     }
 
     /// Boot from an `.app` bundle, so `Info.plist` and `NSMainNibFile` are
@@ -3670,231 +3607,14 @@ impl Arm64Session {
         earliest
     }
 
-    /// Ensure the scheduler fiber exists. The scheduler runs on its own host
-    /// stack and is suspended whenever a guest thread is executing.
-    fn ensure_scheduler_fiber(&mut self) -> Result<(), String> {
-        if self.scheduler_fiber.is_none() {
-            let fiber = FiberContext::new_fiber(
-                Self::HOST_FIBER_STACK_SIZE,
-                arm64_scheduler_entry,
-                std::ptr::null_mut(),
-            )
-            .ok_or_else(|| {
-                "arm64 pthread scheduler: could not create scheduler fiber".to_string()
-            })?;
-            thread_trace(&format!("created scheduler fiber raw={:p}", fiber.raw()));
-            self.scheduler_fiber = Some(fiber);
-        }
+    fn block_current_thread(&mut self, _wait: ThreadWait) -> Result<(), String> {
+        std::thread::yield_now();
         Ok(())
     }
 
-    /// Park the current guest thread and switch to the scheduler. When the
-    /// scheduler later resumes this thread, the saved CPU state has already
-    /// been restored; the caller re-checks its wait condition and continues.
-    fn block_current_thread(&mut self, wait: ThreadWait) -> Result<(), String> {
-        if self.native_mode {
-            std::thread::yield_now();
-            return Ok(());
-        }
-        self.ensure_scheduler_fiber()?;
-        let current = self.current_thread;
-        let saved = SavedCpu::capture(&self.cpu);
-        let from = {
-            let Some(thread) = self.guest_threads.get_mut(&current) else {
-                return Err(format!(
-                    "arm64 guest scheduler: unknown current thread {current:#x}"
-                ));
-            };
-            thread.cpu = saved;
-            thread.status = ThreadStatus::Blocked(wait);
-            thread.fiber.raw()
-        };
-        let to = self
-            .scheduler_fiber
-            .as_ref()
-            .map(FiberContext::raw)
-            .unwrap_or(std::ptr::null_mut());
-        thread_trace(&format!(
-            "block thread={current:#x} on {wait:?} from={from:p} to={to:p} pc={:#x}",
-            self.cpu.pc()
-        ));
-        ACTIVE_ARM64_SESSION.store(self as *mut Self, Ordering::SeqCst);
-        FiberContext::swap_raw(from, to);
-        thread_trace(&format!(
-            "resume thread={:#x} after block error={}",
-            self.current_thread,
-            self.scheduler_error.is_some()
-        ));
-        if let Some(error) = self.scheduler_error.take() {
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Cooperative yield used by `sched_yield` and explicit guest yields.
     fn yield_current_thread(&mut self) -> Result<(), String> {
-        if self.native_mode {
-            std::thread::yield_now();
-            return Ok(());
-        }
-        self.ensure_scheduler_fiber()?;
-        let current = self.current_thread;
-        let saved = SavedCpu::capture(&self.cpu);
-        let from = {
-            let Some(thread) = self.guest_threads.get_mut(&current) else {
-                return Err(format!(
-                    "arm64 guest scheduler: unknown current thread {current:#x}"
-                ));
-            };
-            thread.cpu = saved;
-            thread.status = ThreadStatus::Runnable;
-            thread.fiber.raw()
-        };
-        let to = self
-            .scheduler_fiber
-            .as_ref()
-            .map(FiberContext::raw)
-            .unwrap_or(std::ptr::null_mut());
-        thread_trace(&format!(
-            "yield thread={current:#x} from={from:p} to={to:p} pc={:#x}",
-            self.cpu.pc()
-        ));
-        ACTIVE_ARM64_SESSION.store(self as *mut Self, Ordering::SeqCst);
-        FiberContext::swap_raw(from, to);
-        if let Some(error) = self.scheduler_error.take() {
-            return Err(error);
-        }
+        std::thread::yield_now();
         Ok(())
-    }
-
-    /// End the current guest thread and switch back to the scheduler. This
-    /// diverges: the fiber is never resumed after being marked finished.
-    fn finish_current_thread(&mut self, value: u64) -> ! {
-        if let Err(error) = self.ensure_scheduler_fiber() {
-            panic!("{error}");
-        }
-        let current = self.current_thread;
-        let saved = SavedCpu::capture(&self.cpu);
-        let mut recycled_stack = None;
-        let from = {
-            let Some(thread) = self.guest_threads.get_mut(&current) else {
-                panic!("arm64 guest scheduler: unknown finishing thread {current:#x}");
-            };
-            thread.cpu = saved;
-            thread.status = ThreadStatus::Finished;
-            thread.return_value = value;
-            if thread.detached && !thread.stack_recycled {
-                thread.stack_recycled = true;
-                recycled_stack = Some(thread.stack_top.saturating_sub(thread.stack_size));
-            }
-            thread.fiber.raw()
-        };
-        if let Some(stack) = recycled_stack {
-            self.free_thread_stacks.push(stack);
-        }
-        let to = self
-            .scheduler_fiber
-            .as_ref()
-            .map(FiberContext::raw)
-            .unwrap_or(std::ptr::null_mut());
-        thread_trace(&format!(
-            "finish thread={current:#x} value={value:#x} from={from:p} to={to:p}"
-        ));
-        ACTIVE_ARM64_SESSION.store(self as *mut Self, Ordering::SeqCst);
-        loop {
-            FiberContext::swap_raw(from, to);
-        }
-    }
-
-    fn scheduler_wake_waiters(&mut self) {
-        let ids = self.guest_thread_order.clone();
-        for id in ids {
-            let Some(thread) = self.guest_threads.get(&id) else {
-                continue;
-            };
-            let ThreadStatus::Blocked(wait) = thread.status else {
-                continue;
-            };
-            let ready = match wait {
-                ThreadWait::Semaphore(handle) => {
-                    self.dispatch_semaphores
-                        .get(&handle)
-                        .or_else(|| self.mach_semaphores.get(&handle))
-                        .copied()
-                        .unwrap_or(0)
-                        > 0
-                }
-                ThreadWait::Mutex(mutex) => self
-                    .pthread_mutexes
-                    .get(&mutex)
-                    .map_or(true, |state| !state.locked),
-                ThreadWait::Join(target) => self
-                    .guest_threads
-                    .get(&target)
-                    .map_or(true, |thread| thread.status == ThreadStatus::Finished),
-                ThreadWait::Condvar {
-                    address,
-                    generation,
-                    deadline,
-                } => {
-                    self.pthread_conds
-                        .get(&address)
-                        .map_or(true, |state| state.generation != generation)
-                        || deadline.map_or(false, |deadline| std::time::Instant::now() >= deadline)
-                }
-                ThreadWait::Sleep(deadline) => std::time::Instant::now() >= deadline,
-            };
-            if ready {
-                if let Some(thread) = self.guest_threads.get_mut(&id) {
-                    thread.status = ThreadStatus::Runnable;
-                }
-            }
-        }
-    }
-
-    fn scheduler_pick_runnable(&self) -> Option<u64> {
-        let order = &self.guest_thread_order;
-        if order.is_empty() {
-            return None;
-        }
-        let start = order
-            .iter()
-            .position(|id| *id == self.scheduler_last_thread)
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        for step in 0..order.len() {
-            let id = order[(start + step) % order.len()];
-            if let Some(thread) = self.guest_threads.get(&id) {
-                if thread.status == ThreadStatus::Runnable {
-                    return Some(id);
-                }
-            }
-        }
-        None
-    }
-
-    fn scheduler_pick_runnable_excluding_main(&self) -> Option<u64> {
-        let order = &self.guest_thread_order;
-        if order.is_empty() {
-            return None;
-        }
-        let start = order
-            .iter()
-            .position(|id| *id == self.scheduler_last_thread)
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        for step in 0..order.len() {
-            let id = order[(start + step) % order.len()];
-            if id == self.main_thread_id {
-                continue;
-            }
-            if let Some(thread) = self.guest_threads.get(&id) {
-                if thread.status == ThreadStatus::Runnable {
-                    return Some(id);
-                }
-            }
-        }
-        None
     }
 
     /// Promote a guest-memory fast mutex (`fast_state` at `mutex+4`, `owner` at
@@ -3925,459 +3645,6 @@ impl Arm64Session {
         let _ = self
             .mem
             .write_bytes(mutex.wrapping_add(4), &2u32.to_le_bytes());
-    }
-
-    fn scheduler_switch_to(&mut self, id: u64) {
-        let (saved_cpu, target_raw) = match self.guest_threads.get_mut(&id) {
-            Some(thread) => {
-                thread.status = ThreadStatus::Running;
-                (thread.cpu.clone(), thread.fiber.raw())
-            }
-            None => return,
-        };
-        saved_cpu.restore(&mut self.cpu);
-        self.current_thread = id;
-        self.pthread_self = id;
-        self.dyld.set_current_thread(&mut self.mem, id);
-        self.scheduler_last_thread = id;
-        self.worker_quantum_deadline = if id == self.main_thread_id {
-            self.worker_budget_deadline = None;
-            None
-        } else {
-            Some(std::time::Instant::now() + std::time::Duration::from_millis(2))
-        };
-        self.scheduler_switches = self.scheduler_switches.wrapping_add(1);
-        let scheduler_raw = self
-            .scheduler_fiber
-            .as_ref()
-            .map(FiberContext::raw)
-            .unwrap_or(std::ptr::null_mut());
-        thread_trace(&format!(
-            "switch to thread={id:#x} status={:?} switches={} scheduler={scheduler_raw:p} target={target_raw:p}",
-            self.guest_threads.get(&id).map(|t| t.status),
-            self.scheduler_switches
-        ));
-        ACTIVE_ARM64_SESSION.store(self as *mut Self, Ordering::SeqCst);
-        FiberContext::swap_raw(scheduler_raw, target_raw);
-        thread_trace(&format!(
-            "scheduler resumed after thread={id:#x} switches={}",
-            self.scheduler_switches
-        ));
-    }
-
-    fn scheduler_deadlock_message(&self) -> String {
-        let mut details = Vec::new();
-        for id in &self.guest_thread_order {
-            if let Some(thread) = self.guest_threads.get(id) {
-                match thread.status {
-                    ThreadStatus::Blocked(wait) => {
-                        let lr = self.guest_image_relative(thread.cpu.regs[30]);
-                        details.push(format!(
-                            "thread {id:#x} blocked on {wait:?} at pc {:#x} (lr {lr})",
-                            thread.cpu.pc
-                        ));
-                    }
-                    ThreadStatus::Finished => details.push(format!("thread {id:#x} finished")),
-                    ThreadStatus::Runnable | ThreadStatus::Running => {
-                        details.push(format!("thread {id:#x} {:?}", thread.status))
-                    }
-                }
-            }
-        }
-        format!(
-            "arm64 guest scheduler: no runnable guest threads ({}; switches={})",
-            details.join(", "),
-            self.scheduler_switches
-        )
-    }
-
-    /// One iteration of the scheduler fiber. It either resumes a runnable
-    /// guest thread (switching stacks) or delivers an error back to the main
-    /// thread's blocked HLE call.
-    fn scheduler_loop_step(&mut self) {
-        let finished_detached: Vec<u64> = self
-            .guest_threads
-            .iter()
-            .filter(|(_, thread)| {
-                thread.detached && thread.stack_recycled && thread.status == ThreadStatus::Finished
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in finished_detached {
-            self.guest_threads.remove(&id);
-            self.guest_thread_order.retain(|entry| *entry != id);
-        }
-        if self.scheduler_error.is_some() {
-            let main = self.main_thread_id;
-            if self.guest_threads.contains_key(&main) {
-                self.scheduler_switch_to(main);
-                return;
-            }
-        }
-        self.scheduler_wake_waiters();
-        if let Some(id) = self.preferred_thread.take() {
-            let runnable = self
-                .guest_threads
-                .get(&id)
-                .map_or(false, |thread| thread.status == ThreadStatus::Runnable);
-            if runnable {
-                self.scheduler_switch_to(id);
-                return;
-            }
-        }
-        if let Some(deadline) = self.worker_budget_deadline {
-            let now = std::time::Instant::now();
-            if now < deadline {
-                if let Some(next) = self.scheduler_pick_runnable_excluding_main() {
-                    self.scheduler_switch_to(next);
-                    return;
-                }
-            }
-            self.worker_budget_deadline = None;
-            let main = self.main_thread_id;
-            let main_runnable = self
-                .guest_threads
-                .get(&main)
-                .map_or(false, |thread| thread.status == ThreadStatus::Runnable);
-            if main_runnable {
-                self.scheduler_switch_to(main);
-                return;
-            }
-        }
-        if let Some(next) = self.scheduler_pick_runnable() {
-            self.scheduler_switch_to(next);
-            return;
-        }
-        // If every thread is blocked but some have a timeout, wait for the
-        // earliest deadline instead of declaring a deadlock. This matters for
-        // timed condition waits while worker threads are idle.
-        if let Some(deadline) = self.earliest_timed_wait_deadline() {
-            let now = std::time::Instant::now();
-            if deadline > now {
-                std::thread::sleep(deadline - now);
-            }
-            return;
-        }
-        let message = self.scheduler_deadlock_message();
-        self.scheduler_error = Some(message);
-        let main = self.main_thread_id;
-        if self.guest_threads.contains_key(&main) {
-            self.scheduler_switch_to(main);
-        } else {
-            panic!("arm64 guest scheduler: no threads to resume");
-        }
-    }
-
-    fn run_worker_thread(&mut self, id: u64) -> ! {
-        // `Instant::now()` is a real clock read. The loop below iterates on
-        // every HLE trap (tens of thousands per second while loading), so
-        // reading the clock on every iteration spent a large share of the
-        // load time in the kernel. Check it every few iterations and right
-        // after a long JIT slice returns instead.
-        let mut clock_countdown: u32 = 0;
-        loop {
-            if clock_countdown == 0 {
-                clock_countdown = 16;
-                if let Some(deadline) = self.worker_quantum_deadline {
-                    if std::time::Instant::now() >= deadline {
-                        self.worker_quantum_deadline = None;
-                        if let Err(error) = self.yield_current_thread() {
-                            self.scheduler_error = Some(format!(
-                                "arm64 guest thread {id:#x} quantum yield failed: {error}"
-                            ));
-                            self.finish_current_thread(0);
-                        }
-                        continue;
-                    }
-                }
-                if let Some(deadline) = self.run_deadline {
-                    if std::time::Instant::now() > deadline {
-                        self.scheduler_error = Some(format!(
-                            "guest thread {id:#x} exceeded its wall-clock deadline at pc {:#x} (lr {:#x})",
-                            self.cpu.pc(),
-                            self.cpu.reg(30)
-                        ));
-                        self.finish_current_thread(0);
-                    }
-                }
-            }
-            clock_countdown = clock_countdown.saturating_sub(1);
-            let pc_before = self.cpu.pc();
-            if env_present("POMEHLE_ARM64_SPEED_TRACE") {
-                static LAST: OnceLock<std::sync::Mutex<Option<(std::time::Instant, u64)>>> =
-                    OnceLock::new();
-                let mut guard = LAST
-                    .get_or_init(|| std::sync::Mutex::new(None))
-                    .lock()
-                    .unwrap();
-                let now = std::time::Instant::now();
-                let ticks = crate::cpu::arm64::executed_ticks();
-                if let Some((prev_time, prev_ticks)) = *guard {
-                    let elapsed = now.duration_since(prev_time);
-                    if elapsed >= std::time::Duration::from_secs(2) {
-                        let rate =
-                            (ticks.saturating_sub(prev_ticks)) as f64 / elapsed.as_secs_f64() / 1e6;
-                        let mut main_line = String::new();
-                        if let Some(cls) = self.mem.read_u64(0x202703fe0) {
-                            if let Some(st) = self.mem.read_u64(cls.wrapping_add(0xb8)) {
-                                let f2f0 = self.mem.read_u32(st.wrapping_add(0x2f0)).unwrap_or(0);
-                                let w = self.mem.read_u32(st.wrapping_add(0x3dc)).unwrap_or(0);
-                                let h = self.mem.read_u32(st.wrapping_add(0x3e0)).unwrap_or(0);
-                                let p588 = self.mem.read_u64(st.wrapping_add(0x588)).unwrap_or(0);
-                                let mut nonzero_tiles = 0u64;
-                                let mut sampled_tiles = 0u64;
-                                let mut last_nonzero = 0u32;
-                                let mut tile_len = 0u32;
-                                if p588 != 0 {
-                                    tile_len =
-                                        self.mem.read_u32(p588.wrapping_add(0x18)).unwrap_or(0);
-                                    if tile_len > 0 {
-                                        let data = p588.wrapping_add(0x20);
-                                        for i in (0..tile_len as u64).step_by(251) {
-                                            let id = self
-                                                .mem
-                                                .read_u32(data.wrapping_add(i * 4))
-                                                .unwrap_or(0);
-                                            sampled_tiles += 1;
-                                            if id != 0 {
-                                                nonzero_tiles += 1;
-                                                last_nonzero = id;
-                                            }
-                                        }
-                                    }
-                                }
-                                main_line = format!(
-                                    "main st={st:#x} f2f0={f2f0} size={w}x{h} tile={p588:#x} tlen={tile_len} nz={nonzero_tiles}/{sampled_tiles} last={last_nonzero} threads={} ",
-                                    self.guest_threads.len()
-                                );
-                                if env_present("POMEHLE_ARM64_THREAD_DUMP") {
-                                    main_line.push_str(" td=[");
-                                    for tid in &self.guest_thread_order {
-                                        let Some(thread) = self.guest_threads.get(tid) else {
-                                            continue;
-                                        };
-                                        let label = match thread.status {
-                                            ThreadStatus::Running => "R",
-                                            ThreadStatus::Runnable => "r",
-                                            ThreadStatus::Blocked(wait) => match wait {
-                                                ThreadWait::Mutex(_) => "M",
-                                                ThreadWait::Semaphore(_) => "S",
-                                                ThreadWait::Condvar { .. } => "C",
-                                                ThreadWait::Sleep(_) => "Z",
-                                                ThreadWait::Join(_) => "J",
-                                            },
-                                            ThreadStatus::Finished => "F",
-                                        };
-                                        main_line.push_str(&format!(
-                                            "{tid:#x}:{label}:{:#x}/{:#x} ",
-                                            thread.cpu.pc.wrapping_sub(0x200000000),
-                                            thread.cpu.regs[30].wrapping_sub(0x200000000)
-                                        ));
-                                    }
-                                    main_line.push(']');
-                                }
-                            }
-                        }
-                        if let Some(cls) = self.mem.read_u64(0x202705e20) {
-                            if let Some(st) = self.mem.read_u64(cls.wrapping_add(0xb8)) {
-                                let count = self.mem.read_u64(st.wrapping_add(0x40)).unwrap_or(0);
-                                let buckets = self.mem.read_u64(st.wrapping_add(0x70)).unwrap_or(0);
-                                let next = self.mem.read_u64(st.wrapping_add(0x78)).unwrap_or(0);
-                                let tys = self.mem.read_u64(st.wrapping_add(0x88)).unwrap_or(0);
-                                let mut nonempty = 0u64;
-                                let mut max_chain = 0u64;
-                                let mut sum_chain = 0u64;
-                                if buckets != 0 {
-                                    for i in (0..0x2b5000u64).step_by(41) {
-                                        let head = self
-                                            .mem
-                                            .read_u32(buckets.wrapping_add(i * 4))
-                                            .unwrap_or(0xffff_ffff);
-                                        if head != 0xffff_ffff {
-                                            nonempty += 1;
-                                            let mut cur = head as u64;
-                                            let mut chain = 0u64;
-                                            while cur != 0xffff_ffff
-                                                && cur < 0x2b5000
-                                                && chain < 100_000
-                                            {
-                                                chain += 1;
-                                                let Some(n) =
-                                                    self.mem.read_u32(next.wrapping_add(cur * 4))
-                                                else {
-                                                    break;
-                                                };
-                                                cur = n as u64;
-                                            }
-                                            max_chain = max_chain.max(chain);
-                                            sum_chain += chain;
-                                        }
-                                    }
-                                }
-                                let ty0 = if tys != 0 {
-                                    self.mem.read_u16(tys).unwrap_or(0)
-                                } else {
-                                    0
-                                };
-                                main_line.push_str(&format!(
-                                    "tiledata st={st:#x} count={count} p70={buckets:#x} p78={next:#x} p88={tys:#x} ty0={ty0} sampled_nonempty={nonempty} max_chain={max_chain} sum_chain={sum_chain}"
-                                ));
-                            }
-                        }
-                        if !main_line.is_empty() {
-                            eprintln!("[main] {main_line}");
-                        }
-                        eprintln!(
-                            "[speed] {rate:.2} Minsn/s total={:.1}M elapsed={:.2}s",
-                            ticks as f64 / 1e6,
-                            elapsed.as_secs_f64()
-                        );
-                        *guard = Some((now, ticks));
-                    }
-                } else {
-                    *guard = Some((now, ticks));
-                }
-            }
-            if env_present("POMEHLE_ARM64_PC_TRACE") {
-                static LAST: OnceLock<std::sync::Mutex<std::time::Instant>> = OnceLock::new();
-                let mut last = LAST
-                    .get_or_init(|| std::sync::Mutex::new(std::time::Instant::now()))
-                    .lock()
-                    .unwrap();
-                if last.elapsed() >= std::time::Duration::from_millis(500) {
-                    *last = std::time::Instant::now();
-                    drop(last);
-                    let mut chain = String::new();
-                    let mut cursor = self.cpu.reg(29);
-                    for _ in 0..12 {
-                        if cursor < 0x1000 {
-                            break;
-                        }
-                        let ret = self.mem.read_u64(cursor.wrapping_add(8)).unwrap_or(0);
-                        if ret == 0 {
-                            break;
-                        }
-                        chain.push_str(&format!(" <- {}", self.guest_image_relative(ret)));
-                        let next = self.mem.read_u64(cursor).unwrap_or(0);
-                        if next <= cursor || next - cursor > 0x100_000 {
-                            break;
-                        }
-                        cursor = next;
-                    }
-                    eprintln!(
-                        "[pc] pc={} lr={} raw_pc={:#x} sp={:#x} x0={:#x} x1={:#x} chain={}",
-                        self.guest_image_relative(pc_before),
-                        self.guest_image_relative(self.cpu.reg(30)),
-                        pc_before,
-                        self.cpu.sp(),
-                        self.cpu.reg(0),
-                        self.cpu.reg(1),
-                        chain,
-                    );
-                }
-            }
-            if env_present("POMEHLE_ARM64_WATCHDOG") {
-                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-                if n % 1000 == 0 {
-                    eprintln!("[watchdog] n={n} pc={pc_before:#x} lr={:#x} sp={:#x} x0={:#x} x1={:#x} x19={:#x}", self.cpu.reg(30), self.cpu.sp(), self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(19));
-                }
-            }
-            crate::cpu::arm64::clear_memory_fault();
-            let w_started = tick_profile_enabled().then(std::time::Instant::now);
-            let w_state = self.cpu.run(&mut self.mem, 2_000_000);
-            if let Some(started) = w_started {
-                PROF_WORKER_CPU_NS
-                    .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
-            match w_state {
-                CpuState::Svc(index) => {
-                    if index == RETURN_SVC && self.cpu.pc() == RETURN_SENTINEL + 4 {
-                        let value = self.cpu.reg(0);
-                        self.trace
-                            .push(format!("guest thread {id:#x} returned {value:#x}"));
-                        self.finish_current_thread(value);
-                    }
-                    let idx_u = index as usize;
-                    if idx_u >= self.svc_prof_counts.len() {
-                        self.svc_prof_counts.resize(idx_u + 1, 0);
-                    }
-                    self.svc_prof_counts[idx_u] += 1;
-                    let s_started = tick_profile_enabled().then(std::time::Instant::now);
-                    let res = self.dispatch_svc(index, self.cpu.pc().wrapping_sub(4));
-                    if let Some(started) = s_started {
-                        PROF_SVC_NS
-                            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    if let Err(error) = res {
-                        self.scheduler_error = Some(format!(
-                            "arm64 guest thread {id:#x} at pc {pc_before:#x} failed: {error}"
-                        ));
-                        self.finish_current_thread(0);
-                    }
-                }
-                CpuState::Normal => {
-                    clock_countdown = 0;
-                    if env_present("POMEHLE_ARM64_SLICE_TRACE") {
-                        static SLICES: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(0);
-                        let n = SLICES.fetch_add(1, Ordering::Relaxed);
-                        if n % 8 == 0 {
-                            eprintln!(
-                                "[slice] n={n} pc={} lr={} sp={:#x}",
-                                self.guest_image_relative(self.cpu.pc()),
-                                self.guest_image_relative(self.cpu.reg(30)),
-                                self.cpu.sp()
-                            );
-                        }
-                    }
-                    continue;
-                }
-                other => {
-                    let message = self.guest_halt_message(pc_before, &other);
-                    if env_present("POMEHLE_ARM64_CRASH_DUMP") {
-                        for (label, base) in [
-                            ("x20", self.cpu.reg(20)),
-                            ("x0", self.cpu.reg(0)),
-                            ("x19", self.cpu.reg(19)),
-                        ] {
-                            if base != 0 {
-                                let mut words = Vec::new();
-                                for i in 0..40u64 {
-                                    if let Some(b) = self.mem.read_bytes(base + i * 8, 8) {
-                                        words.push(format!(
-                                            "{i:02}:{:016x}",
-                                            u64::from_le_bytes(b.try_into().unwrap())
-                                        ));
-                                    }
-                                }
-                                eprintln!("[crash-dump] {label}={base:#x} {}", words.join(" "));
-                            }
-                        }
-                        for (label, base) in [
-                            ("x20+120", self.cpu.reg(20).wrapping_add(0x120)),
-                            ("x20+140", self.cpu.reg(20).wrapping_add(0x140)),
-                        ] {
-                            if let Some(b) = self.mem.read_bytes(base, 8) {
-                                let p = u64::from_le_bytes(b.try_into().unwrap());
-                                let mut words = Vec::new();
-                                for i in 0..8u64 {
-                                    if let Some(b) = self.mem.read_bytes(p.wrapping_add(i * 8), 8) {
-                                        words.push(format!(
-                                            "{i:02}:{:016x}",
-                                            u64::from_le_bytes(b.try_into().unwrap())
-                                        ));
-                                    }
-                                }
-                                eprintln!("[crash-dump] {label}->{p:#x} {}", words.join(" "));
-                            }
-                        }
-                    }
-                    self.scheduler_error = Some(format!("arm64 guest thread {id:#x}: {message}"));
-                    self.finish_current_thread(0);
-                }
-            }
-        }
     }
 
     fn frame_chain_trace(&self) -> String {
@@ -5326,7 +4593,6 @@ impl Arm64Session {
         if let Some(started) = link_started {
             PROF_LINK_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        self.run_worker_threads()?;
         self.il2cpp_probe_tick();
         self.auto_touch_tick();
         self.il2cpp_touch_poll_tick();
@@ -8062,29 +7328,7 @@ impl Arm64Session {
         }
     }
 
-    /// Give every runnable non-main guest thread one bounded turn after the
-    /// main-thread run-loop callbacks. Unity creates its render/worker threads
-    /// with pthread_create and relies on the OS preempting them; the
-    /// cooperative scheduler otherwise only switches when the main thread
-    /// blocks or calls sched_yield.
-    fn run_worker_threads(&mut self) -> Result<(), String> {
-        if self.guest_thread_order.len() <= 1 {
-            return Ok(());
-        }
-        let budget_us = std::env::var("POMEHLE_ARM64_WORKER_BUDGET_US")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(12_000);
-        if budget_us > 0 {
-            self.worker_budget_deadline =
-                Some(std::time::Instant::now() + std::time::Duration::from_micros(budget_us));
-        }
-        self.yield_current_thread()
-    }
-
-    /// Give guest execution a wall-clock budget. Once it passes,
-    /// `run_until_return` returns an error instead of spinning forever, so a
-    /// guest that hangs becomes a failing test rather than a hung one.
+    /// Give guest execution a wall-clock budget.
     pub fn set_run_deadline(&mut self, seconds: f64) {
         self.run_deadline =
             Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds));
@@ -10829,8 +10073,13 @@ impl Arm64Session {
     /// Call a guest function using the Apple ARM64 calling convention. The
     /// return address is the sentinel page, so `ret` halts cleanly.
     pub fn call_guest(&mut self, pc: u64, args: &[u64]) -> Result<u64, String> {
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (pc, args);
+            return Err("ARM64 native execution requires an AArch64 host".into());
+        }
         #[cfg(target_arch = "aarch64")]
-        if self.native_mode {
+        {
             NATIVE_SESSION_PTR.store(self as *mut Self, Ordering::Release);
             let mut my_tid = crate::arm64_native::get_current_guest_tid();
             if my_tid == 0 {
@@ -10866,267 +10115,7 @@ impl Arm64Session {
             for i in 0..8 {
                 self.cpu.set_vector_reg(i, frame.q[i]);
             }
-            return Ok(frame.x[0]);
-        }
-        self.guest_depth += 1;
-        if self.guest_depth > 512 {
-            let recent: Vec<String> = self.recent_selectors.iter().cloned().collect();
-            self.guest_depth -= 1;
-            if env_present("POMEHLE_ARM64_MSG_TRACE") {
-                eprintln!("[depth] guest call depth exceeded at pc={pc:#x}; recent={recent:?}");
-            }
-            return Err(format!(
-                "guest call depth exceeded 512 at pc={pc:#x}; recent selectors={recent:?}"
-            ));
-        }
-        let saved_pc = self.cpu.pc();
-        let saved_sp = self.cpu.sp();
-        let saved_regs = self.cpu.regs();
-        let saved_vectors: Vec<[u64; 2]> =
-            (0..32).map(|index| self.cpu.vector_reg(index)).collect();
-        let saved_pstate = self.cpu.pstate();
-        let saved_fpcr = self.cpu.fpcr();
-        let saved_fpsr = self.cpu.fpsr();
-
-        let sp = if saved_sp == 0 {
-            self.stack_top - 16
-        } else {
-            saved_sp & !15
-        };
-        if self.guest_depth == 1 && env_present("POMEHLE_ARM64_CALLBACK_TRACE") {
-            eprintln!(
-                "[callback] pc={} args={:x?} sp={sp:#x}",
-                self.guest_image_relative(pc),
-                &args[..args.len().min(4)]
-            );
-        }
-        self.cpu.set_sp(sp);
-        // Do not inherit the caller's frame pointer: a fresh guest entry has
-        // no caller frame, and leaving a stale x29 makes guest stack walks
-        // (and prologues that save it) chain into the paused host-driven
-        // stack by accident.
-        self.cpu.set_reg(29, 0);
-        self.cpu.set_reg(30, RETURN_SENTINEL);
-        for (index, value) in args.iter().take(8).enumerate() {
-            self.cpu.set_reg(index, *value);
-        }
-        let vector_args = self.guest_call_vectors;
-        self.guest_call_vectors = [[0; 2]; 8];
-        for (index, value) in vector_args.iter().enumerate() {
-            self.cpu.set_vector_reg(index, *value);
-        }
-        self.cpu.set_pc(pc);
-
-        let outcome = self.run_until_return();
-        if outcome.is_err() && env_present("POMEHLE_ARM64_CRASH_TRACE") {
-            let mut frame = self.cpu.reg(29);
-            let mut depth = 0usize;
-            while frame >= 0x1000 && depth < 32 {
-                let next = read_u64(&self.mem, frame).unwrap_or(0);
-                let lr = read_u64(&self.mem, frame + 8).unwrap_or(0);
-                eprintln!("[crash-frame {depth}] fp={frame:#x} lr={lr:#x}");
-                if next == 0 || next <= frame {
-                    break;
-                }
-                frame = next;
-                depth += 1;
-            }
-        }
-        self.guest_depth -= 1;
-        let returned_vectors: Vec<[u64; 2]> =
-            (0..4).map(|index| self.cpu.vector_reg(index)).collect();
-
-        self.cpu.set_pc(saved_pc);
-        self.cpu.set_sp(saved_sp);
-        self.cpu.set_regs(&saved_regs);
-        for (index, value) in saved_vectors.iter().enumerate() {
-            self.cpu.set_vector_reg(index, *value);
-        }
-        self.cpu.set_pstate(saved_pstate);
-        self.cpu.set_fpcr(saved_fpcr);
-        self.cpu.set_fpsr(saved_fpsr);
-        // Floating-point and aggregate returns use v0-v3, and must survive
-        // the vector-register restore above.
-        for (index, value) in returned_vectors.iter().enumerate() {
-            self.cpu.set_vector_reg(index, *value);
-        }
-        outcome
-    }
-
-    fn guest_fp_backtrace(&self, fp: u64, lr: u64, max: usize) -> String {
-        let mut out: Vec<String> = Vec::new();
-        let mut seen = 0usize;
-        if lr >= 0x100000000 && lr != 0xdead00000000 {
-            out.push(self.guest_image_relative(lr));
-        }
-        let mut frame = fp;
-        while frame >= 0x1000 && frame < 0x700000000000 && out.len() < max && seen < max + 4 {
-            seen += 1;
-            let prev = match self.mem.read_u64(frame) {
-                Some(v) if v > frame && v < frame + 0x100000 => v,
-                _ => break,
-            };
-            let saved_lr = self.mem.read_u64(frame + 8).unwrap_or(0);
-            if saved_lr >= 0x100000000 {
-                out.push(self.guest_image_relative(saved_lr));
-            }
-            frame = prev;
-        }
-        out.retain(|s| !s.is_empty());
-        out.join(" <- ")
-    }
-
-    fn run_until_return(&mut self) -> Result<u64, String> {
-        // The loop runs once per HLE trap, so the clock and the quantum
-        // environment variable are sampled on a countdown instead of on
-        // every iteration (both showed up prominently in profiles).
-        let mut clock_countdown: u32 = 0;
-        loop {
-            if clock_countdown == 0 {
-                clock_countdown = 16;
-                self.preempt_current_if_needed()?;
-                if let Some(deadline) = self.run_deadline {
-                    if std::time::Instant::now() > deadline {
-                        return Err(format!(
-                            "guest execution exceeded its wall-clock deadline at pc {:#x} (lr {:#x})",
-                            self.cpu.pc(),
-                            self.cpu.reg(30)
-                        ));
-                    }
-                }
-            }
-            clock_countdown = clock_countdown.saturating_sub(1);
-            let pc_before = self.cpu.pc();
-            if env_present("POMEHLE_ARM64_WATCHDOG") {
-                static MAIN_COUNTER: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let n = MAIN_COUNTER.fetch_add(1, Ordering::Relaxed);
-                if n % 1000 == 0 {
-                    let stack = self.guest_fp_backtrace(self.cpu.reg(29), self.cpu.reg(30), 64);
-                    eprintln!("[watchdog-main] n={n} pc={pc_before:#x} lr={:#x} sp={:#x} x0={:#x} x1={:#x} x19={:#x} x29={:#x} stack=[{}]", self.cpu.reg(30), self.cpu.sp(), self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(19), self.cpu.reg(29), stack);
-                }
-            }
-            crate::cpu::arm64::clear_memory_fault();
-            let quantum = {
-                static QUANTUM: OnceLock<u64> = OnceLock::new();
-                *QUANTUM.get_or_init(|| {
-                    std::env::var("POMEHLE_ARM64_RUN_QUANTUM")
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .filter(|&v| v > 0)
-                        .unwrap_or(2_000_000)
-                })
-            };
-            let prof = tick_profile_enabled();
-            let run_started = prof.then(std::time::Instant::now);
-            let run_state = self.cpu.run(&mut self.mem, quantum);
-            if let Some(started) = run_started {
-                PROF_CPU_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                PROF_RUNS.fetch_add(1, Ordering::Relaxed);
-            }
-            match run_state {
-                CpuState::Svc(index) => {
-                    // The sentinel can be reached by `ret` from a block that
-                    // started earlier, so look at where we ended up rather
-                    // than where this `run` began.
-                    if index == RETURN_SVC && self.cpu.pc() == RETURN_SENTINEL + 4 {
-                        return Ok(self.cpu.reg(0));
-                    }
-                    let idx_u = index as usize;
-                    if idx_u >= self.svc_prof_counts.len() {
-                        self.svc_prof_counts.resize(idx_u + 1, 0);
-                    }
-                    self.svc_prof_counts[idx_u] += 1;
-                    let s_started = prof.then(std::time::Instant::now);
-                    self.dispatch_svc(index, self.cpu.pc().wrapping_sub(4))?;
-                    if let Some(started) = s_started {
-                        PROF_SVC_NS
-                            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    if self.stop_after_ui_main {
-                        self.stop_after_ui_main = false;
-                        return Ok(self.cpu.reg(0));
-                    }
-                }
-                CpuState::Normal => {
-                    clock_countdown = 0;
-                    if env_present("POMEHLE_ARM64_SLICE_TRACE") {
-                        static SLICES: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(0);
-                        let n = SLICES.fetch_add(1, Ordering::Relaxed);
-                        if n % 16 == 0 {
-                            eprintln!(
-                                "[slice] n={n} pc={} lr={} sp={:#x}",
-                                self.guest_image_relative(self.cpu.pc()),
-                                self.guest_image_relative(self.cpu.reg(30)),
-                                self.cpu.sp()
-                            );
-                        }
-                    }
-                    continue;
-                }
-                other => {
-                    // The last host calls are what a halt is usually about, so
-                    // they travel with the error instead of only living in the
-                    // session trace.
-                    let tail: Vec<&str> = self
-                        .trace
-                        .iter()
-                        .rev()
-                        .take(12)
-                        .map(String::as_str)
-                        .collect();
-                    let recent: Vec<&str> = self
-                        .recent_selectors
-                        .iter()
-                        .rev()
-                        .take(16)
-                        .map(String::as_str)
-                        .collect();
-                    let nil_tail: Vec<&str> = self
-                        .nil_sends
-                        .iter()
-                        .rev()
-                        .take(12)
-                        .map(String::as_str)
-                        .collect();
-                    let fault = match crate::cpu::arm64::last_memory_fault() {
-                        Some((addr, kind)) => format!("; last fault: {kind} at {addr:#x}"),
-                        None => String::new(),
-                    };
-                    let insn = self
-                        .mem
-                        .read_bytes(self.cpu.pc(), 4)
-                        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                        .unwrap_or(0);
-                    let regs = self.cpu.regs();
-                    return Err(format!(
-                        "Guest execution halted at {pc_before:#x} (now {:#x}, lr {:#x}, sp {:#x}, x0 {:#x}, x1 {:#x}, x2 {:#x}, x3 {:#x}, x8 {:#x}, x9 {:#x}, x19 {:#x}, x20 {:#x}, x21 {:#x}, x22 {:#x}, x23 {:#x}, x24 {:#x}, x25 {:#x}, x26 {:#x}, x27 {:#x}, x28 {:#x}, x29 {:#x}, tpidrro {:#x}): {other:?}; insn at pc {insn:#010x}{fault}; last host calls: {tail:?}; last messages: {recent:?}; last nil sends: {nil_tail:?}{}",
-                        self.cpu.pc(),
-                        regs[30],
-                        self.cpu.sp(),
-                        regs[0],
-                        regs[1],
-                        regs[2],
-                        regs[3],
-                        regs[8],
-                        regs[9],
-                        regs[19],
-                        regs[20],
-                        regs[21],
-                        regs[22],
-                        regs[23],
-                        regs[24],
-                        regs[25],
-                        regs[26],
-                        regs[27],
-                        regs[28],
-                        regs[29],
-                        self.cpu.tpidrro(),
-                        self.frame_chain_trace(),
-                    ));
-                }
-            }
+            Ok(frame.x[0])
         }
     }
 
@@ -12798,7 +11787,6 @@ impl Arm64Session {
                         .entry(cond)
                         .or_insert_with(GuestCondState::default);
                     entry.generation = entry.generation.wrapping_add(1);
-                    self.scheduler_wake_waiters();
                     self.cpu.set_reg(0, 0);
                 }
             }
@@ -12953,10 +11941,8 @@ impl Arm64Session {
                         self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
                         return Ok(());
                     };
-                    if self.native_mode {
-                        if let Some(rt) = NATIVE_THREADS.get() {
-                            rt.mutex_init(mutex, kind == 2);
-                        }
+                    if let Some(rt) = NATIVE_THREADS.get() {
+                        rt.mutex_init(mutex, kind == 2);
                     }
                     // Mark the guest storage so later locks can recognize a
                     // statically-initialized or initialized mutex. Normal
@@ -13002,7 +11988,6 @@ impl Arm64Session {
                         .entry(cond)
                         .or_insert_with(GuestCondState::default);
                     entry.generation = entry.generation.wrapping_add(1);
-                    self.scheduler_wake_waiters();
                 }
                 self.cpu.set_reg(0, 0);
             }
@@ -15094,11 +14079,7 @@ impl Arm64Session {
                     Ok(stream) => {
                         let _ = stream.set_nonblocking(true);
                         if env_present("POMEHLE_ARM64_NET_TRACE") {
-                            let bt = self.guest_fp_backtrace(
-                                self.cpu.reg(29),
-                                self.cpu.reg(30),
-                                16,
-                            );
+                            let bt = self.guest_backtrace().join(" <- ");
                             eprintln!(
                                 "[net] connect tid={:#x} lr={:#x} fd={fd} ok stack=[{bt}]",
                                 self.current_thread,
@@ -15676,7 +14657,7 @@ impl Arm64Session {
                     // __pc=256, __cpsr=264 for Darwin arm_thread_state64_t.
                     state[232..240].copy_from_slice(&registers.regs[29].to_le_bytes());
                     state[240..248].copy_from_slice(&registers.regs[30].to_le_bytes());
-                    let sp_val = if self.native_mode && target != self.current_thread {
+                    let sp_val = if target != self.current_thread {
                         NATIVE_THREADS
                             .get()
                             .map(|rt| rt.thread_stack_bounds(target).0.saturating_sub(0x4000))
@@ -15740,66 +14721,9 @@ impl Arm64Session {
                     return Ok(());
                 }
                 let pthread_struct = self.alloc_heap(Self::GUEST_PTHREAD_SIZE, 16)?;
-                #[cfg(target_arch = "aarch64")]
-                if self.native_mode {
-                    let _ = self
-                        .mem
-                        .write_bytes(out_thread, &pthread_struct.to_le_bytes());
-                    let mach_port = self.next_mach_port;
-                    self.next_mach_port = self.next_mach_port.wrapping_add(1).max(0x104);
-                    self.guest_threads.insert(
-                        pthread_struct,
-                        GuestThread {
-                            id: pthread_struct,
-                            mach_port,
-                            cpu: SavedCpu::default(),
-                            status: ThreadStatus::Runnable,
-                            fiber: FiberContext::new_host().ok_or_else(|| {
-                                "arm64 _pthread_create: host fiber placeholder failed".to_string()
-                            })?,
-                            is_main: false,
-                            return_value: 0,
-                            name: None,
-                            stack_top: 0,
-                            stack_size: 4 * 1024 * 1024,
-                            detached: false,
-                            stack_recycled: false,
-                        },
-                    );
-                    if let Some(rt) = NATIVE_THREADS.get() {
-                        rt.spawn_native_thread(pthread_struct, start, arg)?;
-                    }
-                    self.cpu.set_reg(0, 0);
-                    return Ok(());
-                }
-                let stack = if let Some(recycled) = self.free_thread_stacks.pop() {
-                    let _ = self
-                        .mem
-                        .fill_pattern(recycled, &[0u8], Self::GUEST_THREAD_STACK_SIZE);
-                    recycled
-                } else {
-                    self.alloc_heap(Self::GUEST_THREAD_STACK_SIZE, 16)?
-                };
-                let stack_top = (stack + Self::GUEST_THREAD_STACK_SIZE) & !0xf;
-                let mut saved = SavedCpu::default();
-                saved.regs[0] = arg;
-                saved.regs[30] = RETURN_SENTINEL;
-                saved.pc = start;
-                saved.sp = stack_top;
-                saved.fpcr = self.cpu.fpcr();
-                saved.tpidr = pthread_struct;
-                let fiber = FiberContext::new_fiber(
-                    Self::HOST_FIBER_STACK_SIZE,
-                    arm64_worker_entry,
-                    pthread_struct as usize as *mut c_void,
-                )
-                .ok_or_else(|| {
-                    "arm64 _pthread_create: could not create guest thread fiber".to_string()
-                })?;
-                thread_trace(&format!(
-                    "pthread_create guest={pthread_struct:#x} start={start:#x} arg={arg:#x} guest_stack_top={stack_top:#x} host_fiber={:p} attr={:#x} caller={} bt={:?}",
-                    fiber.raw(), _attr, self.guest_image_relative(self.cpu.reg(30)), self.guest_backtrace()
-                ));
+                let _ = self
+                    .mem
+                    .write_bytes(out_thread, &pthread_struct.to_le_bytes());
                 let mach_port = self.next_mach_port;
                 self.next_mach_port = self.next_mach_port.wrapping_add(1).max(0x104);
                 self.guest_threads.insert(
@@ -15807,37 +14731,24 @@ impl Arm64Session {
                     GuestThread {
                         id: pthread_struct,
                         mach_port,
-                        cpu: saved,
+                        cpu: SavedCpu::default(),
                         status: ThreadStatus::Runnable,
-                        fiber,
                         is_main: false,
                         return_value: 0,
                         name: None,
-                        stack_top,
-                        stack_size: Self::GUEST_THREAD_STACK_SIZE,
+                        stack_top: 0,
+                        stack_size: 4 * 1024 * 1024,
                         detached: false,
                         stack_recycled: false,
                     },
                 );
                 self.guest_thread_order.push(pthread_struct);
-                self.mem
-                    .write_bytes(out_thread, &pthread_struct.to_le_bytes())
-                    .ok_or_else(|| {
-                        format!("arm64 _pthread_create: thread out {out_thread:#x} not writable")
-                    })?;
-                libc_trace!(
-                    &name,
-                    &format!(
-                        "thread={pthread_struct:#x} start={start:#x} arg={arg:#x} stack={stack_top:#x}"
-                    ),
-                );
+                #[cfg(target_arch = "aarch64")]
+                if let Some(rt) = NATIVE_THREADS.get() {
+                    rt.spawn_native_thread(pthread_struct, start, arg)?;
+                }
                 self.cpu.set_reg(0, 0);
-                // A real OS can schedule the new thread before the creator
-                // continues. Give it one initial slice so its startup code
-                // (for example publishing a "started" flag) runs before the
-                // creator can tear down objects it handed to the thread.
-                self.preferred_thread = Some(pthread_struct);
-                self.yield_current_thread()?;
+                return Ok(());
             }
             "_pthread_join" => {
                 // int pthread_join(pthread_t thread, void **retval);
@@ -15919,7 +14830,19 @@ impl Arm64Session {
             }
             "_pthread_exit" => {
                 let value = self.cpu.reg(0);
-                self.finish_current_thread(value);
+                let current = self.current_thread;
+                if let Some(thread) = self.guest_threads.get_mut(&current) {
+                    thread.status = ThreadStatus::Finished;
+                    thread.return_value = value;
+                }
+                if current != self.main_thread_id {
+                    let lock =
+                        NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);
+                    if lock.is_held_by_current_thread() {
+                        lock.unlock();
+                    }
+                    unsafe { libc::pthread_exit(value as usize as *mut c_void) };
+                }
             }
             "_pthread_attr_init" => {
                 let attr = self.cpu.reg(0);
@@ -17976,10 +16899,8 @@ impl Arm64Session {
                     let handle = self.next_mach_semaphore;
                     self.next_mach_semaphore = handle + 1;
                     self.mach_semaphores.insert(handle, value);
-                    if self.native_mode {
-                        if let Some(rt) = NATIVE_THREADS.get() {
-                            rt.semaphore_create(handle, value);
-                        }
+                    if let Some(rt) = NATIVE_THREADS.get() {
+                        rt.semaphore_create(handle, value);
                     }
                     self.mem
                         .write_bytes(out, &(handle as u32).to_le_bytes())
@@ -18049,10 +16970,8 @@ impl Arm64Session {
                 } else {
                     let handle = self.alloc_heap(0x40, 16)?;
                     self.dispatch_semaphores.insert(handle, value);
-                    if self.native_mode {
-                        if let Some(rt) = NATIVE_THREADS.get() {
-                            rt.semaphore_create(handle, value);
-                        }
+                    if let Some(rt) = NATIVE_THREADS.get() {
+                        rt.semaphore_create(handle, value);
                     }
                     libc_trace!(&name, &format!("value={value} -> handle={handle:#x}"));
                     self.cpu.set_reg(0, handle);
@@ -19816,9 +18735,7 @@ impl Arm64Session {
         }
         self.cpu.set_sp(context.sp);
         self.cpu.set_pc(pc);
-        if self.native_mode {
-            self.native_unwind_target = Some((pc, context.sp, context.regs));
-        }
+        self.native_unwind_target = Some((pc, context.sp, context.regs));
     }
 
     fn alloc_guest_cstring(&mut self, text: &str) -> Result<u64, String> {

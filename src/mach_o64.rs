@@ -376,8 +376,6 @@ pub fn preferred_arm64_text_vmaddr(bytes: &[u8]) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::arm64::Cpu64;
-    use crate::cpu::CpuState;
 
     const TEXT_VMADDR: u64 = 0x1_0000_0000;
     const CODE_OFFSET: u64 = 0x100;
@@ -424,22 +422,27 @@ mod tests {
 
     #[test]
     fn minimal_arm64_image_loads_and_runs_above_four_gib() {
-        // movz x0, #7 ; svc #1 ; b .
-        let image = minimal_arm64_image(&[0xd280_00e0, 0xd400_0021, 0x1400_0000]);
+        // movz x0, #7 ; ret
+        let image = minimal_arm64_image(&[0xd280_00e0, 0xd65f_03c0]);
         let mut mem = Mem64::new();
         let loaded = load_arm64_image(&image, &mut mem, 0, "minimal").unwrap();
         assert_eq!(loaded.base_address, TEXT_VMADDR);
         assert_eq!(loaded.entry_point, TEXT_VMADDR + CODE_OFFSET);
         assert!(loaded.entry_point > 0xffff_ffff);
 
-        let mut cpu = Cpu64::new();
-        cpu.set_pc(loaded.entry_point);
-        cpu.set_sp(0x2_0000_0000);
-        match cpu.run(&mut mem, 1_000) {
-            CpuState::Svc(1) => {}
-            other => panic!("expected svc #1, got {other:?}"),
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut native_mem = Mem64::new_native();
+            let slide = 0x3_0000_0000u64;
+            let native_loaded =
+                load_arm64_image(&image, &mut native_mem, slide, "minimal").unwrap();
+            assert_eq!(native_loaded.base_address, TEXT_VMADDR + slide);
+            assert_eq!(native_loaded.entry_point, TEXT_VMADDR + slide + CODE_OFFSET);
+            let result = unsafe {
+                crate::arm64_native::call_native_guest(native_loaded.entry_point, 0, 0, 0, 0)
+            };
+            assert_eq!(result, 7);
         }
-        assert_eq!(cpu.reg(0), 7);
     }
 
     #[test]

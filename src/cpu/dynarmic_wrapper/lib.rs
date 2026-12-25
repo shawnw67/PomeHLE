@@ -10,9 +10,6 @@
 // This also allows items in the crate to have non-snake-case names.
 #![allow(non_snake_case)]
 
-/// Experimental AArch64 backend, kept separate from the A32 one.
-pub mod a64;
-
 /// Opaque type from C
 #[allow(non_camel_case_types)]
 pub type PomeHLE_DynarmicWrapper = std::ffi::c_void;
