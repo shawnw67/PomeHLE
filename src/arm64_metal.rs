@@ -586,15 +586,6 @@ mod imp {
                 .map(|(w, h, pixels)| (*w, *h, pixels.as_slice()))
         }
 
-        pub fn set_direct_present(&mut self, _on: bool) {}
-
-        pub fn frame_texture(&self) -> Option<(usize, usize, u32)> {
-            None
-        }
-        pub fn frame_texture_flip_y(&self) -> bool {
-            false
-        }
-
         unsafe fn host_string_to_owned(&mut self, obj: u64, sel_name: &str) -> Option<String> {
             let string = if sel_name == "name" && is_kind_of(obj, "NSString") {
                 obj
@@ -3183,12 +3174,25 @@ pub trait MetalBackend {
     fn system_framework_is_hosted(&self, path: &str) -> bool;
     fn frame_snapshot(&self) -> Option<(usize, usize, Vec<u8>)>;
     fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])>;
-    fn set_direct_present(&mut self, on: bool);
-    fn frame_texture(&self) -> Option<(usize, usize, u32)>;
-    /// Whether the direct-present texture is top-down (Vulkan AHB) and must
-    /// be flipped by the host present shader.
-    fn frame_texture_flip_y(&self) -> bool {
+    fn vulkan_instance_handle(&self) -> Option<ash::vk::Instance> {
+        None
+    }
+    fn attach_vulkan_surface(
+        &mut self,
+        _surface: ash::vk::SurfaceKHR,
+        _drawable_size: (u32, u32),
+    ) -> Result<(), String> {
+        Err("Vulkan swapchain not supported by active Metal backend".to_string())
+    }
+    fn has_vulkan_swapchain(&self) -> bool {
         false
+    }
+    fn present_vulkan_frame(
+        &mut self,
+        _drawable_size: (u32, u32),
+        _viewport: (i32, i32, i32, i32),
+    ) -> Result<(), String> {
+        Ok(())
     }
     /// Objective-C autorelease pool hooks used by HLE `_objc_autoreleasePool*`
     /// calls so host Metal objects are not leaked when a pool drains.
@@ -3238,12 +3242,6 @@ mod portable_dispatch {
         fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
             super::imp::HostMetal::frame_snapshot_ref(self)
         }
-        fn set_direct_present(&mut self, on: bool) {
-            super::imp::HostMetal::set_direct_present(self, on)
-        }
-        fn frame_texture(&self) -> Option<(usize, usize, u32)> {
-            super::imp::HostMetal::frame_texture(self)
-        }
         unsafe fn try_dispatch(
             &mut self,
             objc: &mut Objc64Runtime,
@@ -3288,14 +3286,33 @@ mod portable_dispatch {
         fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
             crate::arm64_metal_vulkan::HostMetal::frame_snapshot_ref(self)
         }
-        fn set_direct_present(&mut self, on: bool) {
-            crate::arm64_metal_vulkan::HostMetal::set_direct_present(self, on)
+        fn vulkan_instance_handle(&self) -> Option<ash::vk::Instance> {
+            crate::arm64_metal_vulkan::HostMetal::vulkan_instance_handle(self)
         }
-        fn frame_texture(&self) -> Option<(usize, usize, u32)> {
-            crate::arm64_metal_vulkan::HostMetal::frame_texture(self)
+        fn attach_vulkan_surface(
+            &mut self,
+            surface: ash::vk::SurfaceKHR,
+            drawable_size: (u32, u32),
+        ) -> Result<(), String> {
+            crate::arm64_metal_vulkan::HostMetal::attach_vulkan_surface(
+                self,
+                surface,
+                drawable_size,
+            )
         }
-        fn frame_texture_flip_y(&self) -> bool {
-            crate::arm64_metal_vulkan::HostMetal::frame_texture_flip_y(self)
+        fn has_vulkan_swapchain(&self) -> bool {
+            crate::arm64_metal_vulkan::HostMetal::has_vulkan_swapchain(self)
+        }
+        fn present_vulkan_frame(
+            &mut self,
+            drawable_size: (u32, u32),
+            viewport: (i32, i32, i32, i32),
+        ) -> Result<(), String> {
+            crate::arm64_metal_vulkan::HostMetal::present_vulkan_frame(
+                self,
+                drawable_size,
+                viewport,
+            )
         }
         fn autorelease_pool_push(&mut self) {
             crate::arm64_metal_vulkan::HostMetal::autorelease_pool_push(self)
@@ -3395,14 +3412,25 @@ mod portable_dispatch {
         pub fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
             self.backend.frame_snapshot_ref()
         }
-        pub fn set_direct_present(&mut self, on: bool) {
-            self.backend.set_direct_present(on)
+        pub fn vulkan_instance_handle(&self) -> Option<ash::vk::Instance> {
+            self.backend.vulkan_instance_handle()
         }
-        pub fn frame_texture(&self) -> Option<(usize, usize, u32)> {
-            self.backend.frame_texture()
+        pub fn attach_vulkan_surface(
+            &mut self,
+            surface: ash::vk::SurfaceKHR,
+            drawable_size: (u32, u32),
+        ) -> Result<(), String> {
+            self.backend.attach_vulkan_surface(surface, drawable_size)
         }
-        pub fn frame_texture_flip_y(&self) -> bool {
-            self.backend.frame_texture_flip_y()
+        pub fn has_vulkan_swapchain(&self) -> bool {
+            self.backend.has_vulkan_swapchain()
+        }
+        pub fn present_vulkan_frame(
+            &mut self,
+            drawable_size: (u32, u32),
+            viewport: (i32, i32, i32, i32),
+        ) -> Result<(), String> {
+            self.backend.present_vulkan_frame(drawable_size, viewport)
         }
         pub fn autorelease_pool_push(&mut self) {
             self.backend.autorelease_pool_push()
@@ -3489,12 +3517,25 @@ mod stub {
         pub fn frame_snapshot_ref(&self) -> Option<(usize, usize, &[u8])> {
             None
         }
-        pub fn set_direct_present(&mut self, _on: bool) {}
-        pub fn frame_texture(&self) -> Option<(usize, usize, u32)> {
+        pub fn vulkan_instance_handle(&self) -> Option<ash::vk::Instance> {
             None
         }
-        pub fn frame_texture_flip_y(&self) -> bool {
+        pub fn attach_vulkan_surface(
+            &mut self,
+            _surface: ash::vk::SurfaceKHR,
+            _drawable_size: (u32, u32),
+        ) -> Result<(), String> {
+            Err("Vulkan not available on this target".to_string())
+        }
+        pub fn has_vulkan_swapchain(&self) -> bool {
             false
+        }
+        pub fn present_vulkan_frame(
+            &mut self,
+            _drawable_size: (u32, u32),
+            _viewport: (i32, i32, i32, i32),
+        ) -> Result<(), String> {
+            Ok(())
         }
         pub unsafe fn try_dispatch(
             &mut self,

@@ -161,11 +161,18 @@ struct SamplerKey {
     anisotropy: u32,
 }
 
-#[cfg(target_os = "android")]
-pub struct AhbVkImage {
-    pub image: vk::Image,
-    pub view: vk::ImageView,
-    pub memory: vk::DeviceMemory,
+struct VkSwapchainState {
+    surface_loader: ash::khr::surface::Instance,
+    swapchain_loader: ash::khr::swapchain::Device,
+    surface: vk::SurfaceKHR,
+    swapchain: vk::SwapchainKHR,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    images: Vec<vk::Image>,
+    image_available: vk::Semaphore,
+    render_finished: vk::Semaphore,
+    present_cmd: vk::CommandBuffer,
+    present_fence: vk::Fence,
 }
 
 pub struct VkState {
@@ -176,6 +183,7 @@ pub struct VkState {
     instance: Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     physical_device: vk::PhysicalDevice,
+    queue_family: u32,
     device: Device,
     queue: vk::Queue,
     scratch_pool: vk::CommandPool,
@@ -197,12 +205,8 @@ pub struct VkState {
     default_sampler: vk::Sampler,
     warned_vertex_formats: std::collections::HashSet<u32>,
     depth_bias_clamp_supported: bool,
-    // Android AHardwareBuffer external-memory import support. `ahb_enabled`
-    // is only true when VK_ANDROID_external_memory_android_hardware_buffer was
-    // advertised and enabled at device creation; `ahb_get_props_raw` caches
-    // vkGetAndroidHardwareBufferPropertiesANDROID.
-    ahb_enabled: bool,
-    ahb_get_props_raw: usize,
+    swapchain_supported: bool,
+    swapchain: Option<VkSwapchainState>,
     // Lightweight profiling counters (drained by HostMetal when
     // POMEHLE_ARM64_VK_PROFILE=1).
     stat_desc_allocs: std::cell::Cell<u64>,
@@ -632,6 +636,19 @@ impl VkState {
                 extension_names.push(CString::new("VK_KHR_portability_enumeration").unwrap());
                 flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
             }
+            if has_inst_ext("VK_KHR_surface\0") {
+                extension_names.push(CString::new("VK_KHR_surface").unwrap());
+                for surface_ext in [
+                    "VK_KHR_android_surface\0",
+                    "VK_EXT_metal_surface\0",
+                    "VK_MVK_macos_surface\0",
+                ] {
+                    if has_inst_ext(surface_ext) {
+                        let name = &surface_ext[..surface_ext.len() - 1];
+                        extension_names.push(CString::new(name).unwrap());
+                    }
+                }
+            }
             let mut layers: Vec<CString> = Vec::new();
             let mut validation_enabled = false;
             if validation {
@@ -741,34 +758,11 @@ impl VkState {
             {
                 device_ext_names.push(CString::new("VK_KHR_portability_subset").unwrap());
             }
-            #[allow(unused_mut)]
-            let mut ahb_ext_enabled = false;
-            #[cfg(target_os = "android")]
-            {
-                let has_ahb = device_exts.iter().any(|e| {
-                    e.extension_name_as_c_str().ok()
-                        == Some(c"VK_ANDROID_external_memory_android_hardware_buffer")
-                });
-                if has_ahb {
-                    ahb_ext_enabled = true;
-                    device_ext_names.push(
-                        CString::new("VK_ANDROID_external_memory_android_hardware_buffer").unwrap(),
-                    );
-                    // VK_KHR_external_memory / VK_KHR_dedicated_allocation are
-                    // core in Vulkan 1.1, but enable the KHR aliases when the
-                    // driver still lists them (harmless on newer drivers).
-                    for ext in ["VK_KHR_external_memory", "VK_KHR_dedicated_allocation"] {
-                        if device_exts.iter().any(|e| {
-                            e.extension_name_as_c_str().ok()
-                                == Some(match ext {
-                                    "VK_KHR_external_memory" => c"VK_KHR_external_memory",
-                                    _ => c"VK_KHR_dedicated_allocation",
-                                })
-                        }) {
-                            device_ext_names.push(CString::new(ext).unwrap());
-                        }
-                    }
-                }
+            let swapchain_supported = device_exts
+                .iter()
+                .any(|e| e.extension_name_as_c_str().ok() == Some(c"VK_KHR_swapchain"));
+            if swapchain_supported {
+                device_ext_names.push(CString::new("VK_KHR_swapchain").unwrap());
             }
             let device_ext_ptrs: Vec<*const c_char> =
                 device_ext_names.iter().map(|s| s.as_ptr()).collect();
@@ -800,15 +794,6 @@ impl VkState {
                 .create_device(physical_device, &device_info, None)
                 .map_err(|e| format!("vkCreateDevice failed: {e:?}"))?;
             let queue = device.get_device_queue(queue_family, 0);
-            let ahb_get_props_raw = if ahb_ext_enabled {
-                let ptr = instance.get_device_proc_addr(
-                    device.handle(),
-                    c"vkGetAndroidHardwareBufferPropertiesANDROID".as_ptr(),
-                );
-                ptr.map(|f| f as *const () as usize).unwrap_or(0)
-            } else {
-                0
-            };
 
             let command_pool = device
                 .create_command_pool(
@@ -879,6 +864,7 @@ impl VkState {
                 instance,
                 debug,
                 physical_device,
+                queue_family,
                 device,
                 queue,
                 scratch_pool: command_pool,
@@ -900,8 +886,8 @@ impl VkState {
                 default_sampler: vk::Sampler::null(),
                 warned_vertex_formats: std::collections::HashSet::new(),
                 depth_bias_clamp_supported,
-                ahb_enabled: ahb_ext_enabled,
-                ahb_get_props_raw,
+                swapchain_supported,
+                swapchain: None,
                 stat_desc_allocs: std::cell::Cell::new(0),
                 stat_upload_bytes: std::cell::Cell::new(0),
                 stat_staging_allocs: std::cell::Cell::new(0),
@@ -2403,140 +2389,519 @@ impl VkState {
         Ok(entry)
     }
 
-    #[cfg(target_os = "android")]
-    pub fn ahb_supported(&self) -> bool {
-        self.ahb_enabled && self.ahb_get_props_raw != 0
+    pub fn instance_handle(&self) -> vk::Instance {
+        self.instance.handle()
     }
 
-    /// Import an AHardwareBuffer as a COLOR_ATTACHMENT|SAMPLED VkImage with
-    /// dedicated memory. The buffer must have been allocated as
-    /// R8G8B8A8_UNORM with GPU_FRAMEBUFFER|GPU_SAMPLED_IMAGE usage.
-    #[cfg(target_os = "android")]
-    pub fn import_ahb_image(
-        &self,
-        ahb: *mut c_void,
-        width: u32,
-        height: u32,
-    ) -> Result<AhbVkImage, String> {
-        if !self.ahb_supported() {
-            return Err("VK_ANDROID_external_memory_android_hardware_buffer unavailable".into());
+    pub fn has_swapchain(&self) -> bool {
+        self.swapchain.is_some()
+    }
+
+    pub fn attach_surface(
+        &mut self,
+        surface: vk::SurfaceKHR,
+        drawable_size: (u32, u32),
+    ) -> Result<(), String> {
+        if !self.swapchain_supported {
+            return Err("VK_KHR_swapchain not supported on this device".to_string());
         }
-        type GetPropsFn = unsafe extern "system" fn(
-            vk::Device,
-            *const vk::AHardwareBuffer,
-            *mut vk::AndroidHardwareBufferPropertiesANDROID<'_>,
-        ) -> vk::Result;
-        let get_props: GetPropsFn = unsafe { std::mem::transmute(self.ahb_get_props_raw) };
-        let mut props = vk::AndroidHardwareBufferPropertiesANDROID::default();
-        let res = unsafe {
-            get_props(
-                self.device.handle(),
-                ahb as *const vk::AHardwareBuffer,
-                &mut props,
-            )
-        };
-        if res != vk::Result::SUCCESS {
-            return Err(format!(
-                "vkGetAndroidHardwareBufferPropertiesANDROID failed: {res:?}"
-            ));
-        }
-        let mt = self
-            .find_memory_type(
-                props.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .or_else(|| {
-                self.find_memory_type(props.memory_type_bits, vk::MemoryPropertyFlags::empty())
-            })
-            .ok_or("import_ahb_image: no compatible memory type")?;
         unsafe {
-            let ext_info = vk::ExternalMemoryImageCreateInfo {
-                handle_types: vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID,
-                ..Default::default()
-            };
-            let image = self
+            let surface_loader = ash::khr::surface::Instance::new(&self._entry, &self.instance);
+            let supported = surface_loader
+                .get_physical_device_surface_support(
+                    self.physical_device,
+                    self.queue_family,
+                    surface,
+                )
+                .map_err(|e| format!("vkGetPhysicalDeviceSurfaceSupportKHR failed: {e:?}"))?;
+            if !supported {
+                return Err("graphics queue family does not support presentation".to_string());
+            }
+            let swapchain_loader = ash::khr::swapchain::Device::new(&self.instance, &self.device);
+            let image_available = self
                 .device
-                .create_image(
-                    &vk::ImageCreateInfo {
-                        p_next: &ext_info as *const _ as *const c_void,
-                        image_type: vk::ImageType::TYPE_2D,
-                        format: vk::Format::R8G8B8A8_UNORM,
-                        extent: vk::Extent3D {
-                            width: width.max(1),
-                            height: height.max(1),
-                            depth: 1,
-                        },
-                        mip_levels: 1,
-                        array_layers: 1,
-                        samples: vk::SampleCountFlags::TYPE_1,
-                        tiling: vk::ImageTiling::OPTIMAL,
-                        usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-                        sharing_mode: vk::SharingMode::EXCLUSIVE,
-                        initial_layout: vk::ImageLayout::UNDEFINED,
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                .map_err(|e| format!("vkCreateSemaphore(image_available) failed: {e:?}"))?;
+            let render_finished = self
+                .device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                .map_err(|e| format!("vkCreateSemaphore(render_finished) failed: {e:?}"))?;
+            let present_fence = self
+                .device
+                .create_fence(
+                    &vk::FenceCreateInfo {
+                        flags: vk::FenceCreateFlags::SIGNALED,
                         ..Default::default()
                     },
                     None,
                 )
-                .map_err(|e| format!("vkCreateImage(AHB) failed: {e:?}"))?;
-            let dedicated = vk::MemoryDedicatedAllocateInfo {
-                image,
-                ..Default::default()
-            };
-            let import = vk::ImportAndroidHardwareBufferInfoANDROID {
-                p_next: &dedicated as *const _ as *const c_void,
-                buffer: ahb as *mut vk::AHardwareBuffer,
-                ..Default::default()
-            };
-            let mem_res = self.device.allocate_memory(
-                &vk::MemoryAllocateInfo {
-                    p_next: &import as *const _ as *const c_void,
-                    allocation_size: props.allocation_size,
-                    memory_type_index: mt,
+                .map_err(|e| format!("vkCreateFence(present) failed: {e:?}"))?;
+            let present_cmd = self
+                .device
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo {
+                    command_pool: self.scratch_pool,
+                    level: vk::CommandBufferLevel::PRIMARY,
+                    command_buffer_count: 1,
                     ..Default::default()
+                })
+                .map_err(|e| format!("vkAllocateCommandBuffers(present) failed: {e:?}"))?[0];
+
+            self.swapchain = Some(VkSwapchainState {
+                surface_loader,
+                swapchain_loader,
+                surface,
+                swapchain: vk::SwapchainKHR::null(),
+                format: vk::Format::R8G8B8A8_UNORM,
+                extent: vk::Extent2D {
+                    width: drawable_size.0.max(1),
+                    height: drawable_size.1.max(1),
                 },
-                None,
-            );
-            let memory = match mem_res {
-                Ok(m) => m,
-                Err(e) => {
-                    self.device.destroy_image(image, None);
-                    return Err(format!("vkAllocateMemory(AHB import) failed: {e:?}"));
+                images: Vec::new(),
+                image_available,
+                render_finished,
+                present_cmd,
+                present_fence,
+            });
+            self.recreate_swapchain(drawable_size)?;
+            if let Some(sc) = self.swapchain.as_ref() {
+                log!(
+                    "[metal-vulkan] swapchain initialized: {}x{} fmt={} images={}",
+                    sc.extent.width,
+                    sc.extent.height,
+                    sc.format.as_raw(),
+                    sc.images.len()
+                );
+            }
+            Ok(())
+        }
+    }
+
+    fn recreate_swapchain(&mut self, drawable_size: (u32, u32)) -> Result<(), String> {
+        let Some(sc) = self.swapchain.as_mut() else {
+            return Ok(());
+        };
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            let caps = sc
+                .surface_loader
+                .get_physical_device_surface_capabilities(self.physical_device, sc.surface)
+                .map_err(|e| format!("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {e:?}"))?;
+
+            let extent = if caps.current_extent.width != u32::MAX
+                && caps.current_extent.height != u32::MAX
+            {
+                caps.current_extent
+            } else {
+                vk::Extent2D {
+                    width: drawable_size
+                        .0
+                        .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                    height: drawable_size
+                        .1
+                        .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
                 }
             };
-            if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
-                self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
-                return Err(format!("vkBindImageMemory(AHB) failed: {e:?}"));
+            if extent.width == 0 || extent.height == 0 {
+                if sc.swapchain != vk::SwapchainKHR::null() {
+                    sc.swapchain_loader.destroy_swapchain(sc.swapchain, None);
+                    sc.swapchain = vk::SwapchainKHR::null();
+                    sc.images.clear();
+                }
+                return Ok(());
             }
-            let view = match self.device.create_image_view(
-                &vk::ImageViewCreateInfo {
-                    image,
-                    view_type: vk::ImageViewType::TYPE_2D,
-                    format: vk::Format::R8G8B8A8_UNORM,
-                    components: vk::ComponentMapping::default(),
-                    subresource_range: vk::ImageSubresourceRange {
+
+            let formats = sc
+                .surface_loader
+                .get_physical_device_surface_formats(self.physical_device, sc.surface)
+                .map_err(|e| format!("vkGetPhysicalDeviceSurfaceFormatsKHR failed: {e:?}"))?;
+            let chosen_format = formats
+                .iter()
+                .copied()
+                .find(|f| {
+                    f.format == vk::Format::R8G8B8A8_UNORM
+                        && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                })
+                .or_else(|| {
+                    formats.iter().copied().find(|f| {
+                        f.format == vk::Format::B8G8R8A8_UNORM
+                            && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                    })
+                })
+                .or_else(|| formats.first().copied())
+                .ok_or("no Vulkan surface formats available")?;
+
+            let mut min_image_count = caps.min_image_count + 1;
+            if caps.max_image_count > 0 && min_image_count > caps.max_image_count {
+                min_image_count = caps.max_image_count;
+            }
+            let pre_transform = if caps
+                .supported_transforms
+                .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+            {
+                vk::SurfaceTransformFlagsKHR::IDENTITY
+            } else {
+                caps.current_transform
+            };
+            let composite_alpha = if caps
+                .supported_composite_alpha
+                .contains(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            {
+                vk::CompositeAlphaFlagsKHR::OPAQUE
+            } else if caps
+                .supported_composite_alpha
+                .contains(vk::CompositeAlphaFlagsKHR::INHERIT)
+            {
+                vk::CompositeAlphaFlagsKHR::INHERIT
+            } else {
+                vk::CompositeAlphaFlagsKHR::from_raw(
+                    1u32 << caps.supported_composite_alpha.as_raw().trailing_zeros(),
+                )
+            };
+
+            let old_swapchain = sc.swapchain;
+            let ci = vk::SwapchainCreateInfoKHR {
+                surface: sc.surface,
+                min_image_count,
+                image_format: chosen_format.format,
+                image_color_space: chosen_format.color_space,
+                image_extent: extent,
+                image_array_layers: 1,
+                image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+                image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+                pre_transform,
+                composite_alpha,
+                present_mode: vk::PresentModeKHR::FIFO,
+                clipped: vk::TRUE,
+                old_swapchain,
+                ..Default::default()
+            };
+            let new_swapchain = sc
+                .swapchain_loader
+                .create_swapchain(&ci, None)
+                .map_err(|e| format!("vkCreateSwapchainKHR failed: {e:?}"))?;
+            if old_swapchain != vk::SwapchainKHR::null() {
+                sc.swapchain_loader.destroy_swapchain(old_swapchain, None);
+            }
+            sc.swapchain = new_swapchain;
+            sc.format = chosen_format.format;
+            sc.extent = extent;
+            sc.images = sc
+                .swapchain_loader
+                .get_swapchain_images(new_swapchain)
+                .map_err(|e| format!("vkGetSwapchainImagesKHR failed: {e:?}"))?;
+            Ok(())
+        }
+    }
+
+    pub fn present_image(
+        &mut self,
+        src_image: vk::Image,
+        src_layout: vk::ImageLayout,
+        src_size: (u32, u32),
+        drawable_size: (u32, u32),
+        viewport: (i32, i32, i32, i32),
+    ) -> Result<(), String> {
+        if src_image == vk::Image::null() || src_size.0 == 0 || src_size.1 == 0 {
+            return Ok(());
+        }
+        if self.swapchain.is_none() {
+            return Ok(());
+        }
+        if self.swapchain.as_ref().unwrap().swapchain == vk::SwapchainKHR::null() {
+            self.recreate_swapchain(drawable_size)?;
+            if self.swapchain.as_ref().unwrap().swapchain == vk::SwapchainKHR::null() {
+                return Ok(());
+            }
+        }
+        unsafe {
+            let (present_fence, image_available, render_finished, present_cmd) = {
+                let sc = self.swapchain.as_ref().unwrap();
+                (
+                    sc.present_fence,
+                    sc.image_available,
+                    sc.render_finished,
+                    sc.present_cmd,
+                )
+            };
+            self.device
+                .wait_for_fences(&[present_fence], true, u64::MAX)
+                .map_err(|e| format!("vkWaitForFences(present) failed: {e:?}"))?;
+
+            let acquired = {
+                let sc = self.swapchain.as_ref().unwrap();
+                sc.swapchain_loader.acquire_next_image(
+                    sc.swapchain,
+                    u64::MAX,
+                    image_available,
+                    vk::Fence::null(),
+                )
+            };
+            let (image_index, acquire_suboptimal) = match acquired {
+                Ok(pair) => pair,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.recreate_swapchain(drawable_size)?;
+                    let sc = self.swapchain.as_ref().unwrap();
+                    if sc.swapchain == vk::SwapchainKHR::null() {
+                        return Ok(());
+                    }
+                    match sc.swapchain_loader.acquire_next_image(
+                        sc.swapchain,
+                        u64::MAX,
+                        image_available,
+                        vk::Fence::null(),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(()),
+                        Err(e) => return Err(format!("vkAcquireNextImageKHR retry failed: {e:?}")),
+                    }
+                }
+                Err(e) => return Err(format!("vkAcquireNextImageKHR failed: {e:?}")),
+            };
+
+            let (dst_image, swap_extent) = {
+                let sc = self.swapchain.as_ref().unwrap();
+                (sc.images[image_index as usize], sc.extent)
+            };
+
+            self.device
+                .reset_fences(&[present_fence])
+                .map_err(|e| format!("vkResetFences(present) failed: {e:?}"))?;
+            self.device
+                .reset_command_buffer(present_cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("vkResetCommandBuffer(present) failed: {e:?}"))?;
+            self.device
+                .begin_command_buffer(
+                    present_cmd,
+                    &vk::CommandBufferBeginInfo {
+                        flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| format!("vkBeginCommandBuffer(present) failed: {e:?}"))?;
+
+            let color_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let pre_barriers = [
+                vk::ImageMemoryBarrier {
+                    src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::MEMORY_WRITE,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                    old_layout: src_layout,
+                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image: src_image,
+                    subresource_range: color_range,
+                    ..Default::default()
+                },
+                vk::ImageMemoryBarrier {
+                    src_access_mask: vk::AccessFlags::empty(),
+                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image: dst_image,
+                    subresource_range: color_range,
+                    ..Default::default()
+                },
+            ];
+            self.device.cmd_pipeline_barrier(
+                present_cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &pre_barriers,
+            );
+
+            let sw = swap_extent.width as i32;
+            let sh = swap_extent.height as i32;
+            let dw = drawable_size.0.max(1) as i32;
+            let dh = drawable_size.1.max(1) as i32;
+            let (vx, vy, vw, vh) = viewport;
+            // Convert GL bottom-up viewport into Vulkan top-down coordinates
+            // and scale to the swapchain extent if SDL's reported drawable
+            // size differs from the surface's currentExtent.
+            let dst_x0 = (vx as i64 * sw as i64 / dw as i64).clamp(0, sw as i64) as i32;
+            let dst_x1 = ((vx + vw) as i64 * sw as i64 / dw as i64).clamp(0, sw as i64) as i32;
+            let top_y0 = dh - (vy + vh);
+            let top_y1 = dh - vy;
+            let dst_y0 = (top_y0 as i64 * sh as i64 / dh as i64).clamp(0, sh as i64) as i32;
+            let dst_y1 = (top_y1 as i64 * sh as i64 / dh as i64).clamp(0, sh as i64) as i32;
+
+            if dst_x0 > 0 || dst_y0 > 0 || dst_x1 < sw || dst_y1 < sh {
+                let black = vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                };
+                self.device.cmd_clear_color_image(
+                    present_cmd,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &black,
+                    &[color_range],
+                );
+                let clear_barrier = vk::ImageMemoryBarrier {
+                    src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image: dst_image,
+                    subresource_range: color_range,
+                    ..Default::default()
+                };
+                self.device.cmd_pipeline_barrier(
+                    present_cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[clear_barrier],
+                );
+            }
+
+            if dst_x1 > dst_x0 && dst_y1 > dst_y0 {
+                let region = vk::ImageBlit {
+                    src_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
+                        mip_level: 0,
                         base_array_layer: 0,
                         layer_count: 1,
                     },
+                    src_offsets: [
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: src_size.0 as i32,
+                            y: src_size.1 as i32,
+                            z: 1,
+                        },
+                    ],
+                    dst_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    dst_offsets: [
+                        vk::Offset3D {
+                            x: dst_x0,
+                            y: dst_y0,
+                            z: 0,
+                        },
+                        vk::Offset3D {
+                            x: dst_x1,
+                            y: dst_y1,
+                            z: 1,
+                        },
+                    ],
+                };
+                self.device.cmd_blit_image(
+                    present_cmd,
+                    src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                    vk::Filter::LINEAR,
+                );
+            }
+
+            let mut post_barriers = Vec::with_capacity(2);
+            post_barriers.push(vk::ImageMemoryBarrier {
+                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                dst_access_mask: vk::AccessFlags::empty(),
+                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image: dst_image,
+                subresource_range: color_range,
+                ..Default::default()
+            });
+            if src_layout != vk::ImageLayout::UNDEFINED
+                && src_layout != vk::ImageLayout::PREINITIALIZED
+            {
+                post_barriers.push(vk::ImageMemoryBarrier {
+                    src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                    dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::SHADER_READ,
+                    old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    new_layout: src_layout,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image: src_image,
+                    subresource_range: color_range,
                     ..Default::default()
-                },
-                None,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.device.free_memory(memory, None);
-                    self.device.destroy_image(image, None);
-                    return Err(format!("vkCreateImageView(AHB) failed: {e:?}"));
-                }
+                });
+            }
+            self.device.cmd_pipeline_barrier(
+                present_cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::ALL_GRAPHICS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &post_barriers,
+            );
+
+            self.device
+                .end_command_buffer(present_cmd)
+                .map_err(|e| format!("vkEndCommandBuffer(present) failed: {e:?}"))?;
+
+            let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+            let wait_sems = [image_available];
+            let sig_sems = [render_finished];
+            let cmds = [present_cmd];
+            let submit = vk::SubmitInfo {
+                wait_semaphore_count: 1,
+                p_wait_semaphores: wait_sems.as_ptr(),
+                p_wait_dst_stage_mask: wait_stages.as_ptr(),
+                command_buffer_count: 1,
+                p_command_buffers: cmds.as_ptr(),
+                signal_semaphore_count: 1,
+                p_signal_semaphores: sig_sems.as_ptr(),
+                ..Default::default()
             };
-            Ok(AhbVkImage {
-                image,
-                view,
-                memory,
-            })
+            self.device
+                .queue_submit(self.queue, &[submit], present_fence)
+                .map_err(|e| format!("vkQueueSubmit(present) failed: {e:?}"))?;
+
+            let present_res = {
+                let sc = self.swapchain.as_ref().unwrap();
+                let swapchains = [sc.swapchain];
+                let indices = [image_index];
+                let pi = vk::PresentInfoKHR {
+                    wait_semaphore_count: 1,
+                    p_wait_semaphores: sig_sems.as_ptr(),
+                    swapchain_count: 1,
+                    p_swapchains: swapchains.as_ptr(),
+                    p_image_indices: indices.as_ptr(),
+                    ..Default::default()
+                };
+                sc.swapchain_loader.queue_present(self.queue, &pi)
+            };
+            match present_res {
+                Ok(suboptimal) => {
+                    if suboptimal || acquire_suboptimal {
+                        let _ = self.recreate_swapchain(drawable_size);
+                    }
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    let _ = self.recreate_swapchain(drawable_size);
+                }
+                Err(e) => return Err(format!("vkQueuePresentKHR failed: {e:?}")),
+            }
+            Ok(())
         }
     }
 
@@ -2553,15 +2918,6 @@ impl VkState {
         if t.vk_memory != 0 {
             self.device
                 .free_memory(vk::DeviceMemory::from_raw(t.vk_memory), None);
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn destroy_ahb_image(&self, img: AhbVkImage) {
-        unsafe {
-            self.device.destroy_image_view(img.view, None);
-            self.device.free_memory(img.memory, None);
-            self.device.destroy_image(img.image, None);
         }
     }
 

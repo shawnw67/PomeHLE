@@ -662,11 +662,9 @@ pub struct Window {
     /// host reuses one texture with glTexSubImage2D instead of creating and
     /// destroying a full-resolution texture every frame.
     arm64_present_tex: Option<(u32, usize, usize)>,
-    /// Cached shader/VAO for the Android direct present path (textured quad
-    /// drawn straight from the guest drawable texture in the portable GL
-    /// context, with no CPU readback).
-    #[cfg(target_os = "android")]
-    arm64_direct_present: Option<crate::arm64_metal_vulkan::ahb::DirectPresent>,
+    /// True when the SDL window was created with `.vulkan()` instead of
+    /// `.opengl()` (pure Vulkan swapchain presentation, no EGL/GLES context).
+    is_vulkan: bool,
     /// When the last blank-frame probe happened while the launch image was
     /// still active, see [Window::swap_window].
     splash_blank_check_time: Option<Instant>,
@@ -895,6 +893,33 @@ impl Window {
             &crate::device_profiles::DeviceSupport,
         )>,
     ) -> Window {
+        Self::new_inner(title, icon, launch_image, options, game, false)
+    }
+
+    pub fn new_vulkan(
+        title: &str,
+        icon: Option<Image>,
+        launch_image: Option<Image>,
+        options: &mut Options,
+        game: Option<(
+            &crate::bundle::Bundle,
+            &crate::device_profiles::DeviceSupport,
+        )>,
+    ) -> Window {
+        Self::new_inner(title, icon, launch_image, options, game, true)
+    }
+
+    fn new_inner(
+        title: &str,
+        icon: Option<Image>,
+        launch_image: Option<Image>,
+        options: &mut Options,
+        game: Option<(
+            &crate::bundle::Bundle,
+            &crate::device_profiles::DeviceSupport,
+        )>,
+        use_vulkan: bool,
+    ) -> Window {
         if env::consts::OS == "android" {
             // Don't block the event loop while the app is paused (PomeHLE
             // pauses the app itself, see Window::wait_until_active). SDL reads
@@ -941,7 +966,7 @@ impl Window {
         // remove this (https://github.com/touchHLE/touchHLE/issues/85).
         sdl2::hint::set("SDL_JOYSTICK_HIDAPI", "0");
 
-        if env::consts::OS == "android" {
+        if env::consts::OS == "android" && !use_vulkan {
             // It's important to set context version BEFORE window creation
             // ref. https://wiki.libsdl.org/SDL2/SDL_GLattr
             let attr = video_ctx.gl_attr();
@@ -1001,34 +1026,37 @@ impl Window {
             // half a second both give up, the surface is destroyed while
             // still in use, and PomeHLE crashed on returning. Instead,
             // MainActivity hides the system bars itself.
-            let window = video_ctx
-                .window(title, width, height)
-                .opengl()
-                .build()
-                .unwrap();
-            window
+            let mut builder = video_ctx.window(title, width, height);
+            if use_vulkan {
+                builder.vulkan();
+            } else {
+                builder.opengl();
+            }
+            builder.build().unwrap()
         } else if fullscreen {
             let (width, height) = video_ctx.display_bounds(0).unwrap().size();
-            let window = video_ctx
-                .window(title, width, height)
-                .fullscreen_desktop()
-                .opengl()
-                .build()
-                .unwrap();
-            window
+            let mut builder = video_ctx.window(title, width, height);
+            builder.fullscreen_desktop();
+            if use_vulkan {
+                builder.vulkan();
+            } else {
+                builder.opengl();
+            }
+            builder.build().unwrap()
         } else {
             let (width, height) =
                 size_for_orientation(display_size, device_orientation, scale_hack);
-            let window = video_ctx
-                .window(title, width, height)
-                .position_centered()
-                .opengl()
-                .build()
-                .unwrap();
-            window
+            let mut builder = video_ctx.window(title, width, height);
+            builder.position_centered();
+            if use_vulkan {
+                builder.vulkan();
+            } else {
+                builder.opengl();
+            }
+            builder.build().unwrap()
         };
 
-        if env::consts::OS == "android" {
+        if env::consts::OS == "android" && !use_vulkan {
             // Sanity check
             let gl_attr = video_ctx.gl_attr();
             debug_assert_eq!(gl_attr.context_profile(), sdl2::video::GLProfile::GLES);
@@ -1091,8 +1119,7 @@ impl Window {
             splash_image: launch_image,
             guest_has_presented: false,
             arm64_present_tex: None,
-            #[cfg(target_os = "android")]
-            arm64_direct_present: None,
+            is_vulkan: use_vulkan,
             splash_blank_check_time: None,
             device_family,
             portrait_size,
@@ -1139,20 +1166,20 @@ impl Window {
             }
         }
 
-        // Set up OpenGL ES context used for splash screen and app UI rendering
-        // (see src/frameworks/core_animation/composition.rs). OpenGL ES is used
-        // because SDL2 won't let us use more than one graphics API in the same
-        // window, and we also need OpenGL ES for the app's own rendering.
-        let mut gl_ins = create_gles1_ctx_no_parent_stack(&mut window, options)
-            .unwrap_or_else(|err| panic!("{}", err));
-        {
-            let gl_ctx = gl_ins.make_current(&mut window);
-            log!("Driver info: {}", unsafe { gl_ctx.driver_description() });
-        }
-        window.internal_gl_ins = Some(gl_ins);
+        if !use_vulkan {
+            // Set up OpenGL ES context used for splash screen and app UI
+            // rendering (see src/frameworks/core_animation/composition.rs).
+            let mut gl_ins = create_gles1_ctx_no_parent_stack(&mut window, options)
+                .unwrap_or_else(|err| panic!("{}", err));
+            {
+                let gl_ctx = gl_ins.make_current(&mut window);
+                log!("Driver info: {}", unsafe { gl_ctx.driver_description() });
+            }
+            window.internal_gl_ins = Some(gl_ins);
 
-        if window.splash_image.is_some() {
-            window.display_splash();
+            if window.splash_image.is_some() {
+                window.display_splash();
+            }
         }
 
         window
@@ -1301,7 +1328,7 @@ impl Window {
             }
         }
         fn finger_absolute_coords(window: &Window, (x, y): (f32, f32)) -> (f32, f32) {
-            let (screen_width, screen_height) = window.window.drawable_size();
+            let (screen_width, screen_height) = window.surface_drawable_size();
             (screen_width as f32 * x, screen_height as f32 * y)
         }
 
@@ -1384,7 +1411,7 @@ impl Window {
                             "[sdl-mouse] down x={x} y={y} viewport={:?} window_pos={:?} drawable={:?}",
                             self.input_viewport(),
                             self.window.position(),
-                            self.window.drawable_size()
+                            self.surface_drawable_size()
                         );
                     }
                     Event::TouchesDown(HashMap::from([(FingerId::Mouse, coords)]))
@@ -2525,53 +2552,32 @@ impl Window {
         self.window.gl_swap_window();
     }
 
-    /// Present an ARM64 guest frame directly from its GL texture. The
-    /// texture belongs to the portable GL context, which must be current.
-    /// Unlike [Self::present_arm64_frame] this avoids the full-frame
-    /// readback and re-upload.
-    #[cfg(target_os = "android")]
-    pub unsafe fn present_arm64_gl_texture(
-        &mut self,
-        width: usize,
-        height: usize,
-        texture: u32,
-        flip_y: bool,
-    ) {
-        if width == 0 || height == 0 || texture == 0 {
-            return;
-        }
-        if self.arm64_direct_present.is_none() {
-            match crate::arm64_metal_vulkan::ahb::init_direct_present() {
-                Ok(state) => self.arm64_direct_present = Some(state),
-                Err(e) => {
-                    log!("[arm64-window] direct present init failed: {e}");
-                    return;
-                }
+    fn surface_drawable_size(&self) -> (u32, u32) {
+        if self.is_vulkan {
+            let (w, h) = self.window.vulkan_drawable_size();
+            if w > 0 && h > 0 {
+                (w, h)
+            } else {
+                self.window.size()
             }
+        } else {
+            self.window.drawable_size()
         }
-        let Some(state) = self.arm64_direct_present.as_ref() else {
-            return;
-        };
-        let (draw_w, draw_h) = self.window.drawable_size();
-        let (vx, vy, vw, vh) = self.viewport();
-        let viewport = (
-            vx,
-            vy + self.viewport_y_offset() as i32,
-            vw as i32,
-            vh as i32,
-        );
-        crate::arm64_metal_vulkan::ahb::draw_direct_present(
-            state,
-            texture,
-            (draw_w.max(1) as i32, draw_h.max(1) as i32),
-            viewport,
-            flip_y,
-        );
-        self.window.gl_swap_window();
+    }
+
+    pub fn create_vulkan_surface(
+        &self,
+        instance: ash::vk::Instance,
+    ) -> Result<ash::vk::SurfaceKHR, String> {
+        use ash::vk::Handle;
+        let raw = self
+            .window
+            .vulkan_create_surface(instance.as_raw() as sdl2::video::VkInstance)?;
+        Ok(ash::vk::SurfaceKHR::from_raw(raw))
     }
 
     pub fn drawable_and_viewport(&self) -> ((i32, i32), (i32, i32, i32, i32)) {
-        let (draw_w, draw_h) = self.window.drawable_size();
+        let (draw_w, draw_h) = self.surface_drawable_size();
         let (vx, vy, vw, vh) = self.viewport();
         (
             (draw_w.max(1) as i32, draw_h.max(1) as i32),
@@ -2929,7 +2935,7 @@ impl Window {
             return (0, 0, app_width, app_height);
         }
 
-        let (screen_width, screen_height) = self.window.drawable_size();
+        let (screen_width, screen_height) = self.surface_drawable_size();
         // The scale hack only increases the internal resolution, so the
         // unscaled size is what matters for whole-number scaling.
         let (base_width, base_height) = size_for_orientation(

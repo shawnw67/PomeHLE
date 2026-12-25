@@ -31,8 +31,6 @@ use crate::objc64::Objc64Runtime;
 
 use self::vk_state::{DrawCall, ReflectedBlock, RenderPassKey, StageTexture, VkState};
 
-#[cfg(target_os = "android")]
-pub mod ahb;
 mod vk_state;
 
 const HANDLE_BASE: u64 = 0x50_0000_0000;
@@ -145,18 +143,6 @@ struct DrawableTexPool {
     height: u32,
     format: u32,
     tokens: Vec<u64>,
-    next: usize,
-}
-
-/// Android zero-copy drawable pool: each slot is one AHardwareBuffer imported
-/// as both a Vulkan image (rendered by this backend) and a GLES texture
-/// (sampled by DirectPresent).
-#[cfg(target_os = "android")]
-struct AhbPool {
-    width: u32,
-    height: u32,
-    format: u32,
-    slots: Vec<(u64, crate::arm64_metal_vulkan::ahb::AhbSlot)>,
     next: usize,
 }
 
@@ -440,12 +426,9 @@ pub struct HostMetal {
     shadow_next: u64,
     shadow_free: Vec<(u64, u64)>,
     latest_frame: Option<(usize, usize, Vec<u8>)>,
-    direct_present: bool,
-    latest_present_texture: Option<(usize, usize, u32)>,
-    /// (width, height, GL texture, submission slot) of the frame submitted
-    /// most recently; presented one frame later so GPU work overlaps the
-    /// next guest CPU tick.
-    pending_present: Option<(usize, usize, u32, usize)>,
+    /// (texture token, width, height) queued by `presentDrawable:` for direct
+    /// Vulkan swapchain presentation.
+    pending_swapchain_present: Option<(u64, u32, u32)>,
     completed_block_queue: Vec<u64>,
     object_refs: HashMap<u64, u32>,
     released_objects: Vec<u64>,
@@ -478,10 +461,6 @@ pub struct HostMetal {
     warned_vertex_formats: HashSet<u32>,
     vk: Option<VkState>,
     drawable_pool: Option<DrawableTexPool>,
-    #[cfg(target_os = "android")]
-    ahb_pool: Option<AhbPool>,
-    #[cfg(target_os = "android")]
-    ahb_failed: bool,
     // Phase-1 profiling (POMEHLE_ARM64_VK_PROFILE=1), reported every 5 s.
     prof: bool,
     prof_start: Instant,
@@ -534,9 +513,7 @@ impl HostMetal {
             shadow_next: SHADOW_BASE,
             shadow_free: Vec::new(),
             latest_frame: None,
-            direct_present: false,
-            latest_present_texture: None,
-            pending_present: None,
+            pending_swapchain_present: None,
             completed_block_queue: Vec::new(),
             object_refs: HashMap::new(),
             released_objects: Vec::new(),
@@ -562,10 +539,6 @@ impl HostMetal {
             warned_vertex_formats: HashSet::new(),
             vk: Some(vk),
             drawable_pool: None,
-            #[cfg(target_os = "android")]
-            ahb_pool: None,
-            #[cfg(target_os = "android")]
-            ahb_failed: false,
             prof: std::env::var("POMEHLE_ARM64_VK_PROFILE").as_deref() == Ok("1"),
             prof_start: Instant::now(),
             prof_frames: 0,
@@ -597,9 +570,7 @@ impl HostMetal {
             shadow_next: SHADOW_BASE,
             shadow_free: Vec::new(),
             latest_frame: None,
-            direct_present: false,
-            latest_present_texture: None,
-            pending_present: None,
+            pending_swapchain_present: None,
             completed_block_queue: Vec::new(),
             object_refs: HashMap::new(),
             released_objects: Vec::new(),
@@ -625,10 +596,6 @@ impl HostMetal {
             warned_vertex_formats: HashSet::new(),
             vk: None,
             drawable_pool: None,
-            #[cfg(target_os = "android")]
-            ahb_pool: None,
-            #[cfg(target_os = "android")]
-            ahb_failed: true,
             prof: false,
             prof_start: Instant::now(),
             prof_frames: 0,
@@ -956,82 +923,6 @@ impl HostMetal {
         first
     }
 
-    #[cfg(target_os = "android")]
-    fn ensure_ahb_pool(&mut self, width: u32, height: u32, format: u32) -> bool {
-        if let Some(pool) = &self.ahb_pool {
-            if pool.width == width && pool.height == height && pool.format == format {
-                return true;
-            }
-        }
-        if self.ahb_failed {
-            return false;
-        }
-        let Some(vk) = self.vk.as_ref() else {
-            return false;
-        };
-        if !vk.ahb_supported() {
-            self.ahb_failed = true;
-            log!(
-                "[metal-vulkan] AHB direct present unsupported on this device; using CPU readback"
-            );
-            return false;
-        }
-        let mut raw_slots = Vec::new();
-        // Three slots: one being presented through GLES, one in flight on
-        // the Vulkan queue, one recording during the next guest tick.
-        for _ in 0..3 {
-            match crate::arm64_metal_vulkan::ahb::AhbSlot::new(vk, width, height) {
-                Ok(slot) => raw_slots.push(slot),
-                Err(e) => {
-                    log!("[metal-vulkan] AHB direct present unavailable ({e}); using CPU readback");
-                    self.ahb_failed = true;
-                    return false;
-                }
-            }
-        }
-        let mut slots = Vec::new();
-        for slot in raw_slots {
-            let mut t = TextureData::from_desc(&TexDesc {
-                width,
-                height,
-                mip_levels: 1,
-                array_length: 1,
-                sample_count: 1,
-                pixel_format: format,
-                texture_type: 2,
-                storage_mode: 0,
-                usage: 5,
-                ..TexDesc::new()
-            });
-            t.vk_image = slot.vk_image.as_raw();
-            t.vk_view = slot.vk_view.as_raw();
-            t.vk_memory = slot.vk_memory.as_raw();
-            // AHB is allocated as R8G8B8A8_UNORM; the shader output is RGBA
-            // so this also matches DirectPresent's RGBA sampling.
-            t.vk_format = vk::Format::R8G8B8A8_UNORM.as_raw();
-            t.vk_layout = vk::ImageLayout::UNDEFINED.as_raw();
-            t.vk_aspect = vk::ImageAspectFlags::COLOR.as_raw();
-            t.vk_layers = 1;
-            t.vk_is_depth = false;
-            let token = self.new_obj(Obj::Texture(t));
-            slots.push((token, slot));
-        }
-        log!(
-            "[metal-vulkan] AHB direct present enabled: {} slots {}x{} fmt=RGBA8",
-            slots.len(),
-            width,
-            height
-        );
-        self.ahb_pool = Some(AhbPool {
-            width,
-            height,
-            format,
-            slots,
-            next: 1,
-        });
-        true
-    }
-
     pub fn frame_snapshot(&self) -> Option<(usize, usize, Vec<u8>)> {
         self.latest_frame.clone()
     }
@@ -1042,22 +933,48 @@ impl HostMetal {
             .map(|(w, h, pixels)| (*w, *h, pixels.as_slice()))
     }
 
-    pub fn set_direct_present(&mut self, on: bool) {
-        self.direct_present = on;
+    pub fn vulkan_instance_handle(&self) -> Option<vk::Instance> {
+        self.vk.as_ref().map(|vk| vk.instance_handle())
     }
 
-    pub fn frame_texture(&self) -> Option<(usize, usize, u32)> {
-        if self.direct_present {
-            self.latest_present_texture
-        } else {
-            None
-        }
+    pub fn attach_vulkan_surface(
+        &mut self,
+        surface: vk::SurfaceKHR,
+        drawable_size: (u32, u32),
+    ) -> Result<(), String> {
+        let vk = self.vk.as_mut().ok_or("vulkan not initialized")?;
+        vk.attach_surface(surface, drawable_size)
     }
 
-    /// AHardwareBuffer-backed GL textures are sampled top-down by GLES, so
-    /// DirectPresent must flip V once.
-    pub fn frame_texture_flip_y(&self) -> bool {
-        self.latest_present_texture.is_some()
+    pub fn has_vulkan_swapchain(&self) -> bool {
+        self.vk.as_ref().is_some_and(|vk| vk.has_swapchain())
+    }
+
+    pub fn present_vulkan_frame(
+        &mut self,
+        drawable_size: (u32, u32),
+        viewport: (i32, i32, i32, i32),
+    ) -> Result<(), String> {
+        let Some((tex_token, width, height)) = self.pending_swapchain_present.take() else {
+            return Ok(());
+        };
+        let (vk_image, vk_layout) = match self.objects.get(&tex_token) {
+            Some(Obj::Texture(t)) if t.vk_image != 0 => (
+                vk::Image::from_raw(t.vk_image),
+                vk::ImageLayout::from_raw(t.vk_layout),
+            ),
+            _ => return Ok(()),
+        };
+        let Some(vk) = self.vk.as_mut() else {
+            return Ok(());
+        };
+        vk.present_image(
+            vk_image,
+            vk_layout,
+            (width, height),
+            drawable_size,
+            viewport,
+        )
     }
 
     pub fn autorelease_pool_push(&mut self) {
@@ -1083,12 +1000,6 @@ impl HostMetal {
         }
         if let Some(pool) = &self.drawable_pool {
             if pool.tokens.contains(&token) {
-                return true;
-            }
-        }
-        #[cfg(target_os = "android")]
-        if let Some(pool) = &self.ahb_pool {
-            if pool.slots.iter().any(|(t, _)| *t == token) {
                 return true;
             }
         }
@@ -2001,24 +1912,6 @@ impl HostMetal {
             } else {
                 80
             };
-            #[cfg(target_os = "android")]
-            let mut used_ahb = None;
-            #[cfg(target_os = "android")]
-            if self.direct_present && self.ensure_ahb_pool(width, height, format) {
-                if let Some(pool) = self.ahb_pool.as_mut() {
-                    if !pool.slots.is_empty() {
-                        let idx = pool.next % pool.slots.len();
-                        pool.next = (idx + 1) % pool.slots.len();
-                        used_ahb = Some(pool.slots[idx].0);
-                    }
-                }
-            }
-            #[cfg(target_os = "android")]
-            let tex = match used_ahb {
-                Some(t) => t,
-                None => self.drawable_texture(width, height, format),
-            };
-            #[cfg(not(target_os = "android"))]
             let tex = self.drawable_texture(width, height, format);
             self.screen_tex = tex;
             let drawable = self.new_obj(Obj::Drawable(DrawableData {
@@ -3248,59 +3141,15 @@ impl HostMetal {
         self.frame_draws = 0;
         self.frame_no = self.frame_no.wrapping_add(1);
         if !presents.is_empty() {
-            // Android zero-copy path: present the GL texture backed by the
-            // AHB that Vulkan just rendered into (no CPU readback at all).
-            #[cfg(target_os = "android")]
-            let mut direct_tex: Option<(usize, usize, u32)> = None;
-            #[cfg(target_os = "android")]
-            if self.direct_present {
-                if let Some(pool) = &self.ahb_pool {
-                    for &drawable in &presents {
-                        if let Some(Obj::Drawable(d)) = self.objects.get(&drawable) {
-                            if let Some((_, slot)) =
-                                pool.slots.iter().find(|(tok, _)| *tok == d.texture)
-                            {
-                                direct_tex =
-                                    Some((d.width as usize, d.height as usize, slot.gl_texture));
-                                break;
-                            }
-                        }
+            if self.has_vulkan_swapchain() {
+                for &drawable in &presents {
+                    if let Some(Obj::Drawable(d)) = self.objects.get(&drawable) {
+                        self.pending_swapchain_present = Some((d.texture, d.width, d.height));
+                        break;
                     }
                 }
-            }
-            #[cfg(target_os = "android")]
-            let did_direct = direct_tex.is_some();
-            #[cfg(not(target_os = "android"))]
-            let did_direct = false;
-            #[cfg(target_os = "android")]
-            if let Some((w, h, gl_tex)) = direct_tex {
-                // Double-buffered presentation: show the previous frame while
-                // the frame just submitted renders on the GPU.
-                if self.latest_present_texture.is_none() && self.pending_present.is_none() {
-                    if submitted_slot != usize::MAX {
-                        let t0 = Instant::now();
-                        if let Some(vk) = self.vk.as_mut() {
-                            vk.wait_slot(submitted_slot)?;
-                        }
-                        submit_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                    }
-                    self.latest_present_texture = Some((w, h, gl_tex));
-                } else {
-                    if let Some((pw, ph, pgl, pslot)) = self.pending_present.take() {
-                        if pslot != usize::MAX {
-                            let t0 = Instant::now();
-                            if let Some(vk) = self.vk.as_mut() {
-                                vk.wait_slot(pslot)?;
-                            }
-                            submit_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        self.latest_present_texture = Some((pw, ph, pgl));
-                    }
-                    self.pending_present = Some((w, h, gl_tex, submitted_slot));
-                }
-            }
-            if !did_direct {
-                // CPU readback needs the rendered image complete first.
+            } else {
+                // Headless / no-swapchain fallback: read back the frame.
                 if submitted_slot != usize::MAX {
                     let t0 = Instant::now();
                     if let Some(vk) = self.vk.as_mut() {
@@ -3320,7 +3169,6 @@ impl HostMetal {
                 readback_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if let Some(frame) = first_frame {
                     self.latest_frame = Some(frame);
-                    self.latest_present_texture = None;
                 }
             }
         }

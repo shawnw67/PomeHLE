@@ -4303,20 +4303,28 @@ impl Arm64Session {
         self.metal.frame_snapshot_ref()
     }
 
-    /// Enable the direct present path: the ARM64 GLES backend exposes the
-    /// drawable's GL texture instead of reading pixels back to CPU memory.
-    pub fn set_metal_direct_present(&mut self, on: bool) {
-        self.metal.set_direct_present(on);
+    pub fn vulkan_instance_handle(&self) -> Option<ash::vk::Instance> {
+        self.metal.vulkan_instance_handle()
     }
 
-    /// GL texture (name, width, height) of the latest presented drawable when
-    /// direct present is enabled. It is valid in the portable GL context.
-    pub fn metal_frame_texture(&self) -> Option<(usize, usize, u32)> {
-        self.metal.frame_texture()
+    pub fn attach_vulkan_surface(
+        &mut self,
+        surface: ash::vk::SurfaceKHR,
+        drawable_size: (u32, u32),
+    ) -> Result<(), String> {
+        self.metal.attach_vulkan_surface(surface, drawable_size)
     }
 
-    pub fn metal_frame_texture_flip_y(&self) -> bool {
-        self.metal.frame_texture_flip_y()
+    pub fn has_vulkan_swapchain(&self) -> bool {
+        self.metal.has_vulkan_swapchain()
+    }
+
+    pub fn present_vulkan_frame(
+        &mut self,
+        drawable_size: (u32, u32),
+        viewport: (i32, i32, i32, i32),
+    ) -> Result<(), String> {
+        self.metal.present_vulkan_frame(drawable_size, viewport)
     }
 
     /// Current monotonic timer time, or the test override.

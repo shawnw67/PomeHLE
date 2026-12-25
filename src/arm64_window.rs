@@ -68,42 +68,28 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     session.set_screen_scale(screen_scale);
     session.set_status_bar_orientation(interface_orientation);
 
-    // Create the window and portable GL context before run_main(). Unity
-    // 2021.3 can create and upload Metal textures from inside
-    // didFinishLaunching (before run_main() returns), so GL entry points must
-    // already be loaded by the time the guest starts executing. The context
-    // is also made current before every tick/commit below.
-    let mut window = Window::new("PomeHLE ARM64 (experimental)", None, None, options, None);
+    let use_vulkan_window = session.uses_metal() && session.vulkan_instance_handle().is_some();
+    let mut window = if use_vulkan_window {
+        Window::new_vulkan("PomeHLE ARM64 (experimental)", None, None, options, None)
+    } else {
+        Window::new("PomeHLE ARM64 (experimental)", None, None, options, None)
+    };
     // ARM64 targets iOS 11; its guest framebuffer is already rotated to the
     // interface orientation, so mouse coordinates must not be rotated again.
     window.set_ios8_coords(true);
 
-    let portable_gl = if session.uses_metal() {
-        if crate::arm64_metal::portable_backend_selected() {
-            #[cfg(target_os = "android")]
-            let version = GLVersion::GLES30;
-            #[cfg(not(target_os = "android"))]
-            let version = GLVersion::GL33Core;
-            let gl_ctx = window
-                .create_gl_context(version)
-                .map_err(|e| format!("Could not create ARM64 portable GL context: {e}"))?;
-            unsafe {
-                window.make_gl_context_current(&gl_ctx);
-            }
-            #[cfg(target_os = "android")]
-            {
-                PomeHLE_gl_bindings::gles30::load_with(|s| window.gl_get_proc_address(s));
-                // Present straight from the Vulkan AHB drawable texture.
-                session.set_metal_direct_present(true);
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                PomeHLE_gl_bindings::gl33core::load_with(|s| window.gl_get_proc_address(s));
-            }
-            Some(gl_ctx)
-        } else {
-            None
-        }
+    let portable_gl = if use_vulkan_window {
+        let vk_instance = session
+            .vulkan_instance_handle()
+            .ok_or_else(|| "Vulkan instance missing for Vulkan window".to_string())?;
+        let surface = window
+            .create_vulkan_surface(vk_instance)
+            .map_err(|e| format!("Could not create Vulkan surface: {e}"))?;
+        let ((draw_w, draw_h), _) = window.drawable_and_viewport();
+        session.attach_vulkan_surface(surface, (draw_w as u32, draw_h as u32))?;
+        None
+    } else if session.uses_metal() {
+        None
     } else {
         // Native hardware OpenGL ES 1.1 (Android) / OpenGL 2.1 Compat (macOS)
         // for 64-bit OpenGL ES apps (zero software rasterization).
@@ -279,36 +265,22 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 session.gles.blit_to_window(drawable, viewport);
                 window.swap_buffers();
             }
-        } else {
-            #[cfg(target_os = "android")]
-            let direct_presented =
-                if let Some((metal_width, metal_height, texture)) = session.metal_frame_texture() {
-                    // SAFETY: the portable GL context is current (made current
-                    // above before tick) and owns `texture`.
-                    let flip_y = session.metal_frame_texture_flip_y();
-                    unsafe {
-                        window.present_arm64_gl_texture(metal_width, metal_height, texture, flip_y);
-                    }
-                    true
-                } else {
-                    false
-                };
-            #[cfg(not(target_os = "android"))]
-            let direct_presented = false;
-            if !direct_presented {
-                if let Some((metal_width, metal_height, metal_pixels)) = session.metal_frame_ref() {
-                    window.present_arm64_frame(metal_width, metal_height, metal_pixels);
-                } else if !pixels.is_empty() {
-                    let colors = *colors.get_or_insert_with(|| count_framebuffer_colors(pixels));
-                    let present_pixels: &[u8] = if colors > 1 {
-                        last_good_frame = Some(pixels.to_vec());
-                        pixels
-                    } else {
-                        last_good_frame.as_deref().unwrap_or(pixels)
-                    };
-                    window.present_arm64_frame(width as usize, height as usize, present_pixels);
-                }
+        } else if session.has_vulkan_swapchain() {
+            let ((draw_w, draw_h), viewport) = window.drawable_and_viewport();
+            if let Err(e) = session.present_vulkan_frame((draw_w as u32, draw_h as u32), viewport) {
+                log!("[arm64-window] vulkan present failed: {e}");
             }
+        } else if let Some((metal_width, metal_height, metal_pixels)) = session.metal_frame_ref() {
+            window.present_arm64_frame(metal_width, metal_height, metal_pixels);
+        } else if !pixels.is_empty() {
+            let colors = *colors.get_or_insert_with(|| count_framebuffer_colors(pixels));
+            let present_pixels: &[u8] = if colors > 1 {
+                last_good_frame = Some(pixels.to_vec());
+                pixels
+            } else {
+                last_good_frame.as_deref().unwrap_or(pixels)
+            };
+            window.present_arm64_frame(width as usize, height as usize, present_pixels);
         }
         fps_present_total += present_started.elapsed();
 
