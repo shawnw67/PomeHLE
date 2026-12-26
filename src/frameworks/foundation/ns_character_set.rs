@@ -12,15 +12,38 @@ use crate::objc::{
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-static DECIMAL_DIGITS: LazyLock<HashSet<unichar>> = LazyLock::new(|| {
-    let decimal = regex::Regex::new(r"^\p{Nd}$").unwrap();
+fn set_for_category(pattern: &str) -> HashSet<unichar> {
+    let re = regex::Regex::new(pattern).unwrap();
     (0..=unichar::MAX)
         .filter(|&unit| {
             char::from_u32(unit.into())
-                .is_some_and(|ch| decimal.is_match(ch.encode_utf8(&mut [0; 4])))
+                .is_some_and(|ch| re.is_match(ch.encode_utf8(&mut [0; 4])))
         })
         .collect()
-});
+}
+
+// Apple definitions (Unicode General Categories):
+// alphanumeric: Letters, Marks, Decimal Numbers; letter: Letters, Marks.
+static DECIMAL_DIGITS: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^\p{Nd}$"));
+static ALPHANUMERIC: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^[\p{L}\p{M}\p{Nd}]$"));
+static LETTERS: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^[\p{L}\p{M}]$"));
+static LOWERCASE: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^\p{Ll}$"));
+static UPPERCASE: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^\p{Lu}$"));
+static CAPITALIZED: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^\p{Lt}$"));
+static PUNCTUATION: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^\p{P}$"));
+static SYMBOLS: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^\p{S}$"));
+static NON_BASE: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^[\p{Mn}\p{Me}]$"));
+static ILLEGAL: LazyLock<HashSet<unichar>> =
+    LazyLock::new(|| set_for_category(r"^\p{Cn}$"));
 
 // Unicode General Category Zs and CHARACTER TABULATION (U+0009).
 const WHITESPACE_CHARACTERS: [char; 18] = [
@@ -106,6 +129,102 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)decimalDigitCharacterSet {
     let new: id = msg![env; this alloc];
     env.objc.borrow_mut::<CharacterSetHostObject>(new).set = DECIMAL_DIGITS.clone();
+    autorelease(env, new)
+}
+
++ (id)alphanumericCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = ALPHANUMERIC.clone();
+    autorelease(env, new)
+}
+
++ (id)letterCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = LETTERS.clone();
+    autorelease(env, new)
+}
+
++ (id)lowercaseLetterCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = LOWERCASE.clone();
+    autorelease(env, new)
+}
+
++ (id)uppercaseLetterCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = UPPERCASE.clone();
+    autorelease(env, new)
+}
+
++ (id)capitalizedLetterCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = CAPITALIZED.clone();
+    autorelease(env, new)
+}
+
++ (id)punctuationCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = PUNCTUATION.clone();
+    autorelease(env, new)
+}
+
++ (id)symbolCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = SYMBOLS.clone();
+    autorelease(env, new)
+}
+
++ (id)nonBaseCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = NON_BASE.clone();
+    autorelease(env, new)
+}
+
++ (id)illegalCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set = ILLEGAL.clone();
+    autorelease(env, new)
+}
+
++ (id)URLFragmentAllowedCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set =
+        ALPHANUMERIC.iter().copied().chain("-._~!$&'()*+,;=:@/?".encode_utf16()).collect();
+    autorelease(env, new)
+}
+
++ (id)URLHostAllowedCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set =
+        ALPHANUMERIC.iter().copied().chain("-._~!$&'()*+,;=:%".encode_utf16()).collect();
+    autorelease(env, new)
+}
+
++ (id)URLPasswordAllowedCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set =
+        ALPHANUMERIC.iter().copied().chain("-._~!$&'()*+,;=:%".encode_utf16()).collect();
+    autorelease(env, new)
+}
+
++ (id)URLPathAllowedCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set =
+        ALPHANUMERIC.iter().copied().chain("-._~!$&'()*+,;=:@/".encode_utf16()).collect();
+    autorelease(env, new)
+}
+
++ (id)URLQueryAllowedCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set =
+        ALPHANUMERIC.iter().copied().chain("-._~!$&'()*+,;=:@/?".encode_utf16()).collect();
+    autorelease(env, new)
+}
+
++ (id)URLUserAllowedCharacterSet {
+    let new: id = msg![env; this alloc];
+    env.objc.borrow_mut::<CharacterSetHostObject>(new).set =
+        ALPHANUMERIC.iter().copied().chain("-._~!$&'()*+,;=:%".encode_utf16()).collect();
     autorelease(env, new)
 }
 
@@ -198,7 +317,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 // NSMutableCopying implementation
 - (id)mutableCopyWithZone:(NSZonePtr)_zone {
-    todo!()
+    let old = env.objc.borrow::<CharacterSetHostObject>(this);
+    let host_object = Box::new(CharacterSetHostObject {
+        set: old.set.clone(),
+        inverted: old.inverted
+    });
+    let class = env.objc.get_known_class("_PomeHLE_NSMutableCharacterSet", &mut env.mem);
+    env.objc.alloc_object(class, host_object, &mut env.mem)
 }
 
 - (bool)characterIsMember:(unichar)code_unit {
@@ -232,11 +357,33 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // NSCopying implementation
 - (id)copyWithZone:(NSZonePtr)_zone {
-    todo!()
+    let old = env.objc.borrow::<CharacterSetHostObject>(this);
+    let host_object = Box::new(CharacterSetHostObject {
+        set: old.set.clone(),
+        inverted: old.inverted
+    });
+    let class = env.objc.get_known_class("_PomeHLE_NSCharacterSet", &mut env.mem);
+    env.objc.alloc_object(class, host_object, &mut env.mem)
 }
 // NSMutableCopying implementation
 - (id)mutableCopyWithZone:(NSZonePtr)_zone {
-    todo!()
+    let old = env.objc.borrow::<CharacterSetHostObject>(this);
+    let host_object = Box::new(CharacterSetHostObject {
+        set: old.set.clone(),
+        inverted: old.inverted
+    });
+    let class = env.objc.get_known_class("_PomeHLE_NSMutableCharacterSet", &mut env.mem);
+    env.objc.alloc_object(class, host_object, &mut env.mem)
+}
+
+- (id)invertedSet {
+    let old = env.objc.borrow::<CharacterSetHostObject>(this);
+    let host_object = Box::new(CharacterSetHostObject {
+        set: old.set.clone(),
+        inverted: !old.inverted
+    });
+    let class = env.objc.get_known_class("_PomeHLE_NSCharacterSet", &mut env.mem);
+    env.objc.alloc_object(class, host_object, &mut env.mem)
 }
 
 - (bool)characterIsMember:(unichar)code_unit {
@@ -251,6 +398,52 @@ pub const CLASSES: ClassExports = objc_classes! {
         let c = msg![env; string characterAtIndex:i];
         env.objc.borrow_mut::<CharacterSetHostObject>(this).set.insert(c);
     }
+}
+
+- (())addCharactersInRange:(NSRange)range {
+    assert!(!env.objc.borrow::<CharacterSetHostObject>(this).inverted);
+    for c in range.location..range.location.checked_add(range.length).unwrap() {
+        if let Ok(c) = unichar::try_from(c) {
+            env.objc.borrow_mut::<CharacterSetHostObject>(this).set.insert(c);
+        }
+    }
+}
+
+- (())removeCharactersInString:(id)string {
+    assert!(!env.objc.borrow::<CharacterSetHostObject>(this).inverted);
+    let length: NSUInteger = msg![env; string length];
+    for i in 0..length {
+        let c = msg![env; string characterAtIndex:i];
+        env.objc.borrow_mut::<CharacterSetHostObject>(this).set.remove(&c);
+    }
+}
+
+- (())removeCharactersInRange:(NSRange)range {
+    assert!(!env.objc.borrow::<CharacterSetHostObject>(this).inverted);
+    for c in range.location..range.location.checked_add(range.length).unwrap() {
+        if let Ok(c) = unichar::try_from(c) {
+            env.objc.borrow_mut::<CharacterSetHostObject>(this).set.remove(&c);
+        }
+    }
+}
+
+- (())formUnionWithCharacterSet:(id)other {
+    assert!(!env.objc.borrow::<CharacterSetHostObject>(this).inverted);
+    assert!(!env.objc.borrow::<CharacterSetHostObject>(other).inverted);
+    let other_set = env.objc.borrow::<CharacterSetHostObject>(other).set.clone();
+    env.objc.borrow_mut::<CharacterSetHostObject>(this).set.extend(other_set);
+}
+
+- (())formIntersectionWithCharacterSet:(id)other {
+    assert!(!env.objc.borrow::<CharacterSetHostObject>(this).inverted);
+    assert!(!env.objc.borrow::<CharacterSetHostObject>(other).inverted);
+    let other_set = env.objc.borrow::<CharacterSetHostObject>(other).set.clone();
+    env.objc.borrow_mut::<CharacterSetHostObject>(this).set.retain(|c| other_set.contains(c));
+}
+
+- (())invert {
+    let host = env.objc.borrow_mut::<CharacterSetHostObject>(this);
+    host.inverted = !host.inverted;
 }
 
 @end
