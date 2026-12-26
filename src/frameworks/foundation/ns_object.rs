@@ -606,6 +606,37 @@ forUndefinedKey:(id)key { // NSString*
     env.objc.object_has_method(&env.mem, this, selector)
 }
 
+// `-[NSObject methodSignatureForSelector:]` — guest methods carry a real
+// type encoding; host methods do not, so synthesize a void signature with
+// one object argument per ':' in the selector. That is enough for the
+// common NSInvocation pattern (set target/selector, invoke), e.g. code
+// wrapping a block or callback in an invocation.
+- (id)methodSignatureForSelector:(SEL)sel {
+    let class: Class = ObjC::read_isa(this, &env.mem);
+    if let Some(sig) = env.objc.class_get_method_signature(class, sel).copied() {
+        return msg_class![env; NSMethodSignature signatureWithObjCTypes:sig];
+    }
+    let args = sel.as_str(&env.mem).bytes().filter(|&b| b == b':').count();
+    let mut types = format!("v{}@0:4", 8 + 4 * args);
+    for i in 0..args {
+        types.push_str(&format!("@{}", 8 + 4 * i));
+    }
+    let types_ptr = env.mem.alloc_and_write_cstr(types.as_bytes()).cast_const();
+    let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:types_ptr];
+    env.mem.free(types_ptr.cast_mut().cast());
+    sig
+}
+
+// Default forwarding target: real Foundation raises
+// NSInvalidArgumentException. PomeHLE has no ObjC exception unwinding, so
+// log and drop the invocation instead of aborting the guest.
+- (())forwardInvocation:(id)invocation {
+    let sel: SEL = msg![env; invocation selector];
+    let class: Class = ObjC::read_isa(this, &env.mem);
+    log!("Warning: forwardInvocation: {} to {:?} ({}) ignored",
+        sel.as_str(&env.mem), this, env.objc.get_class_name(class));
+}
+
 - (id)performSelector:(SEL)sel {
     assert!(!sel.is_null());
     msg_send_no_type_checking(env, (this, sel))

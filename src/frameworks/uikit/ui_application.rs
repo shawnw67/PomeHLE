@@ -8,6 +8,7 @@
 use super::ui_device::*;
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str};
+use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::{ns_array, ns_string, NSInteger, NSUInteger};
 use crate::mem::MutPtr;
 use crate::objc::{
@@ -188,6 +189,27 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (NSInteger)applicationState {
     0 // UIApplicationStateActive
+}
+
+// Status bar is 20pt tall in portrait, spanning the screen width;
+// landscape swaps the axes. Hidden status bar reports a zero-height frame
+// on real iOS, but games usually just subtract its height, so report the
+// standard frame unless hidden.
+- (CGRect)statusBarFrame {
+    if env.framework_state.uikit.ui_application.status_bar_hidden {
+        return CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } };
+    }
+    let screen: id = msg_class![env; UIScreen mainScreen];
+    let bounds: CGRect = msg![env; screen bounds];
+    let landscape = matches!(env.window().current_rotation(),
+        DeviceOrientation::LandscapeLeft | DeviceOrientation::LandscapeRight);
+    if landscape {
+        CGRect { origin: CGPoint { x: 0.0, y: 0.0 },
+                 size: CGSize { width: 20.0, height: bounds.size.width } }
+    } else {
+        CGRect { origin: CGPoint { x: 0.0, y: 0.0 },
+                 size: CGSize { width: bounds.size.width, height: 20.0 } }
+    }
 }
 
 - (UIInterfaceOrientation)statusBarOrientation {
