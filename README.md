@@ -229,8 +229,40 @@ Robert Junn Robillos（Inotia 2 兼容性反馈）
 
 DeepSeek V4.1 Flash
 
-**[touchHLE](https://github.com/touchHLE/touchHLE)**
+**全部代码贡献者（[GitHub Contributors](https://github.com/shawnw67/PomeHLE/graphs/contributors)，含上游 [touchHLE](https://github.com/touchHLE/touchHLE)）**
 
-<a href="https://github.com/touchHLE/touchHLE/graphs/contributors"><img src="https://contrib.rocks/image?repo=touchHLE/touchHLE&max=36&columns=12" alt="touchHLE contributors"></a>
+<a href="https://github.com/ciciplusplus" title="ciciplusplus"><img src="https://github.com/ciciplusplus.png?size=96" width="48" height="48" alt="ciciplusplus"></a>
+<a href="https://github.com/hikari-no-yume" title="hikari-no-yume"><img src="https://github.com/hikari-no-yume.png?size=96" width="48" height="48" alt="hikari-no-yume"></a>
+<a href="https://github.com/alborrajo" title="alborrajo"><img src="https://github.com/alborrajo.png?size=96" width="48" height="48" alt="alborrajo"></a>
+<a href="https://github.com/shawnw67" title="shawnw67"><img src="https://github.com/shawnw67.png?size=96" width="48" height="48" alt="shawnw67"></a>
+<a href="https://github.com/abnormalmaps" title="abnormalmaps"><img src="https://github.com/abnormalmaps.png?size=96" width="48" height="48" alt="abnormalmaps"></a>
+<a href="https://github.com/acieslewicz" title="acieslewicz"><img src="https://github.com/acieslewicz.png?size=96" width="48" height="48" alt="acieslewicz"></a>
+<a href="https://github.com/apexad" title="apexad"><img src="https://github.com/apexad.png?size=96" width="48" height="48" alt="apexad"></a>
+<a href="https://github.com/zazatree" title="zazatree"><img src="https://github.com/zazatree.png?size=96" width="48" height="48" alt="zazatree"></a>
+<a href="https://github.com/nitinseshadri" title="nitinseshadri"><img src="https://github.com/nitinseshadri.png?size=96" width="48" height="48" alt="nitinseshadri"></a>
+<a href="https://github.com/hujerhoe" title="hujerhoe"><img src="https://github.com/hujerhoe.png?size=96" width="48" height="48" alt="hujerhoe"></a>
+<a href="https://github.com/teromene" title="teromene"><img src="https://github.com/teromene.png?size=96" width="48" height="48" alt="teromene"></a>
+<a href="https://github.com/nighto" title="nighto"><img src="https://github.com/nighto.png?size=96" width="48" height="48" alt="nighto"></a>
+<a href="https://github.com/bognarit80" title="bognarit80"><img src="https://github.com/bognarit80.png?size=96" width="48" height="48" alt="bognarit80"></a>
+<a href="https://github.com/mcd-3" title="mcd-3"><img src="https://github.com/mcd-3.png?size=96" width="48" height="48" alt="mcd-3"></a>
+<a href="https://github.com/KiritoDv" title="KiritoDv"><img src="https://github.com/KiritoDv.png?size=96" width="48" height="48" alt="KiritoDv"></a>
+<a href="https://github.com/RMZeroFour" title="RMZeroFour"><img src="https://github.com/RMZeroFour.png?size=96" width="48" height="48" alt="RMZeroFour"></a>
+<a href="https://github.com/cochi-agent" title="cochi-agent"><img src="https://github.com/cochi-agent.png?size=96" width="48" height="48" alt="cochi-agent"></a>
+<a href="https://github.com/okzyrox" title="okzyrox"><img src="https://github.com/okzyrox.png?size=96" width="48" height="48" alt="okzyrox"></a>
+<a href="https://github.com/atasro2" title="atasro2"><img src="https://github.com/atasro2.png?size=96" width="48" height="48" alt="atasro2"></a>
+<a href="https://github.com/JCR64" title="JCR64"><img src="https://github.com/JCR64.png?size=96" width="48" height="48" alt="JCR64"></a>
+<a href="https://github.com/Skryptonyte" title="Skryptonyte"><img src="https://github.com/Skryptonyte.png?size=96" width="48" height="48" alt="Skryptonyte"></a>
+<a href="https://github.com/mistydemeo" title="mistydemeo"><img src="https://github.com/mistydemeo.png?size=96" width="48" height="48" alt="mistydemeo"></a>
+<a href="https://github.com/DCNick3" title="DCNick3"><img src="https://github.com/DCNick3.png?size=96" width="48" height="48" alt="DCNick3"></a>
+<a href="https://github.com/dylanpdx" title="dylanpdx"><img src="https://github.com/dylanpdx.png?size=96" width="48" height="48" alt="dylanpdx"></a>
+<a href="https://github.com/GeffDev" title="GeffDev"><img src="https://github.com/GeffDev.png?size=96" width="48" height="48" alt="GeffDev"></a>
+<a href="https://github.com/jagotu" title="jagotu"><img src="https://github.com/jagotu.png?size=96" width="48" height="48" alt="jagotu"></a>
+<a href="https://github.com/Dearly-Not-Beloved" title="Dearly-Not-Beloved"><img src="https://github.com/Dearly-Not-Beloved.png?size=96" width="48" height="48" alt="Dearly-Not-Beloved"></a>
+<a href="https://github.com/Oscar1640" title="Oscar1640"><img src="https://github.com/Oscar1640.png?size=96" width="48" height="48" alt="Oscar1640"></a>
+<a href="https://github.com/Xertes0" title="Xertes0"><img src="https://github.com/Xertes0.png?size=96" width="48" height="48" alt="Xertes0"></a>
+<a href="https://github.com/chyyran" title="chyyran"><img src="https://github.com/chyyran.png?size=96" width="48" height="48" alt="chyyran"></a>
+<a href="https://github.com/TylerJaacks" title="TylerJaacks"><img src="https://github.com/TylerJaacks.png?size=96" width="48" height="48" alt="TylerJaacks"></a>
+<a href="https://github.com/celerizer" title="celerizer"><img src="https://github.com/celerizer.png?size=96" width="48" height="48" alt="celerizer"></a>
+<a href="https://github.com/upintheairsheep" title="upintheairsheep"><img src="https://github.com/upintheairsheep.png?size=96" width="48" height="48" alt="upintheairsheep"></a>
 
 本项目与 Apple Inc. 无关联，也未获其背书。iPhone、iOS、iPod touch 和 iPad 等名称属于其各自权利人。请仅运行合法取得的软件。
