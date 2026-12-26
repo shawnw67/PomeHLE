@@ -96,6 +96,16 @@ impl AudioFileHostObject {
             | AudioFileHostObject::Writable { format, .. } => *format,
         }
     }
+    pub fn is_dummy(&self) -> bool {
+        matches!(self, AudioFileHostObject::Dummy { .. })
+    }
+    pub fn byte_count(&self) -> u64 {
+        match self {
+            AudioFileHostObject::Real(file) => file.byte_count(),
+            AudioFileHostObject::Dummy { byte_count, .. } => *byte_count,
+            AudioFileHostObject::Writable { data, .. } => data.len() as u64,
+        }
+    }
     pub fn packet_count(&self) -> u64 {
         match self {
             AudioFileHostObject::Real(file) => file.packet_count(),

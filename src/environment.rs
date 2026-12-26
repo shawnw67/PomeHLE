@@ -518,9 +518,12 @@ impl Environment {
         let is_geometry_dash = bundle
             .bundle_identifier()
             .starts_with("com.robtop.geometryjump");
+        let is_anthill = bundle
+            .bundle_identifier()
+            .starts_with("se.imageform.anthill");
         // We always reset this flag depending on which game is launched.
         mem.zero_memory_on_free =
-            !is_spore && !is_critter_crunch && !is_dead_rising && !is_geometry_dash;
+            !is_spore && !is_critter_crunch && !is_dead_rising && !is_geometry_dash && !is_anthill;
         mem.preserve_large_freed_memory = is_geometry_dash;
         if is_geometry_dash {
             // FMOD can stream music from a buffer after the game frees it.
@@ -533,6 +536,14 @@ impl Environment {
             // Without this hack, every time a critter 'explodes',
             // the game crashes with a null page access error.
             log!("Applying game-specific hack for Critter Crunch: zeroing memory on alloc instead of free.");
+        }
+        if is_anthill {
+            // Without this hack, the game crashes with a null page access
+            // error when the menu scene starts: it reads the next pointer
+            // of a scene-graph list node after the node has been freed
+            // during traversal, relying on the freed memory keeping its
+            // old contents like it does on iOS.
+            log!("Applying game-specific hack for Anthill: zeroing memory on alloc instead of free.");
         }
         if is_dead_rising {
             // Without this hack, the game crashes when loading the first

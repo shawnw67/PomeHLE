@@ -86,17 +86,18 @@ fn client_data_format(env: &mut Environment, file: ExtAudioFileRef) -> AudioStre
 fn decode_ima4_file(env: &mut Environment, file: ExtAudioFileRef, channels: u32) -> Vec<u8> {
     let guest_audio_file =
         State::get(&mut env.framework_state).extended_audio_files[&file].guest_audio_file;
-    let audio_file = &mut env
+    let Some(audio_file) = env
         .framework_state
         .audio_toolbox
         .audio_file
         .audio_files
         .get_mut(&guest_audio_file)
-        .unwrap()
-        .as_real_mut()
-        .unwrap();
+        .and_then(|obj| obj.as_real_mut())
+    else {
+        return Vec::new();
+    };
     let mut data = vec![0u8; audio_file.byte_count() as usize];
-    let read = audio_file.read_bytes(0, &mut data).unwrap();
+    let read = audio_file.read_bytes(0, &mut data).unwrap_or(0);
     data.truncate(read);
     let packets: Vec<[i16; 64]> = data.as_chunks::<34>().0.iter().map(decode_ima4).collect();
     let mut pcm = Vec::with_capacity(packets.len() * 64 * 2);
@@ -119,17 +120,18 @@ fn decode_lpcm_8_to_16_file(
 ) -> Vec<u8> {
     let guest_audio_file =
         State::get(&mut env.framework_state).extended_audio_files[&file].guest_audio_file;
-    let audio_file = &mut env
+    let Some(audio_file) = env
         .framework_state
         .audio_toolbox
         .audio_file
         .audio_files
         .get_mut(&guest_audio_file)
-        .unwrap()
-        .as_real_mut()
-        .unwrap();
+        .and_then(|obj| obj.as_real_mut())
+    else {
+        return Vec::new();
+    };
     let mut data = vec![0u8; audio_file.byte_count() as usize];
-    let read = audio_file.read_bytes(0, &mut data).unwrap();
+    let read = audio_file.read_bytes(0, &mut data).unwrap_or(0);
     data.truncate(read);
     let mut pcm = Vec::with_capacity(data.len() * 2);
     for b in data {
@@ -194,15 +196,18 @@ fn ExtAudioFileGetProperty(
             [&in_ext_audio_file]
             .guest_audio_file;
         let audio_file = &env.framework_state.audio_toolbox.audio_file.audio_files
-            [&guest_audio_file]
-            .as_real()
-            .unwrap();
+            [&guest_audio_file];
         let frames = if format.format_id == kAudioFormatAppleIMA4 {
+            if format.channels_per_frame == 0 {
+                return kExtAudioFileError_InvalidDataFormat;
+            }
             // Both channels' packets count as one frame.
             audio_file.packet_count() as i64 * 64 / format.channels_per_frame as i64
         } else if format.format_id == kAudioFormatMPEG4AAC {
             match audio_file
-                .aac_frame_range()
+                .as_real()
+                .ok_or(())
+                .and_then(|file| file.aac_frame_range())
                 .ok()
                 .and_then(|(_, valid, _)| i64::try_from(valid).ok())
             {
@@ -302,9 +307,25 @@ fn ExtAudioFileSetProperty(
         .audio_files
         .get(&host_object.guest_audio_file)
         .unwrap();
-    let audio_desc = AudioStreamBasicDescription::from_audio_description(
-        other_host_object.as_real().unwrap().audio_description(),
-    );
+    let audio_desc = other_host_object.data_format();
+    if other_host_object.is_dummy() {
+        // Undecodable file (e.g. an unsupported .caf): serve silence in the
+        // client format instead of panicking, so the game keeps running.
+        let frames = if audio_desc.sample_rate > 0.0 {
+            (other_host_object.packet_count() as f64 * client_audio_desc.sample_rate
+                / audio_desc.sample_rate) as usize
+        } else {
+            0
+        };
+        let silence = vec![0u8; frames.saturating_mul(client_audio_desc.bytes_per_frame as usize)];
+        let host_object = State::get(&mut env.framework_state)
+            .extended_audio_files
+            .get_mut(&in_ext_audio_file)
+            .unwrap();
+        host_object.decoded = Some(silence);
+        host_object.client_data_format = Some(client_audio_desc);
+        return 0;
+    }
     if audio_desc == client_audio_desc {
         State::get(&mut env.framework_state)
             .extended_audio_files
@@ -326,7 +347,7 @@ fn ExtAudioFileSetProperty(
         && client_audio_desc.bytes_per_frame == audio_desc.channels_per_frame * 2
         && client_audio_desc.sample_rate == audio_desc.sample_rate
     {
-        match other_host_object.as_real().unwrap().decode_aac_to_pcm() {
+        match other_host_object.as_real().map(|f| f.decode_aac_to_pcm()).unwrap_or(Err(())) {
             Ok(pcm) => pcm,
             Err(()) => return kExtAudioFileError_InvalidDataFormat,
         }
@@ -372,6 +393,7 @@ fn ExtAudioFileRead(
     let num_buffers = audio_buffer_list.number_buffers;
     assert_eq!(num_buffers, 1);
 
+    let fallback_format = file_data_format(env, in_ext_audio_file);
     let host_object = env
         .framework_state
         .audio_toolbox
@@ -380,12 +402,18 @@ fn ExtAudioFileRead(
         .get(&in_ext_audio_file)
         .unwrap();
 
-    audio_buffer_list.buffers[0].number_channels =
-        host_object.client_data_format.unwrap().channels_per_frame;
+    let client_format = host_object.client_data_format.unwrap_or(fallback_format);
+    audio_buffer_list.buffers[0].number_channels = client_format.channels_per_frame;
 
     let number_frames = env.mem.read(io_number_frames);
-    let bytes_per_frame = host_object.client_data_format.unwrap().bytes_per_frame;
-    let number_of_bytes = number_frames.checked_mul(bytes_per_frame).unwrap();
+    let bytes_per_frame = client_format.bytes_per_frame;
+    if bytes_per_frame == 0 {
+        env.mem.write(io_number_frames, 0);
+        return kExtAudioFileError_InvalidDataFormat;
+    }
+    let Some(number_of_bytes) = number_frames.checked_mul(bytes_per_frame) else {
+        return paramErr;
+    };
 
     if let Some(decoded) = &host_object.decoded {
         let start = (host_object.current_bytes_read as usize).min(decoded.len());
@@ -432,7 +460,7 @@ fn ExtAudioFileRead(
     }
     env.mem.write(
         io_number_frames,
-        number_of_bytes_read.checked_div(bytes_per_frame).unwrap(),
+        number_of_bytes_read.checked_div(bytes_per_frame).unwrap_or(0),
     );
     audio_buffer_list.buffers[0].data_byte_size = number_of_bytes_read;
 
@@ -578,7 +606,7 @@ fn ExtAudioFileTell(
         .client_data_format
         .unwrap_or(format)
         .bytes_per_frame;
-    assert!(bytes_per_frame != 0, "TODO: telling in a compressed file");
+    if bytes_per_frame == 0 { return paramErr; }
     let offset = host_object.current_bytes_read / i64::from(bytes_per_frame);
     env.mem.write(out_frame_offset, offset);
     0 // success
@@ -597,7 +625,9 @@ fn ExtAudioFileDispose(env: &mut Environment, in_ext_audio_file: ExtAudioFileRef
 
     if !host_object.wrapped {
         let res = AudioFileClose(env, host_object.guest_audio_file);
-        assert_eq!(res, 0); // success
+        if res != 0 {
+            log!("Warning: ExtAudioFileDispose AudioFileClose failed: {res}");
+        }
     }
 
     let _host_object = env

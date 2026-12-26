@@ -75,6 +75,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+- (SEL)selector {
+    env.objc.borrow::<NSInvocationHostObject>(this).selector.unwrap_or(SEL::null())
+}
+
 - (())setSelector:(SEL)selector {
     assert!(env.objc.borrow_mut::<NSInvocationHostObject>(this).selector.is_none()); // TODO
     env.objc.borrow_mut::<NSInvocationHostObject>(this).selector = Some(selector);

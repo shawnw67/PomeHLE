@@ -106,8 +106,29 @@ fn parse_signature_inner(env: &mut Environment, curr: ConstPtr<u8>) -> (GuestUSi
             let (scanned, read, size) = parse_signature_inner(env, curr + 1);
             (scanned + 1, read + 1, size)
         }
-        b'v' | b'@' | b':' | b'f' | b'c' | b'*' | b'i' => {
+        // Type qualifiers (const, in, inout, out, bycopy, byref, oneway):
+        // skip and parse the real type that follows.
+        b'r' | b'n' | b'N' | b'o' | b'O' | b'R' | b'V' => {
+            let (scanned, read, size) = parse_signature_inner(env, curr + 1);
+            (scanned + 1, read + 1, size)
+        }
+        b'v' | b'@' | b':' | b'f' | b'c' | b'*' | b'i' | b'B' | b'C' | b's' | b'S' | b'I'
+        | b'l' | b'L' | b'q' | b'Q' | b'd' | b'#' | b'?' => {
             idx += 1;
+            // Blocks are `@?`, objects may be `@"ClassName"`.
+            if c == b'@' {
+                match env.mem.read(curr + idx) {
+                    b'?' => idx += 1,
+                    b'"' => {
+                        idx += 1;
+                        while env.mem.read(curr + idx) != b'"' {
+                            idx += 1;
+                        }
+                        idx += 1;
+                    }
+                    _ => {}
+                }
+            }
             let mut size = 0;
             while let cc @ b'0'..=b'9' = env.mem.read(curr + idx) {
                 size = size * 10 + (cc - b'0') as u32;

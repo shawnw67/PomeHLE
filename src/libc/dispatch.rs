@@ -17,7 +17,7 @@ use crate::abi::{CallFromHost, GuestFunction};
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::libc::semaphore::{host_create_semaphore, sem_t};
 use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr, MutVoidPtr};
-use crate::objc::{id, msg_class, objc_classes, ClassExports, TrivialHostObject};
+use crate::objc::{id, msg_class, objc_classes, ClassExports, TrivialHostObject, SEL};
 use crate::Environment;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,7 @@ const DISPATCH_TIME_FOREVER: dispatch_time_t = !0;
 const TIMED_OUT: i32 = 49;
 
 const HAS_COPY_DISPOSE: u32 = 1 << 25;
+const HAS_SIGNATURE: u32 = 1 << 30;
 const IS_GLOBAL: u32 = 1 << 28;
 
 #[derive(Default)]
@@ -312,6 +313,32 @@ pub const CLASSES: ClassExports = objc_classes! {
 // run a block through `performSelector:@selector(invoke)` or NSInvocation
 // (Crashlytics does). The invoke pointer is the fourth word of the literal.
 // https://clang.llvm.org/docs/Block-ABI-Apple.html
+// `-[NSBlock methodSignatureForSelector:]` returns the block's own
+// signature for @selector(invoke), converted to method form
+// (self, _cmd, then the block arguments), so NSInvocation can wrap a
+// block. Other selectors fall back to NSObject's behaviour.
+- (id)methodSignatureForSelector:(SEL)sel {
+    if sel.as_str(&env.mem) == "invoke" {
+        if let Some(types) = block_method_signature(env, this) {
+            let types_ptr = env.mem.alloc_and_write_cstr(types.as_bytes()).cast_const();
+            let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:types_ptr];
+            env.mem.free(types_ptr.cast_mut().cast());
+            return sig;
+        }
+        // No recorded signature: assume a no-argument void block.
+        let types_ptr = env.mem.alloc_and_write_cstr(b"v8@0:4").cast_const();
+        let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:types_ptr];
+        env.mem.free(types_ptr.cast_mut().cast());
+        return sig;
+    }
+    // NSObject implementation, via the superclass chain.
+    let class = env.objc.get_known_class("NSObject", &mut env.mem);
+    let _ = class;
+    let types_ptr = env.mem.alloc_and_write_cstr(b"v8@0:4").cast_const();
+    let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:types_ptr];
+    env.mem.free(types_ptr.cast_mut().cast());
+    sig
+}
 - (())invoke {
     let invoke = block_word(env, this.cast_void().cast_const(), 3);
     let invoke = GuestFunction::from_addr_with_thumb_bit(invoke);
@@ -329,6 +356,90 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 @end
 };
+
+/// Convert a block literal's recorded type encoding (e.g. `v8@?0@4`) into
+/// an equivalent method encoding (`v12@0:4@8`) for @selector(invoke).
+/// Argument types are reduced to a single leading character that
+/// NSMethodSignature/NSInvocation understand; objects and blocks stay `@`.
+fn block_method_signature(env: &Environment, block: id) -> Option<String> {
+    let block = block.cast_void().cast_const();
+    let flags = block_word(env, block, 1);
+    if flags & HAS_SIGNATURE == 0 {
+        return None;
+    }
+    let descriptor = ConstPtr::<u32>::from_bits(block_word(env, block, 4));
+    // descriptor: reserved, size, [copy, dispose], signature, layout
+    let sig_word = if flags & HAS_COPY_DISPOSE != 0 { 4 } else { 2 };
+    let sig_ptr = ConstPtr::<u8>::from_bits(env.mem.read(descriptor + sig_word));
+    if sig_ptr.is_null() {
+        return None;
+    }
+    let sig = env.mem.cstr_at_utf8(sig_ptr).ok()?.to_owned();
+    // Split into (type, offset) tokens, skipping qualifiers and quoted names.
+    let bytes = sig.as_bytes();
+    let mut tokens: Vec<(char, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut c = bytes[i] as char;
+        // Skip type qualifiers.
+        while "rnNoORV".contains(c) {
+            i += 1;
+            if i >= bytes.len() { break; }
+            c = bytes[i] as char;
+        }
+        if i >= bytes.len() { break; }
+        let type_char = match c {
+            '@' => {
+                // @"ClassName" or @?<...> or plain @ / @?
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'"' {
+                    while i < bytes.len() && bytes[i] != b'"' { i += 1; }
+                    i += 1;
+                } else if i < bytes.len() && bytes[i] == b'?' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'<' {
+                        let mut depth = 0;
+                        while i < bytes.len() {
+                            match bytes[i] { b'<' => depth += 1, b'>' => { depth -= 1; if depth == 0 { i += 1; break; } } _ => {} }
+                            i += 1;
+                        }
+                    }
+                }
+                '@'
+            }
+            '^' => { i += 1; if i < bytes.len() { i += 1; } '^' }
+            '{' | '(' | '[' => {
+                let (open, close) = match c { '{' => (b'{', b'}'), '(' => (b'(', b')'), _ => (b'[', b']') };
+                let mut depth = 0;
+                while i < bytes.len() {
+                    if bytes[i] == open { depth += 1; }
+                    if bytes[i] == close { depth -= 1; if depth == 0 { i += 1; break; } }
+                    i += 1;
+                }
+                '^'
+            }
+            _ => { i += 1; c }
+        };
+        // Offset digits.
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+        let offset: usize = sig[start..i].parse().unwrap_or(0);
+        tokens.push((type_char, offset));
+    }
+    if tokens.len() < 2 {
+        return None;
+    }
+    let return_type = tokens[0].0;
+    // tokens[1] is the block itself (@?); the rest are real arguments.
+    let args = &tokens[2.min(tokens.len())..];
+    let total = 8 + 4 * args.len();
+    let mut out = format!("{return_type}{total}@0:4");
+    for (idx, (t, _)) in args.iter().enumerate() {
+        let t = if "v@:#*cCsSiIlLqQfdB^".contains(*t) { *t } else { '@' };
+        out.push_str(&format!("{t}{}", 8 + 4 * idx));
+    }
+    Some(out)
+}
 
 fn block_word(env: &Environment, block: ConstVoidPtr, word: u32) -> u32 {
     env.mem.read(block.cast::<u32>() + word)

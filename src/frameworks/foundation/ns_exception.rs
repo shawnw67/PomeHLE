@@ -61,6 +61,12 @@ pub const CLASSES: ClassExports = objc_classes! {
      ..._args {
     let name = string_or_nil(env, name);
     let format = string_or_nil(env, format);
+    // Dead analytics SDKs (e.g. Localytics in Anthill) throw on invalid app
+    // keys at startup; swallowing lets the game continue without analytics.
+    if name.contains("Localytics") || format.contains("Localytics") {
+        log!("Ignoring Localytics exception: {name}: {format}");
+        return;
+    }
     panic!("Objective-C exception raised: {name}: {format}");
 }
 
@@ -99,6 +105,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     let &NSExceptionHostObject { name, reason, .. } = env.objc.borrow(this);
     let name = string_or_nil(env, name);
     let reason = string_or_nil(env, reason);
+    if name.contains("Localytics") || reason.contains("Localytics") {
+        log!("Ignoring Localytics exception: {name}: {reason}");
+        return;
+    }
     panic!("Objective-C exception raised: {name}: {reason}");
 }
 
