@@ -215,6 +215,7 @@ touchHLE 自身源码采用 **Mozilla Public License 2.0**；由于依赖的许�
 **本分支 PR 贡献者**
 
 <a href="https://github.com/Dearly-Not-Beloved" title="Dearly-Not-Beloved"><img src="https://github.com/Dearly-Not-Beloved.png?size=96" width="48" height="48" alt="Dearly-Not-Beloved"></a>
+<a href="https://github.com/cochi-agent" title="cochi-agent"><img src="https://github.com/cochi-agent.png?size=96" width="48" height="48" alt="cochi-agent"></a>
 
 **问题反馈与测试**
 

@@ -217,6 +217,7 @@ Some changes in this fork are AI-assisted (Anthropic Claude). The commits involv
 **Pull request contributors to this fork**
 
 <a href="https://github.com/Dearly-Not-Beloved" title="Dearly-Not-Beloved"><img src="https://github.com/Dearly-Not-Beloved.png?size=96" width="48" height="48" alt="Dearly-Not-Beloved"></a>
+<a href="https://github.com/cochi-agent" title="cochi-agent"><img src="https://github.com/cochi-agent.png?size=96" width="48" height="48" alt="cochi-agent"></a>
 
 **Issue reports and testing**
 
