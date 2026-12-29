@@ -104,6 +104,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // Built-in views don't have user-controlled opaqueness.
     () = msg_super![env; this setOpaque:false];
+    let layer: id = msg![env; this layer];
+    () = msg![env; layer setNeedsDisplayOnBoundsChange:true];
     this
 }
 
@@ -123,6 +125,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     // Built-in views don't have user-controlled opaqueness.
     () = msg_super![env; this setOpaque:false];
+    let layer: id = msg![env; this layer];
+    () = msg![env; layer setNeedsDisplayOnBoundsChange:true];
     this
 }
 

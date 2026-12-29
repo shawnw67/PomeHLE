@@ -247,6 +247,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (())autorelease {
     // classes are not refcounted
 }
++ (id)copy {
+    this
+}
++ (id)copyWithZone:(NSZonePtr)_zone {
+    this
+}
++ (id)mutableCopy {
+    this
+}
++ (id)mutableCopyWithZone:(NSZonePtr)_zone {
+    this
+}
 
 + (bool)instancesRespondToSelector:(SEL)selector {
     env.objc.class_has_method(this, selector)

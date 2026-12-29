@@ -156,6 +156,8 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     let mut text_input_started = false;
     let mut last_text_preview: Option<String> = None;
     let mut redraw_after_resume = false;
+    let mut last_video_gen: u64 = 0;
+    let mut video_was_active = false;
     loop {
         window.poll_for_events(options);
 
@@ -323,7 +325,31 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
             if !s.gles.is_native_active() {
                 return None;
             }
-            if !s.gles.take_presented() && !redraw_after_resume {
+            let gles_presented = s.gles.take_presented();
+            let active_video_gen = s.active_video_frame().map(|(_, _, _, frame_gen)| frame_gen);
+            if let Some(vgen) = active_video_gen {
+                let mut blitted = false;
+                if vgen != last_video_gen
+                    || gles_presented
+                    || redraw_after_resume
+                    || !video_was_active
+                {
+                    redraw_after_resume = false;
+                    let (drawable, viewport) = window.drawable_and_viewport();
+                    if let Some(presented_gen) = s.blit_active_video_to_window(drawable, viewport) {
+                        last_video_gen = presented_gen;
+                        blitted = true;
+                    }
+                }
+                video_was_active = true;
+                return Some(blitted);
+            }
+            if video_was_active {
+                video_was_active = false;
+                last_video_gen = 0;
+                redraw_after_resume = true;
+            }
+            if !gles_presented && !redraw_after_resume {
                 return Some(false);
             }
             let (drawable, viewport) = window.drawable_and_viewport();
@@ -336,6 +362,8 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 window.swap_buffers();
                 fps_presents += 1;
             }
+        } else if let Some((vpix, vw, vh, _)) = session.active_video_frame() {
+            window.present_arm64_frame(vw as usize, vh as usize, vpix);
         } else if session.has_vulkan_swapchain() {
             let ((draw_w, draw_h), viewport) = window.drawable_and_viewport();
             if let Err(e) = session.present_vulkan_frame((draw_w as u32, draw_h as u32), viewport) {

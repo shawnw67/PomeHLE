@@ -181,6 +181,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let this: id = init_common(env, this);
     // TODO: check which type is a default one
     set_type(env, this, UIButtonTypeCustom);
+    () = msg![env; this layoutSubviews];
     this
 }
 

@@ -553,8 +553,15 @@ fn should_skip_legacy_portrait_eagl_autorotation(
     !effective.is_at_least(7, 0) && is_landscape && has_portrait_eagl_renderbuffer && !can_relayout
 }
 
-fn should_layout_on_window_attach(bounds: CGRect, skip_legacy_portrait_eagl: bool) -> bool {
-    !skip_legacy_portrait_eagl && bounds.size.width > 0.0 && bounds.size.height > 0.0
+fn should_layout_on_window_attach(
+    bounds: CGRect,
+    skip_legacy_portrait_eagl: bool,
+    defer_attach_layout: bool,
+) -> bool {
+    !defer_attach_layout
+        && !skip_legacy_portrait_eagl
+        && bounds.size.width > 0.0
+        && bounds.size.height > 0.0
 }
 
 /// Flushes a view's pending layout pass when it is attached to a `UIWindow`
@@ -566,9 +573,12 @@ fn layout_subview_on_window_attach(
     view: id,
     skip_legacy_portrait_eagl: bool,
 ) {
+    let defer = env.framework_state.uikit.ui_view.defer_attach_layout_depth > 0;
     let bounds: CGRect = msg![env; view bounds];
-    if should_layout_on_window_attach(bounds, skip_legacy_portrait_eagl) {
+    if should_layout_on_window_attach(bounds, skip_legacy_portrait_eagl, defer) {
         () = msg![env; view layoutIfNeeded];
+    } else if defer {
+        env.framework_state.uikit.ui_view.has_pending_layout = true;
     }
 }
 
@@ -588,9 +598,10 @@ mod autorotation_version_boundary_tests {
             },
         };
         let zero = CGRect::default();
-        assert!(should_layout_on_window_attach(non_empty, false));
-        assert!(!should_layout_on_window_attach(non_empty, true));
-        assert!(!should_layout_on_window_attach(zero, false));
+        assert!(should_layout_on_window_attach(non_empty, false, false));
+        assert!(!should_layout_on_window_attach(non_empty, true, false));
+        assert!(!should_layout_on_window_attach(non_empty, false, true));
+        assert!(!should_layout_on_window_attach(zero, false, false));
     }
 
     #[test]

@@ -426,6 +426,9 @@ fn prepare_render_params(env: &mut Environment) -> (RenderParams, crate::options
 /// and composite it, which is slow.
 pub fn present_overlays(env: &mut Environment, overlays: &[(id, Matrix<4>)]) {
     let mut animation_state = animation::State::default();
+    if env.current_thread == 0 {
+        crate::frameworks::uikit::ui_view::layout_visible_windows_if_needed(env);
+    }
     // Ensure layer bitmaps are up to date.
     for &(layer, _) in overlays {
         display_layers(env, layer);
@@ -1098,12 +1101,18 @@ unsafe fn composite_layer_recursive(
         false
     };
 
+    let contents_has_pixels = host_obj.contents != nil && {
+        let (w, h) = cg_image::borrow_image(&env.objc, host_obj.contents).dimensions();
+        w > 0 && h > 0
+    };
+    let cg_context_has_pixels = host_obj.cg_context.is_some_and(|ctx| {
+        let (w, h) = cg_bitmap_context::dimensions(&env.objc, ctx);
+        w > 0 && h > 0
+    });
     let need_texture = if is_eagl_layer {
         host_obj.presented_pixels.is_some() || host_obj.gles_texture.is_some()
     } else {
-        host_obj.presented_pixels.is_some()
-            || host_obj.contents != nil
-            || host_obj.cg_context.is_some()
+        host_obj.presented_pixels.is_some() || contents_has_pixels || cg_context_has_pixels
     };
     let need_update = need_texture
         && !host_obj.gles_texture_is_up_to_date
@@ -1405,6 +1414,9 @@ unsafe fn upload_layer_pixels(
     dimensions: (u32, u32),
     allow_scale2x: bool,
 ) {
+    if dimensions.0 == 0 || dimensions.1 == 0 {
+        return;
+    }
     // Images that are already large aren't pixel art that needs scaling, and
     // doubling them could exceed the GPU's maximum texture size.
     const SCALE2X_MAX_SIZE: u32 = 1024;

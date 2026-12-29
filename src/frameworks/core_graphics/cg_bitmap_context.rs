@@ -154,6 +154,12 @@ fn CGBitmapContextGetData(env: &mut Environment, context: CGContextRef) -> MutVo
     bitmap_data.data
 }
 
+pub fn dimensions(objc: &ObjC, context: CGContextRef) -> (GuestUSize, GuestUSize) {
+    let host_obj = objc.borrow::<CGContextHostObject>(context);
+    let CGContextSubclass::CGBitmapContext(bitmap_data) = host_obj.subclass;
+    (bitmap_data.width, bitmap_data.height)
+}
+
 pub fn CGBitmapContextGetWidth(env: &mut Environment, context: CGContextRef) -> GuestUSize {
     let host_obj = env.objc.borrow::<CGContextHostObject>(context);
     let CGContextSubclass::CGBitmapContext(bitmap_data) = host_obj.subclass;

@@ -19,10 +19,12 @@ pub(super) fn methods(name: &str) -> &'static [(Kind, &'static str, M)] {
     match name {
         "NSAutoreleasePool" => &[(Instance, "drain", M::Drain)],
         "UIView" => &[
+            (Class, "layerClass", M::LayerClass),
             (Instance, "initWithFrame:", M::InitWithFrame),
             (Instance, "setFrame:", M::SetFrame),
             (Instance, "setBounds:", M::SetFrame),
             (Instance, "addSubview:", M::AddSubview),
+            (Instance, "removeFromSuperview", M::RemoveFromSuperview),
             (Instance, "layer", M::Layer),
             (Instance, "window", M::ViewWindow),
             (Instance, "bounds", M::Noop),
@@ -37,6 +39,8 @@ pub(super) fn methods(name: &str) -> &'static [(Kind, &'static str, M)] {
             (Instance, "setTransform:", M::Noop),
             (Instance, "setHidden:", M::ViewSetHidden),
             (Instance, "isHidden", M::ViewIsHidden),
+            (Instance, "setAlpha:", M::Noop),
+            (Instance, "alpha", M::Noop),
             (Instance, "setBackgroundColor:", M::Noop),
             (Instance, "backgroundColor", M::Noop),
         ],
@@ -66,7 +70,7 @@ pub(super) fn methods(name: &str) -> &'static [(Kind, &'static str, M)] {
             (Instance, "presentRenderbuffer:", M::EaglPresent),
             (Instance, "sharegroup", M::EaglSharegroup),
         ],
-        "CAEAGLLayer" => &[
+        "CAEAGLLayer" | "AVPlayerLayer" => &[
             (Instance, "setOpaque:", M::Noop),
             (Instance, "isOpaque", M::Noop),
             (Instance, "setDrawableProperties:", M::Noop),
@@ -945,6 +949,14 @@ pub(super) fn methods(name: &str) -> &'static [(Kind, &'static str, M)] {
         "NSFileManager" => &[
             (Class, "defaultManager", M::FileManager),
             (Instance, "fileExistsAtPath:", M::FileExists),
+            (
+                Instance,
+                "fileExistsAtPath:isDirectory:",
+                M::FileExistsIsDirectory,
+            ),
+            (Instance, "isReadableFileAtPath:", M::FileIsReadable),
+            (Instance, "isWritableFileAtPath:", M::FileIsWritable),
+            (Instance, "isDeletableFileAtPath:", M::FileIsDeletable),
             (
                 Instance,
                 "fileAttributesAtPath:traverseLink:",

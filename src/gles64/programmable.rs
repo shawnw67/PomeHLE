@@ -236,6 +236,10 @@ pub(super) struct Drawable {
     staged: bool,
     pub(super) native_bgra: Option<bool>,
     size: (i32, i32),
+    video_fb: u32,
+    video_tex: u32,
+    video_size: (u32, u32),
+    video_gen: u64,
 }
 
 // Reused for asynchronous presentation only. The producer owns both GL
@@ -574,6 +578,132 @@ impl Drawable {
             es::Enable(es::SCISSOR_TEST);
         }
         true
+    }
+
+    pub(super) unsafe fn present_rgba(
+        &mut self,
+        viewport: (i32, i32, i32, i32),
+        pixels: &[u8],
+        w: u32,
+        h: u32,
+        generation: u64,
+    ) {
+        if w == 0 || h == 0 || pixels.len() < (w as usize) * (h as usize) * 4 {
+            return;
+        }
+        let (mut read, mut draw, mut prev_tex) = (0, 0, 0);
+        es::GetIntegerv(es::READ_FRAMEBUFFER_BINDING, &mut read);
+        es::GetIntegerv(es::DRAW_FRAMEBUFFER_BINDING, &mut draw);
+        es::GetIntegerv(es::TEXTURE_BINDING_2D, &mut prev_tex);
+        let scissor = es::IsEnabled(es::SCISSOR_TEST) != 0;
+        let mut mask = [0; 4];
+        es::GetBooleanv(es::COLOR_WRITEMASK, mask.as_mut_ptr());
+
+        if self.video_tex == 0 {
+            es::GenTextures(1, &mut self.video_tex);
+        }
+        if self.video_fb == 0 {
+            es::GenFramebuffers(1, &mut self.video_fb);
+        }
+        if self.video_tex == 0 || self.video_fb == 0 {
+            return;
+        }
+
+        if generation != self.video_gen || self.video_size != (w, h) {
+            let mut prev_pbo = 0;
+            es::GetIntegerv(es::PIXEL_UNPACK_BUFFER_BINDING, &mut prev_pbo);
+            if prev_pbo != 0 {
+                es::BindBuffer(es::PIXEL_UNPACK_BUFFER, 0);
+            }
+            let keys = [
+                es::UNPACK_ALIGNMENT,
+                es::UNPACK_ROW_LENGTH,
+                es::UNPACK_SKIP_ROWS,
+                es::UNPACK_SKIP_PIXELS,
+            ];
+            let mut saved_unpack = [0; 4];
+            for (i, key) in keys.iter().enumerate() {
+                es::GetIntegerv(*key, &mut saved_unpack[i]);
+                es::PixelStorei(*key, if i == 0 { 4 } else { 0 });
+            }
+            es::BindTexture(es::TEXTURE_2D, self.video_tex);
+            if self.video_size != (w, h) {
+                es::TexParameteri(es::TEXTURE_2D, es::TEXTURE_MIN_FILTER, es::LINEAR as i32);
+                es::TexParameteri(es::TEXTURE_2D, es::TEXTURE_MAG_FILTER, es::LINEAR as i32);
+                es::TexParameteri(es::TEXTURE_2D, es::TEXTURE_WRAP_S, es::CLAMP_TO_EDGE as i32);
+                es::TexParameteri(es::TEXTURE_2D, es::TEXTURE_WRAP_T, es::CLAMP_TO_EDGE as i32);
+                es::TexImage2D(
+                    es::TEXTURE_2D,
+                    0,
+                    es::RGBA8 as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    es::RGBA,
+                    es::UNSIGNED_BYTE,
+                    pixels.as_ptr().cast(),
+                );
+                es::BindFramebuffer(es::READ_FRAMEBUFFER, self.video_fb);
+                es::FramebufferTexture2D(
+                    es::READ_FRAMEBUFFER,
+                    es::COLOR_ATTACHMENT0,
+                    es::TEXTURE_2D,
+                    self.video_tex,
+                    0,
+                );
+                self.video_size = (w, h);
+            } else {
+                es::TexSubImage2D(
+                    es::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    es::RGBA,
+                    es::UNSIGNED_BYTE,
+                    pixels.as_ptr().cast(),
+                );
+            }
+            self.video_gen = generation;
+            for (key, value) in keys.into_iter().zip(saved_unpack) {
+                es::PixelStorei(key, value);
+            }
+            if prev_pbo != 0 {
+                es::BindBuffer(es::PIXEL_UNPACK_BUFFER, prev_pbo as u32);
+            }
+            es::BindTexture(es::TEXTURE_2D, prev_tex as u32);
+        }
+
+        if scissor {
+            es::Disable(es::SCISSOR_TEST);
+        }
+        es::BindFramebuffer(es::READ_FRAMEBUFFER, self.video_fb);
+        es::BindFramebuffer(es::DRAW_FRAMEBUFFER, 0);
+        es::ColorMask(1, 1, 1, 1);
+        es::ClearBufferfv(es::COLOR, 0, [0.0, 0.0, 0.0, 1.0].as_ptr());
+
+        let (dx, dy, dw, dh) = super::aspect_fit_viewport(viewport, w, h);
+        // Flip Y: MovieDecoder outputs top-down RGBA while GLES framebuffers are bottom-up.
+        es::BlitFramebuffer(
+            0,
+            h as i32,
+            w as i32,
+            0,
+            dx,
+            dy,
+            dx + dw,
+            dy + dh,
+            es::COLOR_BUFFER_BIT,
+            es::LINEAR,
+        );
+
+        es::ColorMask(mask[0], mask[1], mask[2], mask[3]);
+        es::BindFramebuffer(es::READ_FRAMEBUFFER, read as u32);
+        es::BindFramebuffer(es::DRAW_FRAMEBUFFER, draw as u32);
+        if scissor {
+            es::Enable(es::SCISSOR_TEST);
+        }
     }
 }
 

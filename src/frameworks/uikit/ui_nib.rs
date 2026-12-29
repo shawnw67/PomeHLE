@@ -451,6 +451,11 @@ fn load_nib_file(env: &mut Environment, ui_nib: id, path: GuestPathBuf) -> Resul
     // UINibObjectsKey, UINibTopLevelObjectsKey and UINibVisibleWindowsKey.
     // Each corresponds to an NSArray.
 
+    // Deserializing objects and wiring outlets must not synchronously invoke
+    // `layoutSubviews` on window subviews before `awakeFromNib` and
+    // `application:didFinishLaunchingWithOptions:` have finished.
+    env.framework_state.uikit.ui_view.defer_attach_layout_depth += 1;
+
     // Deserializing the list of objects
     // ensures everything else is deserialized.
     let objects_key = get_static_str(env, "UINibObjectsKey");
@@ -464,6 +469,8 @@ fn load_nib_file(env: &mut Environment, ui_nib: id, path: GuestPathBuf) -> Resul
         let conn: id = msg![env; conns objectAtIndex:i];
         () = msg![env; conn connect];
     }
+
+    env.framework_state.uikit.ui_view.defer_attach_layout_depth -= 1;
 
     // A detached controller NIB connects its view through an outlet. Size it
     // before awakeFromNib, where apps can already initialize their renderer.

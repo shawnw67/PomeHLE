@@ -282,7 +282,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         let bounds: id = msg_class![env; NSValue valueWithCGRect:bounds];
         add_default_implied_basic_animation(env, this, "bounds", old_bounds, bounds);
     }
-    if env.objc.borrow::<CALayerHostObject>(this).needs_display_on_bounds_change {
+    if old_bounds != bounds
+        && env
+            .objc
+            .borrow::<CALayerHostObject>(this)
+            .needs_display_on_bounds_change
+    {
         () = msg![env; this setNeedsDisplay];
     }
 }
@@ -525,8 +530,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // TODO: more correctly handle non-integer sizes?
     let scale = contents_scale.clamp(0.5, 4.0);
-    let int_width = (size.width * scale).round() as GuestUSize;
-    let int_height = (size.height * scale).round() as GuestUSize;
+    let int_width = (size.width * scale).round().max(0.0) as GuestUSize;
+    let int_height = (size.height * scale).round().max(0.0) as GuestUSize;
+    if int_width == 0 || int_height == 0 {
+        if let Some(old_context) = cg_context {
+            env.objc.borrow_mut::<CALayerHostObject>(this).cg_context = None;
+            CGContextRelease(env, old_context);
+        }
+        return;
+    }
 
     let need_new_context = cg_context.is_none_or(|existing|
             CGBitmapContextGetWidth(env, existing) != int_width ||

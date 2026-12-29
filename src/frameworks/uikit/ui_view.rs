@@ -94,6 +94,11 @@ pub struct State {
     /// Fast-path flag set whenever any `UIView` needs layout so per-frame
     /// composition can skip tree walks when the hierarchy is clean.
     pub(super) has_pending_layout: bool,
+    /// Nesting depth of NIB unarchiving / `UIView initWithCoder:` subview
+    /// attachment. While > 0, `UIWindow addSubview:` defers `layoutSubviews`
+    /// so views are not laid out before IBOutlets, `awakeFromNib`, and
+    /// `application:didFinishLaunchingWithOptions:` finish.
+    pub(super) defer_attach_layout_depth: u32,
 }
 
 pub struct UIViewHostObject {
@@ -618,10 +623,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this setTag:tag];
     () = msg![env; this setMultipleTouchEnabled:multi_touch_enabled];
 
+    env.framework_state.uikit.ui_view.defer_attach_layout_depth += 1;
     for i in 0..subview_count {
         let subview: id = msg![env; subviews objectAtIndex:i];
         () = msg![env; this addSubview:subview];
     }
+    env.framework_state.uikit.ui_view.defer_attach_layout_depth -= 1;
 
     this
 }

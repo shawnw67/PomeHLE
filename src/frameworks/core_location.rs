@@ -13,13 +13,14 @@
 //! but it is not the current focus of the PomeHLE. The current focus is,
 //! you know, **GAMES**.
 
-use crate::abi::GuestArg;
+use crate::abi::{impl_GuestRet_for_large_struct, GuestArg};
 use crate::dyld::{ConstantExports, HostConstant, HostDylib};
 use crate::mem::SafeRead;
 use crate::objc::msg_class;
 use crate::objc::nil;
 use crate::objc::release;
 use crate::objc::retain;
+use crate::objc::Class;
 use crate::objc::HostObject;
 use crate::objc::NSZonePtr;
 use crate::objc::{id, objc_classes, ClassExports};
@@ -35,6 +36,10 @@ pub const DYLIB: HostDylib = HostDylib {
 type CLLocationAccuracy = f64;
 type CLLocationDegrees = f64;
 type CLLocationDistance = f64;
+type CLAuthorizationStatus = i32;
+
+/// `kCLAuthorizationStatusDenied`
+const K_CL_AUTHORIZATION_STATUS_DENIED: CLAuthorizationStatus = 2;
 
 const CLASSES: ClassExports = objc_classes! {
 
@@ -42,40 +47,146 @@ const CLASSES: ClassExports = objc_classes! {
 
 @implementation CLLocationManager: NSObject
 
++ (id)allocWithZone:(NSZonePtr)_zone {
+    let host_object = Box::new(CLLocationManagerHostObject {
+        delegate: nil,
+        desired_accuracy: -1.0,
+        distance_filter: -1.0,
+        heading_filter: 1.0,
+        ..Default::default()
+    });
+    env.objc.alloc_object(this, host_object, &mut env.mem)
+}
+
++ (bool)locationServicesEnabled {
+    false
+}
+
++ (CLAuthorizationStatus)authorizationStatus {
+    K_CL_AUTHORIZATION_STATUS_DENIED
+}
+
 + (bool)headingAvailable {
     false
 }
 
-- (())setDelegate:(id)_delegate {
-    // TODO
++ (bool)significantLocationChangeMonitoringAvailable {
+    false
+}
+
++ (bool)regionMonitoringAvailable {
+    false
+}
+
++ (bool)regionMonitoringEnabled {
+    false
+}
+
++ (bool)isMonitoringAvailableForClass:(Class)_region_class {
+    false
+}
+
++ (bool)isRangingAvailable {
+    false
+}
+
+- (())setDelegate:(id)delegate {
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).delegate = delegate;
+}
+
+- (id)delegate {
+    env.objc.borrow::<CLLocationManagerHostObject>(this).delegate
+}
+
+- (bool)locationServicesEnabled {
+    false
 }
 
 - (bool)headingAvailable {
     false
 }
 
+- (id)location {
+    nil
+}
+
+- (id)heading {
+    nil
+}
+
+- (())requestWhenInUseAuthorization {
+    // Location services are disabled; no-op.
+}
+
+- (())requestAlwaysAuthorization {
+    // Location services are disabled; no-op.
+}
+
 - (())startUpdatingHeading {
-    // TODO
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).updates_heading = true;
 }
 - (())stopUpdatingHeading {
-    // TODO
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).updates_heading = false;
 }
 
 - (())startUpdatingLocation {
-    // TODO
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).updates_location = true;
 }
 - (())stopUpdatingLocation {
-    // TODO
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).updates_location = false;
 }
 
-- (())setDesiredAccuracy:(CLLocationAccuracy)_acc {
-    // TODO
+- (())startMonitoringSignificantLocationChanges {
+    // No-op.
 }
-- (())setHeadingFilter:(CLLocationDegrees)_filter {
-    // TODO
+- (())stopMonitoringSignificantLocationChanges {
+    // No-op.
 }
-- (())setDistanceFilter:(CLLocationDistance)_filter {
-    // TODO
+
+- (())setDesiredAccuracy:(CLLocationAccuracy)acc {
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).desired_accuracy = acc;
+}
+- (CLLocationAccuracy)desiredAccuracy {
+    env.objc.borrow::<CLLocationManagerHostObject>(this).desired_accuracy
+}
+
+- (())setHeadingFilter:(CLLocationDegrees)filter {
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).heading_filter = filter;
+}
+- (CLLocationDegrees)headingFilter {
+    env.objc.borrow::<CLLocationManagerHostObject>(this).heading_filter
+}
+
+- (())setDistanceFilter:(CLLocationDistance)filter {
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).distance_filter = filter;
+}
+- (CLLocationDistance)distanceFilter {
+    env.objc.borrow::<CLLocationManagerHostObject>(this).distance_filter
+}
+
+- (())setPausesLocationUpdatesAutomatically:(bool)pauses {
+    env.objc
+        .borrow_mut::<CLLocationManagerHostObject>(this)
+        .pauses_location_updates_automatically = pauses;
+}
+- (bool)pausesLocationUpdatesAutomatically {
+    env.objc
+        .borrow::<CLLocationManagerHostObject>(this)
+        .pauses_location_updates_automatically
+}
+
+- (())setActivityType:(CLActivityType)activity_type {
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).activity_type = activity_type;
+}
+- (CLActivityType)activityType {
+    env.objc.borrow::<CLLocationManagerHostObject>(this).activity_type
+}
+
+- (())setHeadingOrientation:(CLDeviceOrientation)orientation {
+    env.objc.borrow_mut::<CLLocationManagerHostObject>(this).heading_orientation = orientation;
+}
+- (CLDeviceOrientation)headingOrientation {
+    env.objc.borrow::<CLLocationManagerHostObject>(this).heading_orientation
 }
 
 @end
@@ -161,6 +272,13 @@ const CLASSES: ClassExports = objc_classes! {
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
+- (CLLocationCoordinate2D)coordinate {
+    let h = env.objc.borrow::<CLLocationHostObject>(this);
+    CLLocationCoordinate2D {
+        latitude: h.latitude,
+        longitude: h.longitude,
+    }
+}
 - (CLLocationDegrees)latitude  { env.objc.borrow::<CLLocationHostObject>(this).latitude }
 - (CLLocationDegrees)longitude { env.objc.borrow::<CLLocationHostObject>(this).longitude }
 - (CLLocationDistance)altitude { env.objc.borrow::<CLLocationHostObject>(this).altitude }
@@ -218,16 +336,36 @@ const CLASSES: ClassExports = objc_classes! {
 
 const CONSTANTS: ConstantExports = &[
     (
+        "_kCLDistanceFilterNone",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(-1f64).cast().cast_const()),
+    ),
+    (
         "_kCLHeadingFilterNone",
         HostConstant::Custom(|env| env.mem.alloc_and_write(-1f64).cast().cast_const()),
+    ),
+    (
+        "_kCLLocationAccuracyBestForNavigation",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(-2f64).cast().cast_const()),
     ),
     (
         "_kCLLocationAccuracyBest",
         HostConstant::Custom(|env| env.mem.alloc_and_write(-1f64).cast().cast_const()),
     ),
     (
+        "_kCLLocationAccuracyNearestTenMeters",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(10f64).cast().cast_const()),
+    ),
+    (
+        "_kCLLocationAccuracyHundredMeters",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(100f64).cast().cast_const()),
+    ),
+    (
         "_kCLLocationAccuracyKilometer",
         HostConstant::Custom(|env| env.mem.alloc_and_write(1000f64).cast().cast_const()),
+    ),
+    (
+        "_kCLLocationAccuracyThreeKilometers",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(3000f64).cast().cast_const()),
     ),
 ];
 /// A geographical coordinate (latitude/longitude pair), matching Apple's
@@ -240,6 +378,7 @@ pub struct CLLocationCoordinate2D {
 }
 
 unsafe impl SafeRead for CLLocationCoordinate2D {}
+impl_GuestRet_for_large_struct!(CLLocationCoordinate2D);
 
 impl GuestArg for CLLocationCoordinate2D {
     const REG_COUNT: usize = 4; // 2 x f64, each f64 = 2 u32 registers

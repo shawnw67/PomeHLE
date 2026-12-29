@@ -182,10 +182,10 @@ sha_functions!(
     sha2::Sha512
 );
 
-type CCCryptorStatus = i32;
-const kCCSuccess: CCCryptorStatus = 0;
-const kCCParamError: CCCryptorStatus = -4300;
-const kCCBufferTooSmall: CCCryptorStatus = -4301;
+pub(crate) type CCCryptorStatus = i32;
+pub(crate) const kCCSuccess: CCCryptorStatus = 0;
+pub(crate) const kCCParamError: CCCryptorStatus = -4300;
+pub(crate) const kCCBufferTooSmall: CCCryptorStatus = -4301;
 const kCCAlignmentError: CCCryptorStatus = -4303;
 const kCCDecodeError: CCCryptorStatus = -4304;
 const kCCUnimplemented: CCCryptorStatus = -4305;
@@ -198,6 +198,49 @@ const kCCOptionPKCS7Padding: u32 = 1;
 const kCCOptionECBMode: u32 = 2;
 
 const AES_BLOCK: usize = 16;
+
+/// Shared one-shot CommonCrypto cipher helper used by both 32-bit and ARM64
+/// `CCCrypt` HLE implementations.
+pub(crate) fn cccrypt_one_shot(
+    op: u32,
+    alg: u32,
+    options: u32,
+    key: &[u8],
+    iv: Option<&[u8]>,
+    input: &[u8],
+) -> Result<Vec<u8>, CCCryptorStatus> {
+    if alg != kCCAlgorithmAES && alg != kCCAlgorithmRC4 {
+        log!("TODO: CCCrypt() with algorithm {}", alg);
+        return Err(kCCUnimplemented);
+    }
+    if op != kCCEncrypt && op != kCCDecrypt {
+        return Err(kCCParamError);
+    }
+    if alg == kCCAlgorithmRC4 {
+        if key.is_empty() || key.len() > 512 || options != 0 {
+            return Err(kCCParamError);
+        }
+        return Ok(rc4_crypt(key, input));
+    }
+    let Some(cipher) = AesCipher::new(key) else {
+        return Err(kCCParamError);
+    };
+    let mut iv_bytes = [0u8; AES_BLOCK];
+    if let Some(iv_slice) = iv {
+        if iv_slice.len() < AES_BLOCK {
+            return Err(kCCParamError);
+        }
+        iv_bytes.copy_from_slice(&iv_slice[..AES_BLOCK]);
+    }
+    aes_crypt(
+        op == kCCEncrypt,
+        &cipher,
+        options & kCCOptionECBMode != 0,
+        options & kCCOptionPKCS7Padding != 0,
+        iv_bytes,
+        input,
+    )
+}
 
 #[derive(Clone)]
 struct Rc4 {

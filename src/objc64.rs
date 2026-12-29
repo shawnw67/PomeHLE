@@ -153,6 +153,8 @@ pub enum NativeMethod {
     InitWithFrame,
     SetFrame,
     AddSubview,
+    RemoveFromSuperview,
+    LayerClass,
     MakeKeyAndVisible,
     SharedApplication,
     SetDelegate,
@@ -287,6 +289,10 @@ pub enum NativeMethod {
     ProcessArguments,
     ProcessName,
     FileExists,
+    FileExistsIsDirectory,
+    FileIsReadable,
+    FileIsWritable,
+    FileIsDeletable,
     FileContents,
     FileAttributes,
     FileCreateDirectory,
@@ -768,6 +774,8 @@ pub struct Objc64Runtime {
     strings_tables: HashMap<String, Option<HashMap<String, String>>>,
     views: HashMap<u64, u64>,
     view_hidden: HashMap<u64, bool>,
+    view_alpha: HashMap<u64, f64>,
+    view_superviews: HashMap<u64, u64>,
     windows: Vec<u64>,
     enumerators: HashMap<u64, Enumerator64>,
     datas: HashMap<u64, Vec<u8>>,
@@ -1223,6 +1231,8 @@ impl Objc64Runtime {
             strings_tables: HashMap::new(),
             views: HashMap::new(),
             view_hidden: HashMap::new(),
+            view_alpha: HashMap::new(),
+            view_superviews: HashMap::new(),
             windows: Vec::new(),
             enumerators: HashMap::new(),
             datas: HashMap::new(),
@@ -1804,6 +1814,71 @@ impl Objc64Runtime {
                 };
                 self.data_symbols.insert(symbol.to_string(), address);
             }
+        }
+        // AVFoundation / CoreMedia constants needed for ARM64 movie playback
+        // regardless of whether `POMEHLE_ARM64_DEEP_FOUNDATION` is enabled.
+        for (symbol, value) in [
+            (
+                "_AVPlayerItemDidPlayToEndTimeNotification",
+                "AVPlayerItemDidPlayToEndTimeNotification",
+            ),
+            (
+                "_AVLayerVideoGravityResizeAspect",
+                "AVLayerVideoGravityResizeAspect",
+            ),
+            (
+                "_AVLayerVideoGravityResizeAspectFill",
+                "AVLayerVideoGravityResizeAspectFill",
+            ),
+            ("_AVLayerVideoGravityResize", "AVLayerVideoGravityResize"),
+            ("_AVMediaTypeAudio", "soun"),
+            ("_AVMediaTypeVideo", "vide"),
+            (
+                "_AVAudioSessionCategoryAmbient",
+                "AVAudioSessionCategoryAmbient",
+            ),
+            (
+                "_AVAudioSessionCategoryPlayback",
+                "AVAudioSessionCategoryPlayback",
+            ),
+            (
+                "_AVAudioSessionCategorySoloAmbient",
+                "AVAudioSessionCategorySoloAmbient",
+            ),
+            (
+                "_AVAudioSessionInterruptionNotification",
+                "AVAudioSessionInterruptionNotification",
+            ),
+            (
+                "_AVAudioSessionInterruptionTypeKey",
+                "AVAudioSessionInterruptionTypeKey",
+            ),
+            (
+                "_AVAudioSessionRouteChangeNotification",
+                "AVAudioSessionRouteChangeNotification",
+            ),
+            (
+                "_AVAudioSessionRouteChangeReasonKey",
+                "AVAudioSessionRouteChangeReasonKey",
+            ),
+        ] {
+            if self.data_symbols.contains_key(symbol) {
+                continue;
+            }
+            let object = self.alloc_string(mem, value)?;
+            let slot = self.alloc(8, 8)?;
+            write_u64(mem, slot, object)?;
+            self.data_symbols.insert(symbol.to_string(), slot);
+        }
+        // CoreMedia `kCMTimeZero`: 24-byte value struct `{ value: 0, timescale: 1, flags: 1 (Valid), epoch: 0 }`.
+        if !self.data_symbols.contains_key("_kCMTimeZero") {
+            let slot = self.alloc(24, 8)?;
+            let mut cm_time_zero = [0u8; 24];
+            cm_time_zero[8..12].copy_from_slice(&1i32.to_le_bytes());
+            cm_time_zero[12..16].copy_from_slice(&1u32.to_le_bytes());
+            mem.write_bytes(slot, &cm_time_zero)
+                .ok_or("Could not write kCMTimeZero")?;
+            self.data_symbols.insert("_kCMTimeZero".to_string(), slot);
         }
         if !self.deep_foundation {
             // NSFileManager's filesystem-attributes dictionary is answered by
@@ -4650,12 +4725,20 @@ impl Objc64Runtime {
             NativeMethod::TimerScheduled => self.alloc_for_class(mem, receiver),
             NativeMethod::AddSubview => {
                 let child = args.first().copied().unwrap_or(0);
+                if child != 0 {
+                    self.view_superviews.insert(child, receiver);
+                }
                 self.effects.push(HostEffect::SubviewAdded {
                     parent: receiver,
                     child,
                 });
                 Ok(0)
             }
+            NativeMethod::RemoveFromSuperview => {
+                self.view_superviews.remove(&receiver);
+                Ok(0)
+            }
+            NativeMethod::LayerClass => Ok(self.class_address("CAEAGLLayer").unwrap_or(0)),
             NativeMethod::MakeKeyAndVisible => {
                 self.effects.push(HostEffect::WindowBecameVisible(receiver));
                 Ok(0)
@@ -5752,6 +5835,46 @@ impl Objc64Runtime {
                 let exists = std::path::Path::new(&path).exists();
                 log!("NSFileManager fileExistsAtPath: {path} -> {exists}");
                 Ok(exists as u64)
+            }
+            NativeMethod::FileExistsIsDirectory => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                let is_dir_ptr = args.get(1).copied().unwrap_or(0);
+                let meta = std::fs::metadata(&path);
+                let (exists, is_dir) = match meta {
+                    Ok(m) => (true, m.is_dir()),
+                    Err(_) => (false, false),
+                };
+                if is_dir_ptr != 0 {
+                    let _ = mem.write_bytes(is_dir_ptr, &[is_dir as u8]);
+                }
+                log!("NSFileManager fileExistsAtPath: {path} isDirectory={is_dir} -> {exists}");
+                Ok(exists as u64)
+            }
+            NativeMethod::FileIsReadable => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                let readable = path_is_readable(&path);
+                log!("NSFileManager isReadableFileAtPath: {path} -> {readable}");
+                Ok(readable as u64)
+            }
+            NativeMethod::FileIsWritable => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                let writable = path_is_writable(&path);
+                log!("NSFileManager isWritableFileAtPath: {path} -> {writable}");
+                Ok(writable as u64)
+            }
+            NativeMethod::FileIsDeletable => {
+                let path = self
+                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                let deletable = path_is_deletable(&path);
+                log!("NSFileManager isDeletableFileAtPath: {path} -> {deletable}");
+                Ok(deletable as u64)
             }
             NativeMethod::FileCreateDirectory => {
                 let path = self
@@ -7195,6 +7318,30 @@ impl Objc64Runtime {
         self.urls.get(&address).cloned()
     }
 
+    pub fn layer_for_view(&self, view: u64) -> Option<u64> {
+        self.layers.get(&view).copied()
+    }
+
+    pub fn set_layer_for_view(&mut self, view: u64, layer: u64) {
+        self.layers.insert(view, layer);
+    }
+
+    pub fn is_view_hidden(&self, view: u64) -> bool {
+        self.view_hidden.get(&view).copied().unwrap_or(false)
+    }
+
+    pub fn view_alpha(&self, view: u64) -> f64 {
+        self.view_alpha.get(&view).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_view_alpha(&mut self, view: u64, alpha: f64) {
+        self.view_alpha.insert(view, alpha);
+    }
+
+    pub fn view_superview(&self, view: u64) -> Option<u64> {
+        self.view_superviews.get(&view).copied()
+    }
+
     pub fn object_class(&self, address: u64) -> Option<&str> {
         self.objects.get(&address).map(String::as_str)
     }
@@ -7344,6 +7491,65 @@ pub fn read_cstr(mem: &Mem64, address: u64) -> Result<String, String> {
         bytes.push(byte);
     }
     Err("ObjC string is not NUL-terminated within 4096 bytes".into())
+}
+
+#[cfg(unix)]
+fn unix_access(path: &std::path::Path, mode: libc::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), mode) == 0 }
+}
+
+fn path_is_readable(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        unix_access(std::path::Path::new(path), libc::R_OK)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).is_ok()
+    }
+}
+
+fn path_is_writable(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        unix_access(std::path::Path::new(path), libc::W_OK)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+    }
+}
+
+fn path_is_deletable(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let p = std::path::Path::new(path);
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        let parent = p
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        unix_access(parent, libc::W_OK) && (!meta.is_dir() || unix_access(p, libc::W_OK))
+    }
+    #[cfg(not(unix))]
+    {
+        !meta.permissions().readonly()
+    }
 }
 
 #[cfg(test)]
@@ -9150,6 +9356,86 @@ mod tests {
     }
 
     #[test]
+    fn nsfilemanager_access_checks_and_exists_is_directory() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        for name in ["NSString", "NSFileManager"] {
+            let _ = objc.stub_class(name).unwrap();
+        }
+        let dir = std::env::temp_dir().join("pomehle_nsfm_access_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let file_path = dir.join("savedata.dat");
+        std::fs::write(&file_path, b"test").unwrap();
+        let missing_path = dir.join("missing.dat");
+        let _ = std::fs::remove_file(&missing_path);
+
+        let fm_cls = objc.class_address("NSFileManager").unwrap();
+        let fm = objc
+            .call_native(
+                NativeMethod::FileManager,
+                &mut mem,
+                fm_cls,
+                fm_cls,
+                true,
+                &[],
+            )
+            .unwrap();
+        let file_str = objc
+            .alloc_string(&mut mem, file_path.to_str().unwrap())
+            .unwrap();
+        let dir_str = objc.alloc_string(&mut mem, dir.to_str().unwrap()).unwrap();
+        let missing_str = objc
+            .alloc_string(&mut mem, missing_path.to_str().unwrap())
+            .unwrap();
+        let is_dir_ptr = objc.alloc(8, 8).unwrap();
+
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::FileExistsIsDirectory,
+                &mut mem,
+                fm,
+                fm_cls,
+                false,
+                &[file_str, is_dir_ptr],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(mem.read_bytes(is_dir_ptr, 1).unwrap()[0], 0);
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::FileExistsIsDirectory,
+                &mut mem,
+                fm,
+                fm_cls,
+                false,
+                &[dir_str, is_dir_ptr],
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(mem.read_bytes(is_dir_ptr, 1).unwrap()[0], 1);
+
+        for method in [
+            NativeMethod::FileIsReadable,
+            NativeMethod::FileIsWritable,
+            NativeMethod::FileIsDeletable,
+        ] {
+            assert_eq!(
+                objc.call_native(method, &mut mem, fm, fm_cls, false, &[file_str])
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                objc.call_native(method, &mut mem, fm, fm_cls, false, &[missing_str])
+                    .unwrap(),
+                0
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ns_string_utf16_length_substring_and_mutable_range_ops() {
         let mut mem = Mem64::new();
         let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
@@ -9399,6 +9685,95 @@ mod tests {
             .unwrap();
         let alert = objc.alloc_for_class(&mut mem, alert_sub).unwrap();
         assert!(objc.is_alert_view_instance(&mem, alert));
+    }
+
+    #[test]
+    fn avfoundation_data_symbols_and_uiview_visibility_tracking() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        for (name, parent) in [
+            ("NSObject", None),
+            ("NSString", Some("NSObject")),
+            ("NSArray", Some("NSObject")),
+            ("NSDictionary", Some("NSObject")),
+            ("UIResponder", Some("NSObject")),
+            ("UIView", Some("UIResponder")),
+            ("CAEAGLLayer", Some("NSObject")),
+        ] {
+            let _ = objc.register_hle_class(name, parent);
+        }
+        objc.prepare_deep_data_symbols(&mut mem).unwrap();
+
+        let end_slot = objc
+            .resolve_symbol("_AVPlayerItemDidPlayToEndTimeNotification")
+            .unwrap();
+        let end_str = mem.read_u64(end_slot).unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, end_str).unwrap().as_deref(),
+            Some("AVPlayerItemDidPlayToEndTimeNotification")
+        );
+
+        let gravity_slot = objc
+            .resolve_symbol("_AVLayerVideoGravityResizeAspect")
+            .unwrap();
+        let gravity_str = mem.read_u64(gravity_slot).unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, gravity_str)
+                .unwrap()
+                .as_deref(),
+            Some("AVLayerVideoGravityResizeAspect")
+        );
+
+        let cm_zero = objc.resolve_symbol("_kCMTimeZero").unwrap();
+        let cm_bytes = mem.read_bytes(cm_zero, 24).unwrap();
+        assert_eq!(i64::from_le_bytes(cm_bytes[0..8].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(cm_bytes[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(cm_bytes[12..16].try_into().unwrap()), 1);
+        assert_eq!(i64::from_le_bytes(cm_bytes[16..24].try_into().unwrap()), 0);
+
+        let view_cls = objc.class_address("UIView").unwrap();
+        let parent = objc.alloc_for_class(&mut mem, view_cls).unwrap();
+        let child = objc.alloc_for_class(&mut mem, view_cls).unwrap();
+        assert_eq!(objc.view_superview(child), None);
+        assert_eq!(objc.view_alpha(child), 1.0);
+        assert!(!objc.is_view_hidden(child));
+
+        objc.call_native(
+            NativeMethod::AddSubview,
+            &mut mem,
+            parent,
+            view_cls,
+            false,
+            &[child],
+        )
+        .unwrap();
+        assert_eq!(objc.view_superview(child), Some(parent));
+
+        objc.set_view_alpha(child, 0.25);
+        assert!((objc.view_alpha(child) - 0.25).abs() < 1e-9);
+
+        objc.call_native(
+            NativeMethod::RemoveFromSuperview,
+            &mut mem,
+            child,
+            view_cls,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(objc.view_superview(child), None);
+
+        let default_layer_cls = objc
+            .call_native(
+                NativeMethod::LayerClass,
+                &mut mem,
+                view_cls,
+                view_cls,
+                true,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(objc.class_name_at(default_layer_cls), Some("CAEAGLLayer"));
     }
 }
 

@@ -144,6 +144,9 @@ pub struct Gles64 {
     present_rb: u32,
     present_tex: u32,
     present_size: (u32, u32),
+    video_tex: u32,
+    video_size: (u32, u32),
+    video_gen: u64,
     renderbuffer_size: (i32, i32),
     presented: bool,
     trace_gl: bool,
@@ -159,6 +162,30 @@ pub struct Gles64 {
     pub first_draw: Option<String>,
     pub calls: usize,
     pub unknown: Vec<String>,
+}
+
+fn aspect_fit_viewport(
+    (x, y, w, h): (i32, i32, i32, i32),
+    vw: u32,
+    vh: u32,
+) -> (i32, i32, i32, i32) {
+    if w <= 0 || h <= 0 || vw == 0 || vh == 0 {
+        return (x, y, w, h);
+    }
+    let vp_aspect = f64::from(w) / f64::from(h);
+    let vid_aspect = f64::from(vw) / f64::from(vh);
+    if (vp_aspect - vid_aspect).abs() < 0.005 {
+        return (x, y, w, h);
+    }
+    if vid_aspect > vp_aspect {
+        let fit_h = ((f64::from(w) / vid_aspect).round() as i32).clamp(1, h);
+        let dy = y + (h - fit_h) / 2;
+        (x, dy, w, fit_h)
+    } else {
+        let fit_w = ((f64::from(h) * vid_aspect).round() as i32).clamp(1, w);
+        let dx = x + (w - fit_w) / 2;
+        (dx, y, fit_w, h)
+    }
 }
 
 fn convert_bgra(
@@ -758,6 +785,9 @@ impl Gles64 {
             present_rb: 0,
             present_tex: 0,
             present_size: (320, 480),
+            video_tex: 0,
+            video_size: (0, 0),
+            video_gen: 0,
             renderbuffer_size: (320, 480),
             presented: false,
             trace_gl: std::env::var_os("POMEHLE_ARM64_WINDOW_TRACE").is_some(),
@@ -1043,6 +1073,200 @@ impl Gles64 {
             Self::bind_fbo_raw(self.bound_framebuffer);
         }
         true
+    }
+
+    /// Blit a top-down RGBA video frame onto the window's default framebuffer,
+    /// letterboxed inside `viewport` while preserving guest GL state.
+    pub fn blit_video_to_window(
+        &mut self,
+        drawable: (i32, i32),
+        viewport: (i32, i32, i32, i32),
+        pixels: &[u8],
+        w: u32,
+        h: u32,
+        generation: u64,
+    ) {
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        unsafe {
+            #[cfg(target_os = "android")]
+            if let Some(surface) = &mut self.programmable {
+                surface.present_rgba(viewport, pixels, w, h, generation);
+                return;
+            }
+            if !self.native_ready
+                || w == 0
+                || h == 0
+                || pixels.len() < (w as usize) * (h as usize) * 4
+            {
+                return;
+            }
+            if self.video_tex == 0 {
+                gl::GenTextures(1, &mut self.video_tex);
+            }
+            if self.video_tex == 0 {
+                return;
+            }
+            Self::bind_fbo_raw(0);
+            gl::BindBuffer(GL_ARRAY_BUFFER, 0);
+            gl::Disable(GL_BLEND);
+            gl::Disable(GL_DEPTH_TEST);
+            gl::Disable(GL_SCISSOR_TEST);
+            gl::Disable(GL_CULL_FACE);
+            gl::Disable(GL_ALPHA_TEST);
+            let lighting_was_on = gl::IsEnabled(0x0B50) != 0;
+            let fog_was_on = gl::IsEnabled(0x0B60) != 0;
+            if lighting_was_on {
+                gl::Disable(0x0B50);
+            }
+            if fog_was_on {
+                gl::Disable(0x0B60);
+            }
+            gl::ColorMask(1, 1, 1, 1);
+            gl::Viewport(0, 0, drawable.0, drawable.1);
+            gl::ClearColor(0.0, 0.0, 0.0, 1.0);
+            gl::Clear(GL_COLOR_BUFFER_BIT);
+
+            let (dx, dy, dw, dh) = aspect_fit_viewport(viewport, w, h);
+            gl::Viewport(dx, dy, dw, dh);
+
+            gl::MatrixMode(GL_PROJECTION);
+            gl::PushMatrix();
+            gl::LoadIdentity();
+            gl::MatrixMode(GL_MODELVIEW);
+            gl::PushMatrix();
+            gl::LoadIdentity();
+
+            gl::ActiveTexture(GL_TEXTURE0);
+            gl::ClientActiveTexture(GL_TEXTURE0);
+            gl::Enable(GL_TEXTURE_2D);
+            gl::BindTexture(GL_TEXTURE_2D, self.video_tex);
+            if generation != self.video_gen || self.video_size != (w, h) {
+                let mut prev_align = 4;
+                gl::GetIntegerv(0x0CF5 /* GL_UNPACK_ALIGNMENT */, &mut prev_align);
+                gl::PixelStorei(0x0CF5, 4);
+                gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
+                gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+                gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+                gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+                gl::TexImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    pixels.as_ptr().cast(),
+                );
+                gl::PixelStorei(0x0CF5, prev_align);
+                self.video_size = (w, h);
+                self.video_gen = generation;
+            }
+            gl::TexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE as i32);
+            gl::Color4f(1.0, 1.0, 1.0, 1.0);
+
+            gl::DisableClientState(GL_COLOR_ARRAY);
+            gl::DisableClientState(GL_NORMAL_ARRAY);
+            gl::EnableClientState(GL_VERTEX_ARRAY);
+            gl::EnableClientState(GL_TEXTURE_COORD_ARRAY);
+            let verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+            // Top-down RGBA video frame: map bottom-left vertex to UV (0, 1).
+            let uvs: [f32; 8] = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+            gl::VertexPointer(2, GL_FLOAT, 0, verts.as_ptr() as *const c_void);
+            gl::TexCoordPointer(2, GL_FLOAT, 0, uvs.as_ptr() as *const c_void);
+            gl::DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+            gl::MatrixMode(GL_MODELVIEW);
+            gl::PopMatrix();
+            gl::MatrixMode(GL_PROJECTION);
+            gl::PopMatrix();
+            gl::MatrixMode(self.matrix_mode);
+
+            gl::TexEnvi(
+                GL_TEXTURE_ENV,
+                GL_TEXTURE_ENV_MODE,
+                self.tex_env_mode as i32,
+            );
+            gl::BindTexture(GL_TEXTURE_2D, self.bound_texture[0]);
+            if !self.texture_2d_enabled[0] {
+                gl::Disable(GL_TEXTURE_2D);
+            }
+            gl::ActiveTexture(GL_TEXTURE0 + self.active_texture_unit as u32);
+            gl::ClientActiveTexture(GL_TEXTURE0 + self.client_active_unit as u32);
+
+            let vertex = self.vertex_ptr;
+            gl::BindBuffer(GL_ARRAY_BUFFER, vertex.vbo);
+            gl::VertexPointer(
+                vertex.size,
+                vertex.kind,
+                vertex.stride,
+                vertex.ptr as *const c_void,
+            );
+            let uv = self.texcoord_ptr[0];
+            gl::ClientActiveTexture(GL_TEXTURE0);
+            gl::BindBuffer(GL_ARRAY_BUFFER, uv.vbo);
+            gl::TexCoordPointer(uv.size, uv.kind, uv.stride, uv.ptr as *const c_void);
+            gl::ClientActiveTexture(GL_TEXTURE0 + self.client_active_unit as u32);
+            gl::BindBuffer(GL_ARRAY_BUFFER, self.bound_array_buffer);
+
+            if !self.vertex_array_enabled {
+                gl::DisableClientState(GL_VERTEX_ARRAY);
+            }
+            if !self.texcoord_array_enabled[0] {
+                gl::ClientActiveTexture(GL_TEXTURE0);
+                gl::DisableClientState(GL_TEXTURE_COORD_ARRAY);
+                gl::ClientActiveTexture(GL_TEXTURE0 + self.client_active_unit as u32);
+            }
+            if self.color_array_enabled {
+                gl::EnableClientState(GL_COLOR_ARRAY);
+            }
+            if self.normal_array_enabled {
+                gl::EnableClientState(GL_NORMAL_ARRAY);
+            }
+            if self.blend_enabled {
+                gl::Enable(GL_BLEND);
+            }
+            if self.depth_test_enabled {
+                gl::Enable(GL_DEPTH_TEST);
+            }
+            if self.scissor_enabled {
+                gl::Enable(GL_SCISSOR_TEST);
+            }
+            if self.cull_face_enabled {
+                gl::Enable(GL_CULL_FACE);
+            }
+            if self.alpha_test_enabled {
+                gl::Enable(GL_ALPHA_TEST);
+            }
+            if lighting_was_on {
+                gl::Enable(0x0B50);
+            }
+            if fog_was_on {
+                gl::Enable(0x0B60);
+            }
+            let [r, g, b, a] = self.color_mask;
+            gl::ColorMask(r, g, b, a);
+            gl::ClearColor(
+                self.clear_color[0],
+                self.clear_color[1],
+                self.clear_color[2],
+                self.clear_color[3],
+            );
+            gl::Color4f(
+                self.current_color[0],
+                self.current_color[1],
+                self.current_color[2],
+                self.current_color[3],
+            );
+            gl::Viewport(
+                self.viewport.0,
+                self.viewport.1,
+                self.viewport.2,
+                self.viewport.3,
+            );
+            Self::bind_fbo_raw(self.bound_framebuffer);
+        }
     }
 
     #[cfg(target_os = "android")]

@@ -563,6 +563,7 @@ impl Environment {
         .map_err(|e| format!("Could not load executable: {e}"))?;
 
         patch_kofi_2012_save_bug(&bundle, &mut mem);
+        patch_mc4_main_thread_clear_touches_race(&bundle, &mut mem);
 
         if options.p2g_wide_screen {
             crate::frameworks::opengles::validate_p2g_wide(&mem)?;
@@ -2493,6 +2494,90 @@ fn patch_kofi_2012_save_bug(bundle: &bundle::Bundle, mem: &mut mem::Mem) {
         PATCH_LOAD_BYTES.len().try_into().unwrap(),
     )
     .copy_from_slice(&PATCH_LOAD_BYTES);
+}
+
+/// Workaround for a cross-thread UAF race in Modern Combat 4 (v1.2.1 ARMv7).
+///
+/// The game thread (Thread #2) iterates and erases nodes in `TouchManager`'s
+/// unlocked `std::map` (`_Rb_tree` at `touch_manager + 0x8`) inside
+/// `TouchManager::Update()` (`0x1a931c`). Meanwhile, two main-thread UIKit
+/// callbacks (`-[GameDelegate welcomeScreenDidFinish]` at `0x1407e` and
+/// `-[GameView drawView:]` at `0xbd62`) directly call
+/// `TouchManager::ClearTouches()` (`0x1abb04`), which frees all `_Rb_tree`
+/// nodes via `_M_erase` (`0x1b1a8c`) before resetting `root`/`leftmost`. When
+/// the main thread is preempted right after `free(node)` inside `_M_erase`,
+/// the game thread reads the dangling `leftmost` pointer and crashes inside
+/// `std::_Rb_tree_rebalance_for_erase` with a null-page access at `0xc`.
+///
+/// Verify both Thumb-2 instruction sequences before patching either site, and
+/// skip only the two unsafe main-thread calls while leaving all 12 game-thread
+/// `ClearTouches()` call sites intact.
+fn patch_mc4_main_thread_clear_touches_race(bundle: &bundle::Bundle, mem: &mut mem::Mem) {
+    if bundle.bundle_identifier() != "com.gameloft.ModernCombat4"
+        || !bundle
+            .executable_path()
+            .as_str()
+            .ends_with("/ModernCombat4")
+    {
+        return;
+    }
+
+    const WS_FINISH_CHECK_ADDR: u32 = 0x01406c;
+    const EXPECTED_WS_FINISH_BYTES: [u8; 22] = [
+        0xd0, 0xf8, 0x08, 0x03, // ldr.w r0, [r0, #0x308]
+        0x9b, 0xf1, 0xf2, 0xff, // bl 0x1b0058
+        0x28, 0x68, // ldr r0, [r5]
+        0xd0, 0xf8, 0x08, 0x03, // ldr.w r0, [r0, #0x308]
+        0xbd, 0xe8, 0xf0, 0x40, // pop.w {r4, r5, r6, r7, lr}
+        0x97, 0xf1, 0x41, 0xbd, // b.w 0x1abb04 (TouchManager::ClearTouches)
+    ];
+    const PATCH_WS_FINISH_ADDR: u32 = 0x01407a;
+    const PATCH_WS_FINISH_BYTES: [u8; 8] = [
+        0xbd, 0xe8, 0xf0, 0x80, // pop.w {r4, r5, r6, r7, pc}
+        0x00, 0xbf, // nop
+        0x00, 0xbf, // nop
+    ];
+
+    const DRAW_VIEW_CHECK_ADDR: u32 = 0x00bd52;
+    const EXPECTED_DRAW_VIEW_BYTES: [u8; 20] = [
+        0x28, 0x68, // ldr r0, [r5]
+        0xd0, 0xf8, 0x08, 0x03, // ldr.w r0, [r0, #0x308]
+        0xa4, 0xf1, 0x7e, 0xf9, // bl 0x1b0058
+        0x28, 0x68, // ldr r0, [r5]
+        0xd0, 0xf8, 0x08, 0x03, // ldr.w r0, [r0, #0x308]
+        0x9f, 0xf1, 0xcf, 0xfe, // bl 0x1abb04 (TouchManager::ClearTouches)
+    ];
+    const PATCH_DRAW_VIEW_ADDR: u32 = 0x00bd62;
+    const PATCH_DRAW_VIEW_BYTES: [u8; 4] = [
+        0x00, 0xbf, // nop
+        0x00, 0xbf, // nop
+    ];
+
+    if mem.get_bytes_fallible(
+        ConstPtr::from_bits(WS_FINISH_CHECK_ADDR),
+        EXPECTED_WS_FINISH_BYTES.len().try_into().unwrap(),
+    ) != Some(&EXPECTED_WS_FINISH_BYTES)
+        || mem.get_bytes_fallible(
+            ConstPtr::from_bits(DRAW_VIEW_CHECK_ADDR),
+            EXPECTED_DRAW_VIEW_BYTES.len().try_into().unwrap(),
+        ) != Some(&EXPECTED_DRAW_VIEW_BYTES)
+    {
+        return;
+    }
+
+    log!(
+        "Applying game-specific workaround for Modern Combat 4: skipping unsafe main-thread TouchManager::ClearTouches() calls that race with the game thread."
+    );
+    mem.bytes_at_mut(
+        MutPtr::from_bits(PATCH_WS_FINISH_ADDR),
+        PATCH_WS_FINISH_BYTES.len().try_into().unwrap(),
+    )
+    .copy_from_slice(&PATCH_WS_FINISH_BYTES);
+    mem.bytes_at_mut(
+        MutPtr::from_bits(PATCH_DRAW_VIEW_ADDR),
+        PATCH_DRAW_VIEW_BYTES.len().try_into().unwrap(),
+    )
+    .copy_from_slice(&PATCH_DRAW_VIEW_BYTES);
 }
 
 #[cfg(test)]

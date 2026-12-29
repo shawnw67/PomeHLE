@@ -2202,6 +2202,8 @@ pub struct Arm64Session {
     /// Next independent mapping address for an embedded framework.
     next_image_base: u64,
     main_bundle_path: Option<String>,
+    /// Per-app sandbox home directory (`PomeHLE_sandbox/<bundle_id>`).
+    sandbox_root: std::path::PathBuf,
     /// Successfully loaded frameworks keyed by canonical framework directory.
     loaded_frameworks: HashMap<String, LoadedFramework>,
     /// Frameworks whose load failed; repeated loads return the same error.
@@ -2242,6 +2244,14 @@ pub struct Arm64Session {
     arm64_audio_timestamp: u64,
     arm64_audio_output: Option<Arm64AudioOutput>,
     av_audio_players: HashMap<u64, AvAudioPlayerState>,
+    av_video_players: HashMap<u64, AvVideoPlayerState>,
+    av_player_items: HashMap<u64, (u64, String)>,
+    av_assets: HashMap<u64, u64>,
+    av_audio_mix_params: HashMap<u64, f32>,
+    av_audio_mixes: HashMap<u64, f32>,
+    av_player_layers: HashMap<u64, AvPlayerLayerState>,
+    av_player_layer_order: Vec<u64>,
+    av_video_frame_gen: u64,
 }
 
 struct AvAudioPlayerState {
@@ -2251,6 +2261,28 @@ struct AvAudioPlayerState {
     loops: i64,
     duration: f64,
     delegate: u64,
+}
+
+struct AvVideoPlayerState {
+    item: u64,
+    asset: u64,
+    audio_track: u64,
+    decoder: Option<crate::frameworks::media_player::movie_decoder::MovieDecoder>,
+    audio_source: u32,
+    audio_buffer: u32,
+    volume: f32,
+    rate: f32,
+    clock_base: std::time::Duration,
+    clock_started: Option<std::time::Instant>,
+    ended: bool,
+    current_frame: Option<crate::frameworks::media_player::movie_decoder::Frame>,
+    frame_generation: u64,
+}
+
+struct AvPlayerLayerState {
+    view: u64,
+    player: u64,
+    video_gravity: u64,
 }
 
 #[derive(Clone, Default)]
@@ -2350,16 +2382,16 @@ fn perform_arm64_http(task: u64, request: Arm64HttpRequest) -> Arm64HttpResult {
 
 mod audio_session64;
 pub(crate) mod darwin_format;
-#[cfg(all(test, target_arch = "aarch64", unix))]
-mod fidelity_format;
 #[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
 mod fidelity_eagl;
-#[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
-mod fidelity_threads;
+#[cfg(all(test, target_arch = "aarch64", unix))]
+mod fidelity_format;
 #[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
 mod fidelity_instructions;
 #[cfg(all(test, target_arch = "aarch64", unix))]
 mod fidelity_math;
+#[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
+mod fidelity_threads;
 
 #[derive(Clone, Copy, Debug)]
 struct Arm64AudioFormat {
@@ -2555,20 +2587,58 @@ impl Arm64Session {
         )
     }
 
-    /// Writable directory presented to the guest as its Documents folder.
-    fn arm64_documents_dir() -> String {
-        std::env::var("POMEHLE_ARM64_DOCUMENTS").unwrap_or_else(|_| {
-            #[cfg(target_os = "android")]
-            {
-                let path = crate::paths::user_data_base_path().join("arm64_documents");
-                let _ = std::fs::create_dir_all(&path);
-                path.to_string_lossy().into_owned()
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                "/tmp/pomehle-arm64-documents".into()
-            }
-        })
+    /// Resolve the per-app sandbox home directory (`PomeHLE_sandbox/<bundle_id>`),
+    /// matching the 32-bit layout so 32-bit and ARM64 slices of the same app
+    /// share saves while keeping different ARM64 apps isolated.
+    fn sandbox_root_for_bundle(bundle_id: &str) -> Result<std::path::PathBuf, String> {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+        {
+            return Err(format!(
+                "Invalid bundle identifier for sandbox: {bundle_id:?}"
+            ));
+        }
+        Ok(crate::paths::user_data_base_path()
+            .join(crate::paths::SANDBOX_DIR)
+            .join(trimmed))
+    }
+
+    fn ensure_sandbox_layout(root: &std::path::Path) {
+        for sub in [
+            "Documents",
+            "Library/Caches",
+            "Library/Application Support",
+            "Library/Preferences",
+            "tmp",
+        ] {
+            let _ = std::fs::create_dir_all(root.join(sub));
+        }
+    }
+
+    fn resolve_search_path_dir(
+        root: &std::path::Path,
+        directory: u64,
+    ) -> Option<std::path::PathBuf> {
+        let sub = match directory {
+            9 => "Documents",                    // NSDocumentDirectory
+            5 | 102 => "Library",                // NSLibraryDirectory | NSAllLibrariesDirectory
+            13 => "Library/Caches",              // NSCachesDirectory
+            14 => "Library/Application Support", // NSApplicationSupportDirectory
+            _ => return None,
+        };
+        let path = root.join(sub);
+        let _ = std::fs::create_dir_all(&path);
+        Some(path)
+    }
+
+    fn sandbox_home_dir(&self) -> String {
+        Self::ensure_sandbox_layout(&self.sandbox_root);
+        self.sandbox_root.to_string_lossy().into_owned()
     }
 
     pub fn boot(bytes: &[u8]) -> Result<Self, String> {
@@ -2647,6 +2717,13 @@ impl Arm64Session {
                 ("EAGLContext", Some("NSObject")),
                 ("EAGLSharegroup", Some("NSObject")),
                 ("CAEAGLLayer", Some("NSObject")),
+                ("AVPlayer", Some("NSObject")),
+                ("AVPlayerItem", Some("NSObject")),
+                ("AVPlayerLayer", Some("NSObject")),
+                ("AVAsset", Some("NSObject")),
+                ("AVAssetTrack", Some("NSObject")),
+                ("AVMutableAudioMix", Some("NSObject")),
+                ("AVMutableAudioMixInputParameters", Some("NSObject")),
                 ("UIScreen", Some("NSObject")),
                 ("CADisplayLink", Some("NSObject")),
                 ("NSTimer", Some("NSObject")),
@@ -2939,6 +3016,7 @@ impl Arm64Session {
                 }],
                 next_image_base: 0x4_1000_0000,
                 main_bundle_path: None,
+                sandbox_root: crate::paths::user_data_base_path().join(crate::paths::SANDBOX_DIR),
                 loaded_frameworks: HashMap::new(),
                 failed_frameworks: HashMap::new(),
                 loading_frameworks: HashSet::new(),
@@ -2964,6 +3042,14 @@ impl Arm64Session {
                 arm64_audio_timestamp: 0,
                 arm64_audio_output: None,
                 av_audio_players: HashMap::new(),
+                av_video_players: HashMap::new(),
+                av_player_items: HashMap::new(),
+                av_assets: HashMap::new(),
+                av_audio_mix_params: HashMap::new(),
+                av_audio_mixes: HashMap::new(),
+                av_player_layers: HashMap::new(),
+                av_player_layer_order: Vec::new(),
+                av_video_frame_gen: 0,
             };
             session.pthread_self = session.alloc_heap(Self::GUEST_PTHREAD_SIZE, 16)?;
             let thread_pointer = session.pthread_self;
@@ -3028,8 +3114,22 @@ impl Arm64Session {
             };
         let mut session = Self::boot(&slice)?;
         let bundle_text = bundle_path.to_string_lossy().into_owned();
+        let bundle_id = dictionary
+            .get("CFBundleIdentifier")
+            .and_then(|value| value.as_string())
+            .map(str::to_string)
+            .or_else(|| {
+                bundle_path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .ok_or("App bundle has neither CFBundleIdentifier nor directory name")?;
+        let sandbox_root = Self::sandbox_root_for_bundle(&bundle_id)?;
+        Self::ensure_sandbox_layout(&sandbox_root);
+        log!("[arm64-session] sandbox root: {}", sandbox_root.display());
         session.objc.set_bundle_path(bundle_text.clone());
-        session.objc.documents_root = Some(Self::arm64_documents_dir().into());
+        session.objc.documents_root = Some(sandbox_root.clone());
+        session.sandbox_root = sandbox_root;
         session.main_bundle_path = Some(bundle_text);
         let executable_text = bundle_path.join(executable).to_string_lossy().into_owned();
         if let Some(record) = session.image_records.first_mut() {
@@ -5111,6 +5211,843 @@ impl Arm64Session {
                 }
             }
         }
+        self.restore_guest_al_context();
+    }
+
+    fn file_url_to_local_path(raw: &str) -> String {
+        let path = raw.strip_prefix("file://localhost").unwrap_or(raw);
+        let path = path.strip_prefix("file://").unwrap_or(path);
+        let path = path.split('?').next().unwrap_or(path);
+        path.replace("%20", " ")
+    }
+
+    fn write_cm_time(&mut self, addr: u64, secs: f64) {
+        if addr == 0 {
+            return;
+        }
+        let timescale: i32 = 600;
+        let value: i64 = (secs.max(0.0) * f64::from(timescale)).round() as i64;
+        let flags: u32 = 1; // kCMTimeFlags_Valid
+        let epoch: i64 = 0;
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&value.to_le_bytes());
+        buf[8..12].copy_from_slice(&timescale.to_le_bytes());
+        buf[12..16].copy_from_slice(&flags.to_le_bytes());
+        buf[16..24].copy_from_slice(&epoch.to_le_bytes());
+        let _ = self.mem.write_bytes(addr, &buf);
+    }
+
+    fn read_cm_time(&self, addr: u64) -> Option<std::time::Duration> {
+        if addr == 0 {
+            return None;
+        }
+        let bytes = self.mem.read_bytes(addr, 24)?;
+        let value = i64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let timescale = i32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let flags = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        if (flags & 1) == 0 || timescale <= 0 {
+            return Some(std::time::Duration::ZERO);
+        }
+        let secs = (value as f64 / f64::from(timescale)).max(0.0);
+        Some(std::time::Duration::from_secs_f64(secs))
+    }
+
+    fn release_av_video_audio_handles(&mut self, source: u32, buffer: u32) {
+        if source == 0 && buffer == 0 {
+            return;
+        }
+        if let Some(output) = self.arm64_audio_output.as_mut() {
+            let al = output.context.make_current(&mut output.manager);
+            unsafe {
+                if source != 0 {
+                    al.SourceStop(source);
+                    al.Sourcei(source, AL_BUFFER, 0);
+                    al.DeleteSources(1, &source);
+                }
+                if buffer != 0 {
+                    al.DeleteBuffers(1, &buffer);
+                }
+            }
+        }
+        self.restore_guest_al_context();
+    }
+
+    fn init_av_video_player(
+        &mut self,
+        receiver: u64,
+        path: String,
+        existing_item: Option<u64>,
+    ) -> Result<u64, String> {
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                log!("[AVPlayer] could not read {path:?}: {e}");
+                return Ok(0);
+            }
+        };
+        let (decoder, audio) =
+            match crate::frameworks::media_player::movie_decoder::MovieDecoder::new(bytes) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    log!("[AVPlayer] failed to open movie {path:?}: {e}");
+                    return Ok(0);
+                }
+            };
+        let (vw, vh) = decoder.dimensions();
+        let dur_secs = decoder.duration().as_secs_f64();
+        let (mut audio_source, mut audio_buffer) = (0u32, 0u32);
+        let has_audio = audio.is_some();
+        if let Some(audio) = audio {
+            if self.ensure_arm64_audio_output() {
+                let format = if audio.channels == 1 {
+                    AL_FORMAT_MONO16
+                } else {
+                    AL_FORMAT_STEREO16
+                };
+                if let Some(output) = self.arm64_audio_output.as_mut() {
+                    let al = output.context.make_current(&mut output.manager);
+                    unsafe {
+                        al.GenSources(1, &mut audio_source);
+                        al.GenBuffers(1, &mut audio_buffer);
+                        al.BufferData(
+                            audio_buffer,
+                            format,
+                            audio.pcm.as_ptr().cast(),
+                            audio.pcm.len() as i32,
+                            audio.sample_rate as i32,
+                        );
+                        al.Sourcei(audio_source, AL_BUFFER, audio_buffer as i32);
+                        al.Sourcef(audio_source, AL_GAIN, 1.0);
+                    }
+                }
+                self.restore_guest_al_context();
+            }
+        }
+        let item = if let Some(item) = existing_item {
+            item
+        } else {
+            let item_cls = self
+                .objc
+                .class_address("AVPlayerItem")
+                .ok_or("AVPlayerItem class missing")?;
+            self.objc.alloc_for_class(&mut self.mem, item_cls)?
+        };
+        let asset_cls = self
+            .objc
+            .class_address("AVAsset")
+            .ok_or("AVAsset class missing")?;
+        let asset = self.objc.alloc_for_class(&mut self.mem, asset_cls)?;
+        let track_cls = self
+            .objc
+            .class_address("AVAssetTrack")
+            .ok_or("AVAssetTrack class missing")?;
+        let audio_track = self.objc.alloc_for_class(&mut self.mem, track_cls)?;
+        self.av_player_items.insert(item, (receiver, path.clone()));
+        self.av_assets.insert(asset, audio_track);
+        if let Some(old) = self.av_video_players.insert(
+            receiver,
+            AvVideoPlayerState {
+                item,
+                asset,
+                audio_track,
+                decoder: Some(decoder),
+                audio_source,
+                audio_buffer,
+                volume: 1.0,
+                rate: 0.0,
+                clock_base: std::time::Duration::ZERO,
+                clock_started: None,
+                ended: false,
+                current_frame: None,
+                frame_generation: 0,
+            },
+        ) {
+            self.release_av_video_audio_handles(old.audio_source, old.audio_buffer);
+        }
+        log!(
+            "[AVPlayer] loaded {path:?} ({vw}x{vh}, {dur_secs:.2}s, audio={has_audio}) -> player={receiver:#x}"
+        );
+        Ok(receiver)
+    }
+
+    fn av_video_playback_time(&mut self, player_obj: u64) -> Option<std::time::Duration> {
+        let (wall_time, audio_source, paused) = {
+            let player = self.av_video_players.get(&player_obj)?;
+            let wall = match player.clock_started {
+                Some(started) => player.clock_base + started.elapsed(),
+                None => player.clock_base,
+            };
+            (wall, player.audio_source, player.clock_started.is_none())
+        };
+        if audio_source == 0 || paused {
+            return Some(wall_time);
+        }
+        let mut seconds: f32 = 0.0;
+        let mut state: i32 = 0;
+        if let Some(output) = self.arm64_audio_output.as_mut() {
+            let al = output.context.make_current(&mut output.manager);
+            unsafe {
+                al.GetSourcef(audio_source, AL_SEC_OFFSET, &mut seconds);
+                al.GetSourcei(audio_source, AL_SOURCE_STATE, &mut state);
+            }
+        }
+        self.restore_guest_al_context();
+        if state == crate::audio::openal::AL_STOPPED {
+            return Some(wall_time);
+        }
+        let audio_time = std::time::Duration::from_secs_f32(seconds.max(0.0));
+        if audio_time.is_zero() && wall_time > std::time::Duration::from_secs(1) {
+            Some(wall_time)
+        } else {
+            Some(audio_time)
+        }
+    }
+
+    fn av_video_play(&mut self, player_obj: u64) {
+        let Some((audio_source, volume, start_secs, should_start)) =
+            self.av_video_players.get_mut(&player_obj).map(|player| {
+                if player.decoder.is_none() || player.ended {
+                    return (0, player.volume, 0.0f32, false);
+                }
+                let already_playing = player.clock_started.is_some();
+                if !already_playing {
+                    player.clock_started = Some(std::time::Instant::now());
+                }
+                player.rate = 1.0;
+                (
+                    player.audio_source,
+                    player.volume,
+                    player.clock_base.as_secs_f32(),
+                    !already_playing,
+                )
+            })
+        else {
+            return;
+        };
+        if should_start && audio_source != 0 {
+            if let Some(output) = self.arm64_audio_output.as_mut() {
+                let al = output.context.make_current(&mut output.manager);
+                unsafe {
+                    al.Sourcef(audio_source, AL_GAIN, volume);
+                    al.Sourcef(audio_source, AL_SEC_OFFSET, start_secs);
+                    al.SourcePlay(audio_source);
+                }
+            }
+            self.restore_guest_al_context();
+        }
+    }
+
+    fn av_video_pause(&mut self, player_obj: u64) {
+        let now_time = self
+            .av_video_playback_time(player_obj)
+            .unwrap_or(std::time::Duration::ZERO);
+        let Some(audio_source) = self.av_video_players.get_mut(&player_obj).map(|player| {
+            player.clock_base = now_time;
+            player.clock_started = None;
+            player.rate = 0.0;
+            player.audio_source
+        }) else {
+            return;
+        };
+        if audio_source != 0 {
+            if let Some(output) = self.arm64_audio_output.as_mut() {
+                let al = output.context.make_current(&mut output.manager);
+                unsafe {
+                    al.SourcePause(audio_source);
+                }
+            }
+            self.restore_guest_al_context();
+        }
+    }
+
+    fn av_video_seek(&mut self, player_obj: u64, target: std::time::Duration) {
+        let current = self
+            .av_video_playback_time(player_obj)
+            .unwrap_or(std::time::Duration::ZERO);
+        let Some((audio_source, was_playing)) =
+            self.av_video_players.get_mut(&player_obj).map(|player| {
+                let was_playing = player.clock_started.is_some();
+                if let Some(decoder) = player.decoder.as_mut() {
+                    if target < current || player.ended {
+                        let _ = decoder.rewind();
+                    }
+                    let mut latest = None;
+                    while let Some(ft) = decoder.next_frame_time() {
+                        if ft > target {
+                            break;
+                        }
+                        if let Some(Some(frame)) = decoder.decode_next_frame() {
+                            latest = Some(frame);
+                        }
+                    }
+                    if let Some(frame) = latest {
+                        self.av_video_frame_gen = self.av_video_frame_gen.wrapping_add(1).max(1);
+                        player.current_frame = Some(frame);
+                        player.frame_generation = self.av_video_frame_gen;
+                    }
+                }
+                player.clock_base = target;
+                player.ended = false;
+                if was_playing {
+                    player.clock_started = Some(std::time::Instant::now());
+                }
+                (player.audio_source, was_playing)
+            })
+        else {
+            return;
+        };
+        if audio_source != 0 {
+            if let Some(output) = self.arm64_audio_output.as_mut() {
+                let al = output.context.make_current(&mut output.manager);
+                unsafe {
+                    al.Sourcef(audio_source, AL_SEC_OFFSET, target.as_secs_f32());
+                    if was_playing {
+                        al.SourcePlay(audio_source);
+                    }
+                }
+            }
+            self.restore_guest_al_context();
+        }
+    }
+
+    fn av_video_set_volume(&mut self, player_obj: u64, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        let Some(audio_source) = self.av_video_players.get_mut(&player_obj).map(|player| {
+            player.volume = clamped;
+            player.audio_source
+        }) else {
+            return;
+        };
+        if audio_source != 0 {
+            if let Some(output) = self.arm64_audio_output.as_mut() {
+                let al = output.context.make_current(&mut output.manager);
+                unsafe {
+                    al.Sourcef(audio_source, AL_GAIN, clamped);
+                }
+            }
+            self.restore_guest_al_context();
+        }
+    }
+
+    fn pump_av_players(&mut self) -> Result<(), String> {
+        if self.av_video_players.is_empty() {
+            return Ok(());
+        }
+        let active_players: Vec<u64> = self
+            .av_video_players
+            .iter()
+            .filter(|(_, p)| p.clock_started.is_some() && !p.ended && p.decoder.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        let mut finished: Vec<(u64, u64)> = Vec::new();
+        for player_obj in active_players {
+            let Some(time) = self.av_video_playback_time(player_obj) else {
+                continue;
+            };
+            let (video_finished, duration, audio_source, item) = {
+                let Some(player) = self.av_video_players.get_mut(&player_obj) else {
+                    continue;
+                };
+                let Some(decoder) = player.decoder.as_mut() else {
+                    continue;
+                };
+                let mut latest = None;
+                let mut video_finished = false;
+                loop {
+                    match decoder.next_frame_time() {
+                        None => {
+                            video_finished = true;
+                            break;
+                        }
+                        Some(frame_time) if frame_time <= time => {
+                            if let Some(Some(frame)) = decoder.decode_next_frame() {
+                                latest = Some(frame);
+                            }
+                        }
+                        Some(_) => break,
+                    }
+                }
+                if let Some(frame) = latest {
+                    self.av_video_frame_gen = self.av_video_frame_gen.wrapping_add(1).max(1);
+                    player.current_frame = Some(frame);
+                    player.frame_generation = self.av_video_frame_gen;
+                }
+                (
+                    video_finished,
+                    decoder.duration(),
+                    player.audio_source,
+                    player.item,
+                )
+            };
+            if video_finished {
+                let audio_still_playing = if audio_source != 0 {
+                    let mut state: i32 = 0;
+                    if let Some(output) = self.arm64_audio_output.as_mut() {
+                        let al = output.context.make_current(&mut output.manager);
+                        unsafe {
+                            al.GetSourcei(audio_source, AL_SOURCE_STATE, &mut state);
+                        }
+                    }
+                    self.restore_guest_al_context();
+                    state == AL_PLAYING
+                } else {
+                    false
+                };
+                if !audio_still_playing && time >= duration {
+                    if let Some(player) = self.av_video_players.get_mut(&player_obj) {
+                        player.ended = true;
+                        player.rate = 0.0;
+                        player.clock_started = None;
+                        player.clock_base = duration;
+                    }
+                    finished.push((player_obj, item));
+                }
+            }
+        }
+        for (player_obj, item) in finished {
+            log!("[AVPlayer] playback finished player={player_obj:#x} item={item:#x}");
+            let _ = self.post_notification("AVPlayerItemDidPlayToEndTimeNotification", item);
+        }
+        Ok(())
+    }
+
+    /// Returns the topmost visible `AVPlayerLayer` frame (`pixels`, `width`,
+    /// `height`, `generation`) when an ARM64 `AVPlayer` movie is actively
+    /// displayed.
+    pub fn active_video_frame(&self) -> Option<(&[u8], u32, u32, u64)> {
+        for &layer_id in self.av_player_layer_order.iter().rev() {
+            let Some(layer) = self.av_player_layers.get(&layer_id) else {
+                continue;
+            };
+            if layer.player == 0 {
+                continue;
+            }
+            if layer.view != 0 {
+                if self.objc.is_view_hidden(layer.view) || self.objc.view_alpha(layer.view) <= 0.0 {
+                    continue;
+                }
+            }
+            let Some(player) = self.av_video_players.get(&layer.player) else {
+                continue;
+            };
+            if player.decoder.is_none() {
+                continue;
+            }
+            if let Some(frame) = &player.current_frame {
+                return Some((
+                    frame.pixels.as_slice(),
+                    frame.width,
+                    frame.height,
+                    player.frame_generation,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Blits the topmost visible `AVPlayerLayer` frame directly onto the
+    /// native GLES window without copying pixels, returning its frame
+    /// generation if one was active.
+    pub fn blit_active_video_to_window(
+        &mut self,
+        drawable: (i32, i32),
+        viewport: (i32, i32, i32, i32),
+    ) -> Option<u64> {
+        for &layer_id in self.av_player_layer_order.iter().rev() {
+            let Some(layer) = self.av_player_layers.get(&layer_id) else {
+                continue;
+            };
+            if layer.player == 0 {
+                continue;
+            }
+            if layer.view != 0
+                && (self.objc.is_view_hidden(layer.view) || self.objc.view_alpha(layer.view) <= 0.0)
+            {
+                continue;
+            }
+            let Some(player) = self.av_video_players.get(&layer.player) else {
+                continue;
+            };
+            if player.decoder.is_none() {
+                continue;
+            }
+            if let Some(frame) = &player.current_frame {
+                let generation = player.frame_generation;
+                self.gles.blit_video_to_window(
+                    drawable,
+                    viewport,
+                    frame.pixels.as_slice(),
+                    frame.width,
+                    frame.height,
+                    generation,
+                );
+                return Some(generation);
+            }
+        }
+        None
+    }
+
+    fn dispatch_av_video_foundation(
+        &mut self,
+        receiver: u64,
+        receiver_is_class: bool,
+        receiver_class: &str,
+        selector: &str,
+        args: &[u64],
+    ) -> Result<Option<u64>, String> {
+        match receiver_class {
+            "AVPlayer" => {
+                if receiver_is_class {
+                    match selector {
+                        "playerWithURL:" => {
+                            let cls = self
+                                .objc
+                                .class_address("AVPlayer")
+                                .ok_or("AVPlayer class missing")?;
+                            let inst = self.objc.alloc_for_class(&mut self.mem, cls)?;
+                            let url_obj = args.first().copied().unwrap_or(0);
+                            let Some(raw) = self.objc.url_string(url_obj) else {
+                                return Ok(Some(0));
+                            };
+                            let path = Self::file_url_to_local_path(&raw);
+                            return Ok(Some(self.init_av_video_player(inst, path, None)?));
+                        }
+                        "playerWithPlayerItem:" => {
+                            let cls = self
+                                .objc
+                                .class_address("AVPlayer")
+                                .ok_or("AVPlayer class missing")?;
+                            let inst = self.objc.alloc_for_class(&mut self.mem, cls)?;
+                            let item = args.first().copied().unwrap_or(0);
+                            let Some((_, path)) = self.av_player_items.get(&item).cloned() else {
+                                return Ok(Some(inst));
+                            };
+                            return Ok(Some(self.init_av_video_player(inst, path, Some(item))?));
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                match selector {
+                    "initWithURL:" => {
+                        let url_obj = args.first().copied().unwrap_or(0);
+                        let Some(raw) = self.objc.url_string(url_obj) else {
+                            log!("[AVPlayer] initWithURL: missing URL for {url_obj:#x}");
+                            return Ok(Some(0));
+                        };
+                        let path = Self::file_url_to_local_path(&raw);
+                        Ok(Some(self.init_av_video_player(receiver, path, None)?))
+                    }
+                    "initWithPlayerItem:" => {
+                        let item = args.first().copied().unwrap_or(0);
+                        let Some((_, path)) = self.av_player_items.get(&item).cloned() else {
+                            return Ok(Some(receiver));
+                        };
+                        Ok(Some(self.init_av_video_player(
+                            receiver,
+                            path,
+                            Some(item),
+                        )?))
+                    }
+                    "currentItem" => Ok(Some(
+                        self.av_video_players.get(&receiver).map_or(0, |p| p.item),
+                    )),
+                    "play" => {
+                        self.av_video_play(receiver);
+                        Ok(Some(0))
+                    }
+                    "pause" => {
+                        self.av_video_pause(receiver);
+                        Ok(Some(0))
+                    }
+                    "rate" => {
+                        let rate = self
+                            .av_video_players
+                            .get(&receiver)
+                            .map_or(0.0f32, |p| p.rate);
+                        self.cpu.set_vector_reg(0, [rate.to_bits() as u64, 0]);
+                        Ok(Some(0))
+                    }
+                    "setRate:" => {
+                        let rate = f32::from_bits(self.guest_call_vectors[0][0] as u32);
+                        if rate > 0.0 {
+                            self.av_video_play(receiver);
+                        } else {
+                            self.av_video_pause(receiver);
+                        }
+                        Ok(Some(0))
+                    }
+                    "volume" => {
+                        let volume = self
+                            .av_video_players
+                            .get(&receiver)
+                            .map_or(1.0f32, |p| p.volume);
+                        self.cpu.set_vector_reg(0, [volume.to_bits() as u64, 0]);
+                        Ok(Some(0))
+                    }
+                    "setVolume:" => {
+                        let volume = f32::from_bits(self.guest_call_vectors[0][0] as u32);
+                        self.av_video_set_volume(receiver, volume);
+                        Ok(Some(0))
+                    }
+                    "status" => Ok(Some(1)), // AVPlayerStatusReadyToPlay
+                    "currentTime" => {
+                        let secs = self
+                            .av_video_playback_time(receiver)
+                            .map_or(0.0, |d| d.as_secs_f64());
+                        let sret = self.cpu.reg(8);
+                        self.write_cm_time(sret, secs);
+                        Ok(Some(0))
+                    }
+                    "seekToTime:"
+                    | "seekToTime:toleranceBefore:toleranceAfter:"
+                    | "seekToTime:completionHandler:"
+                    | "seekToTime:toleranceBefore:toleranceAfter:completionHandler:" => {
+                        let time_ptr = args.first().copied().unwrap_or(0);
+                        if let Some(target) = self.read_cm_time(time_ptr) {
+                            self.av_video_seek(receiver, target);
+                        }
+                        let completion = match selector {
+                            "seekToTime:completionHandler:" => args.get(1).copied().unwrap_or(0),
+                            "seekToTime:toleranceBefore:toleranceAfter:completionHandler:" => {
+                                args.get(3).copied().unwrap_or(0)
+                            }
+                            _ => 0,
+                        };
+                        if completion != 0 {
+                            let _ = self.invoke_block_with_args(completion, &[1]);
+                        }
+                        Ok(Some(0))
+                    }
+                    "replaceCurrentItemWithPlayerItem:" => {
+                        let new_item = args.first().copied().unwrap_or(0);
+                        if let Some(old) = self.av_video_players.remove(&receiver) {
+                            self.release_av_video_audio_handles(old.audio_source, old.audio_buffer);
+                        }
+                        if new_item != 0 {
+                            if let Some((_, path)) = self.av_player_items.get(&new_item).cloned() {
+                                let _ =
+                                    self.init_av_video_player(receiver, path, Some(new_item))?;
+                            }
+                        }
+                        Ok(Some(0))
+                    }
+                    "dealloc" => {
+                        if let Some(old) = self.av_video_players.remove(&receiver) {
+                            self.release_av_video_audio_handles(old.audio_source, old.audio_buffer);
+                        }
+                        Ok(Some(0))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            "AVPlayerItem" => {
+                if receiver_is_class {
+                    if selector == "playerItemWithURL:" {
+                        let cls = self
+                            .objc
+                            .class_address("AVPlayerItem")
+                            .ok_or("AVPlayerItem class missing")?;
+                        let inst = self.objc.alloc_for_class(&mut self.mem, cls)?;
+                        let url_obj = args.first().copied().unwrap_or(0);
+                        if let Some(raw) = self.objc.url_string(url_obj) {
+                            self.av_player_items
+                                .insert(inst, (0, Self::file_url_to_local_path(&raw)));
+                        }
+                        return Ok(Some(inst));
+                    }
+                    return Ok(None);
+                }
+                match selector {
+                    "initWithURL:" => {
+                        let url_obj = args.first().copied().unwrap_or(0);
+                        if let Some(raw) = self.objc.url_string(url_obj) {
+                            self.av_player_items
+                                .insert(receiver, (0, Self::file_url_to_local_path(&raw)));
+                        }
+                        Ok(Some(receiver))
+                    }
+                    "asset" => {
+                        let player_id = self.av_player_items.get(&receiver).map_or(0, |&(p, _)| p);
+                        Ok(Some(
+                            self.av_video_players.get(&player_id).map_or(0, |p| p.asset),
+                        ))
+                    }
+                    "status" => Ok(Some(1)), // AVPlayerItemStatusReadyToPlay
+                    "duration" => {
+                        let player_id = self.av_player_items.get(&receiver).map_or(0, |&(p, _)| p);
+                        let secs = self
+                            .av_video_players
+                            .get(&player_id)
+                            .and_then(|p| p.decoder.as_ref())
+                            .map_or(0.0, |d| d.duration().as_secs_f64());
+                        let sret = self.cpu.reg(8);
+                        self.write_cm_time(sret, secs);
+                        Ok(Some(0))
+                    }
+                    "currentTime" => {
+                        let player_id = self.av_player_items.get(&receiver).map_or(0, |&(p, _)| p);
+                        let secs = if player_id != 0 {
+                            self.av_video_playback_time(player_id)
+                                .map_or(0.0, |d| d.as_secs_f64())
+                        } else {
+                            0.0
+                        };
+                        let sret = self.cpu.reg(8);
+                        self.write_cm_time(sret, secs);
+                        Ok(Some(0))
+                    }
+                    "setAudioMix:" => {
+                        let mix = args.first().copied().unwrap_or(0);
+                        if let Some(&vol) = self.av_audio_mixes.get(&mix) {
+                            if let Some(&(player_id, _)) = self.av_player_items.get(&receiver) {
+                                if player_id != 0 {
+                                    self.av_video_set_volume(player_id, vol);
+                                }
+                            }
+                        }
+                        Ok(Some(0))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            "AVAsset" => {
+                if !receiver_is_class && selector == "tracksWithMediaType:" {
+                    let tracks = self
+                        .av_assets
+                        .get(&receiver)
+                        .copied()
+                        .map_or_else(Vec::new, |t| vec![t]);
+                    return Ok(Some(self.objc.alloc_array_from(&mut self.mem, tracks)?));
+                }
+                Ok(None)
+            }
+            "AVAssetTrack" => {
+                if !receiver_is_class && selector == "trackID" {
+                    return Ok(Some(1));
+                }
+                Ok(None)
+            }
+            "AVMutableAudioMixInputParameters" => {
+                if receiver_is_class && selector == "audioMixInputParameters" {
+                    let cls = self
+                        .objc
+                        .class_address("AVMutableAudioMixInputParameters")
+                        .ok_or("AVMutableAudioMixInputParameters class missing")?;
+                    let inst = self.objc.alloc_for_class(&mut self.mem, cls)?;
+                    self.av_audio_mix_params.insert(inst, 1.0);
+                    return Ok(Some(inst));
+                }
+                if !receiver_is_class {
+                    match selector {
+                        "setVolume:atTime:" => {
+                            let vol = f32::from_bits(self.guest_call_vectors[0][0] as u32);
+                            self.av_audio_mix_params
+                                .insert(receiver, vol.clamp(0.0, 1.0));
+                            return Ok(Some(0));
+                        }
+                        "setTrackID:" => return Ok(Some(0)),
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
+            "AVMutableAudioMix" => {
+                if receiver_is_class && selector == "audioMix" {
+                    let cls = self
+                        .objc
+                        .class_address("AVMutableAudioMix")
+                        .ok_or("AVMutableAudioMix class missing")?;
+                    let inst = self.objc.alloc_for_class(&mut self.mem, cls)?;
+                    self.av_audio_mixes.insert(inst, 1.0);
+                    return Ok(Some(inst));
+                }
+                if !receiver_is_class && selector == "setInputParameters:" {
+                    let array_obj = args.first().copied().unwrap_or(0);
+                    if let Some(first) = self
+                        .objc
+                        .array_objects(array_obj)
+                        .and_then(|v| v.first().copied())
+                    {
+                        if let Some(&vol) = self.av_audio_mix_params.get(&first) {
+                            self.av_audio_mixes.insert(receiver, vol);
+                        }
+                    }
+                    return Ok(Some(0));
+                }
+                Ok(None)
+            }
+            "AVPlayerLayer" => {
+                if receiver_is_class && selector == "playerLayerWithPlayer:" {
+                    let cls = self
+                        .objc
+                        .class_address("AVPlayerLayer")
+                        .ok_or("AVPlayerLayer class missing")?;
+                    let inst = self.objc.alloc_for_class(&mut self.mem, cls)?;
+                    let player = args.first().copied().unwrap_or(0);
+                    self.av_player_layers.insert(
+                        inst,
+                        AvPlayerLayerState {
+                            view: 0,
+                            player,
+                            video_gravity: 0,
+                        },
+                    );
+                    if !self.av_player_layer_order.contains(&inst) {
+                        self.av_player_layer_order.push(inst);
+                    }
+                    return Ok(Some(inst));
+                }
+                if !receiver_is_class {
+                    match selector {
+                        "setPlayer:" => {
+                            let player = args.first().copied().unwrap_or(0);
+                            let entry = self.av_player_layers.entry(receiver).or_insert(
+                                AvPlayerLayerState {
+                                    view: 0,
+                                    player: 0,
+                                    video_gravity: 0,
+                                },
+                            );
+                            entry.player = player;
+                            if !self.av_player_layer_order.contains(&receiver) {
+                                self.av_player_layer_order.push(receiver);
+                            }
+                            return Ok(Some(0));
+                        }
+                        "player" => {
+                            return Ok(Some(
+                                self.av_player_layers.get(&receiver).map_or(0, |l| l.player),
+                            ));
+                        }
+                        "setVideoGravity:" => {
+                            let gravity = args.first().copied().unwrap_or(0);
+                            if let Some(entry) = self.av_player_layers.get_mut(&receiver) {
+                                entry.video_gravity = gravity;
+                            }
+                            return Ok(Some(0));
+                        }
+                        "videoGravity" => {
+                            return Ok(Some(
+                                self.av_player_layers
+                                    .get(&receiver)
+                                    .map_or(0, |l| l.video_gravity),
+                            ));
+                        }
+                        "isReadyForDisplay" => {
+                            let ready = self
+                                .av_player_layers
+                                .get(&receiver)
+                                .and_then(|l| self.av_video_players.get(&l.player))
+                                .is_some_and(|p| p.decoder.is_some());
+                            return Ok(Some(u64::from(ready)));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
     }
 
     fn dispatch_av_audio_player(
@@ -5979,6 +6916,7 @@ impl Arm64Session {
         self.fire_due_cf_timers()?;
         self.arm64_audio_pump()?;
         self.pump_audio_queues()?;
+        self.pump_av_players()?;
         let links = self.objc.active_display_links();
         let link_started = prof.then(std::time::Instant::now);
         for (link, target, selector) in links {
@@ -11158,27 +12096,25 @@ impl Arm64Session {
         }
         if self.deep_foundation && receiver_class.as_deref() == Some("NSFileManager") {
             match selector_name.as_str() {
-                // NSDocumentDirectory only; any other directory is reported as
-                // "no URLs", which is what the real API answers for a
-                // directory the app does not have.
                 "URLsForDirectory:inDomains:" => {
                     let directory = args.first().copied().unwrap_or(0);
-                    if directory != 9 {
+                    let Some(dir_path) =
+                        Self::resolve_search_path_dir(&self.sandbox_root, directory)
+                    else {
                         return self.objc.alloc_array_from(&mut self.mem, Vec::new());
-                    }
-                    let documents = Self::arm64_documents_dir();
-                    let url = self.objc.alloc_file_url(&mut self.mem, &documents)?;
+                    };
+                    let dir_str = dir_path.to_string_lossy().into_owned();
+                    let url = self.objc.alloc_file_url(&mut self.mem, &dir_str)?;
                     return self.objc.alloc_array_from(&mut self.mem, vec![url]);
                 }
-                // Deleting is confined to the guest's documents directory so a
+                // Deleting is confined to the guest's sandbox directory so a
                 // guest cannot remove anything else on the host.
                 "removeItemAtPath:error:" => {
                     let path = self
                         .objc
                         .read_string_object(&self.mem, args.first().copied().unwrap_or(0))?
                         .unwrap_or_default();
-                    let documents = Self::arm64_documents_dir();
-                    let root = std::fs::canonicalize(&documents).ok();
+                    let root = std::fs::canonicalize(&self.sandbox_root).ok();
                     let target = std::fs::canonicalize(&path).ok();
                     let inside = match (&root, &target) {
                         (Some(root), Some(target)) => target.starts_with(root),
@@ -11352,6 +12288,75 @@ impl Arm64Session {
         {
             if let Some(result) = self.dispatch_av_audio_player(receiver, &selector_name, &args)? {
                 return Ok(result);
+            }
+        }
+        if let Some(class_name) = receiver_class.as_deref() {
+            if matches!(
+                class_name,
+                "AVPlayer"
+                    | "AVPlayerItem"
+                    | "AVPlayerLayer"
+                    | "AVAsset"
+                    | "AVAssetTrack"
+                    | "AVMutableAudioMix"
+                    | "AVMutableAudioMixInputParameters"
+            ) {
+                let is_cls = self.objc.is_class_address(receiver);
+                if let Some(result) = self.dispatch_av_video_foundation(
+                    receiver,
+                    is_cls,
+                    class_name,
+                    &selector_name,
+                    &args,
+                )? {
+                    return Ok(result);
+                }
+            }
+            if !self.objc.is_class_address(receiver)
+                && self.objc.class_inherits(class_name, "UIView")
+            {
+                match selector_name.as_str() {
+                    "setAlpha:" => {
+                        let alpha = f64::from_bits(self.guest_call_vectors[0][0]);
+                        if alpha.is_finite() {
+                            self.objc.set_view_alpha(receiver, alpha.clamp(0.0, 1.0));
+                        }
+                        return Ok(0);
+                    }
+                    "alpha" => {
+                        let alpha = self.objc.view_alpha(receiver);
+                        self.cpu.set_vector_reg(0, [alpha.to_bits(), 0]);
+                        return Ok(0);
+                    }
+                    "layer" => {
+                        if let Some(layer) = self.objc.layer_for_view(receiver) {
+                            return Ok(layer);
+                        }
+                        if let Some(cls_addr) = self.objc.class_address(class_name) {
+                            let sel = self.objc.intern_selector(&mut self.mem, "layerClass")?;
+                            let layer_cls = self.send(cls_addr, sel, &[])?;
+                            if layer_cls != 0
+                                && self.objc.class_name_at(layer_cls) == Some("AVPlayerLayer")
+                            {
+                                let layer = self.objc.alloc_for_class(&mut self.mem, layer_cls)?;
+                                self.objc.set_layer_for_view(receiver, layer);
+                                self.av_player_layers.insert(
+                                    layer,
+                                    AvPlayerLayerState {
+                                        view: receiver,
+                                        player: 0,
+                                        video_gravity: 0,
+                                    },
+                                );
+                                if !self.av_player_layer_order.contains(&layer) {
+                                    self.av_player_layer_order.push(layer);
+                                }
+                                return Ok(layer);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if selector_name == "presentViewController:animated:completion:"
@@ -12521,23 +13526,32 @@ impl Arm64Session {
                 ));
             }
             "_NSSearchPathForDirectoriesInDomains" => {
-                let documents = Self::arm64_documents_dir();
-                let path = self.objc.alloc_string(&mut self.mem, &documents)?;
-                let array = self.objc.alloc_array_from(&mut self.mem, vec![path])?;
-                self.cpu.set_reg(0, array);
+                let directory = self.cpu.reg(0);
+                let domain_mask = self.cpu.reg(1);
+                // NSUserDomainMask == 1; return empty when user domain is not requested.
+                if domain_mask != 0 && (domain_mask & 1) == 0 {
+                    let array = self.objc.alloc_array_from(&mut self.mem, Vec::new())?;
+                    self.cpu.set_reg(0, array);
+                } else {
+                    let dir_path = Self::resolve_search_path_dir(&self.sandbox_root, directory)
+                        .unwrap_or_else(|| {
+                            let fallback = self.sandbox_root.join("Documents");
+                            let _ = std::fs::create_dir_all(&fallback);
+                            fallback
+                        });
+                    let dir_str = dir_path.to_string_lossy().into_owned();
+                    let path = self.objc.alloc_string(&mut self.mem, &dir_str)?;
+                    let array = self.objc.alloc_array_from(&mut self.mem, vec![path])?;
+                    self.cpu.set_reg(0, array);
+                }
             }
             "_NSHomeDirectory" => {
-                let home = Self::arm64_documents_dir();
-                let _ = std::fs::create_dir_all(std::path::Path::new(&home).join("Documents"));
-                let _ = std::fs::create_dir_all(
-                    std::path::Path::new(&home).join("Library").join("Caches"),
-                );
-                let _ = std::fs::create_dir_all(std::path::Path::new(&home).join("tmp"));
+                let home = self.sandbox_home_dir();
                 let path = self.objc.alloc_string(&mut self.mem, &home)?;
                 self.cpu.set_reg(0, path);
             }
             "_NSTemporaryDirectory" => {
-                let tmp = std::path::Path::new(&Self::arm64_documents_dir()).join("tmp");
+                let tmp = self.sandbox_root.join("tmp");
                 let _ = std::fs::create_dir_all(&tmp);
                 let tmp_str = format!("{}/", tmp.to_string_lossy());
                 let path = self.objc.alloc_string(&mut self.mem, &tmp_str)?;
@@ -15573,6 +16587,12 @@ impl Arm64Session {
                         self.cpu.set_reg(0, u64::MAX);
                     }
                 }
+            }
+            "_setxattr" => {
+                // Extended attributes like `com.apple.MobileBackup` are not
+                // supported on Android/FUSE; report success as a no-op so
+                // save-data exclusion helpers succeed.
+                self.cpu.set_reg(0, 0);
             }
             "_removexattr" => {
                 let path_ptr = self.cpu.reg(0);
@@ -18997,6 +20017,79 @@ impl Arm64Session {
                 } else {
                     self.cpu.set_reg(0, 0);
                 }
+            }
+            "_CCCrypt" => {
+                // CCCryptorStatus CCCrypt(
+                //   CCOperation op [x0], CCAlgorithm alg [x1], CCOptions options [x2],
+                //   const void *key [x3], size_t keyLength [x4], const void *iv [x5],
+                //   const void *dataIn [x6], size_t dataInLength [x7],
+                //   void *dataOut [sp+0], size_t dataOutAvailable [sp+8],
+                //   size_t *dataOutMoved [sp+16]);
+                use crate::libc::crypto::{
+                    cccrypt_one_shot, kCCBufferTooSmall, kCCParamError, kCCSuccess,
+                };
+                const MAX_CCCRYPT_LEN: usize = 64 * 1024 * 1024;
+                let op = self.cpu.reg(0) as u32;
+                let alg = self.cpu.reg(1) as u32;
+                let options = self.cpu.reg(2) as u32;
+                let key_ptr = self.cpu.reg(3);
+                let key_len = self.cpu.reg(4) as usize;
+                let iv_ptr = self.cpu.reg(5);
+                let data_in_ptr = self.cpu.reg(6);
+                let data_in_len = self.cpu.reg(7) as usize;
+                let sp = self.cpu.sp();
+                let data_out_ptr = read_u64(&self.mem, sp).unwrap_or(0);
+                let data_out_avail = read_u64(&self.mem, sp.wrapping_add(8)).unwrap_or(0) as usize;
+                let data_out_moved_ptr = read_u64(&self.mem, sp.wrapping_add(16)).unwrap_or(0);
+
+                let status = if key_ptr == 0
+                    || key_len == 0
+                    || key_len > 512
+                    || data_in_len > MAX_CCCRYPT_LEN
+                    || (data_in_len != 0 && data_in_ptr == 0)
+                {
+                    kCCParamError
+                } else {
+                    let key = self.mem.read_bytes(key_ptr, key_len);
+                    let iv = if iv_ptr != 0 {
+                        self.mem.read_bytes(iv_ptr, 16)
+                    } else {
+                        Some(Vec::new())
+                    };
+                    let input = if data_in_len != 0 {
+                        self.mem.read_bytes(data_in_ptr, data_in_len)
+                    } else {
+                        Some(Vec::new())
+                    };
+                    match (key, iv, input) {
+                        (Some(key), Some(iv), Some(input)) => {
+                            let iv_opt = (iv_ptr != 0).then_some(iv.as_slice());
+                            match cccrypt_one_shot(op, alg, options, &key, iv_opt, &input) {
+                                Ok(output) => {
+                                    if data_out_moved_ptr != 0 {
+                                        let _ = self
+                                            .mem
+                                            .write_u64(data_out_moved_ptr, output.len() as u64);
+                                    }
+                                    if output.len() > data_out_avail {
+                                        kCCBufferTooSmall
+                                    } else if output.is_empty() {
+                                        kCCSuccess
+                                    } else if data_out_ptr == 0
+                                        || self.mem.write_bytes(data_out_ptr, &output).is_none()
+                                    {
+                                        kCCParamError
+                                    } else {
+                                        kCCSuccess
+                                    }
+                                }
+                                Err(err) => err,
+                            }
+                        }
+                        _ => kCCParamError,
+                    }
+                };
+                self.cpu.set_reg(0, status as i64 as u64);
             }
             "___exp10f" | "_exp2f" => {
                 let value = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
@@ -24570,23 +25663,6 @@ mod game_tests {
         std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "1");
         let bundle = std::env::var("POMEHLE_ARM64_APP_BUNDLE")
             .expect("set POMEHLE_ARM64_APP_BUNDLE to Fieldrunners.app");
-        let documents = "/tmp/pomehle-arm64-strict-docs";
-        // Tests normally wipe and recreate their own isolated save. When the
-        // harness supplies POMEHLE_ARM64_TEST_DOCUMENTS, use that directory
-        // as-is so deep-on/deep-off runs can compare two copies of the same
-        // clean baseline without sharing state.
-        let documents = match std::env::var("POMEHLE_ARM64_TEST_DOCUMENTS") {
-            Ok(path) if !path.is_empty() => {
-                std::fs::create_dir_all(&path).unwrap();
-                path
-            }
-            _ => {
-                let _ = std::fs::remove_dir_all(documents);
-                std::fs::create_dir_all(documents).unwrap();
-                documents.to_string()
-            }
-        };
-        std::env::set_var("POMEHLE_ARM64_DOCUMENTS", &documents);
         let mut session = Arm64Session::boot_app(std::path::Path::new(&bundle)).expect("boot game");
         session.run_main().expect("run main");
         advance(&mut session, 12.0);
@@ -24653,10 +25729,6 @@ mod game_tests {
         std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "1");
         let bundle = std::env::var("POMEHLE_ARM64_APP_BUNDLE")
             .expect("set POMEHLE_ARM64_APP_BUNDLE to Fieldrunners.app");
-        let documents = "/tmp/pomehle-arm64-visible-map-docs";
-        let _ = std::fs::remove_dir_all(documents);
-        std::fs::create_dir_all(documents).unwrap();
-        std::env::set_var("POMEHLE_ARM64_DOCUMENTS", documents);
         let mut session = Arm64Session::boot_app(std::path::Path::new(&bundle)).expect("boot game");
         session.run_main().expect("run main");
         advance(&mut session, 12.0);
@@ -24725,10 +25797,6 @@ mod game_tests {
         std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "1");
         let bundle = std::env::var("POMEHLE_ARM64_APP_BUNDLE")
             .expect("set POMEHLE_ARM64_APP_BUNDLE to Fieldrunners.app");
-        let documents = "/tmp/pomehle-arm64-text-probe-docs";
-        let _ = std::fs::remove_dir_all(documents);
-        std::fs::create_dir_all(documents).unwrap();
-        std::env::set_var("POMEHLE_ARM64_DOCUMENTS", documents);
         let mut session = Arm64Session::boot_app(std::path::Path::new(&bundle)).expect("boot game");
         session.run_main().expect("run main");
         advance(&mut session, 12.0);
@@ -24759,10 +25827,6 @@ mod game_tests {
         std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "1");
         let bundle = std::env::var("POMEHLE_ARM64_APP_BUNDLE")
             .expect("set POMEHLE_ARM64_APP_BUNDLE to Fieldrunners.app");
-        let documents = "/tmp/pomehle-arm64-tower-probe-docs";
-        let _ = std::fs::remove_dir_all(documents);
-        std::fs::create_dir_all(documents).unwrap();
-        std::env::set_var("POMEHLE_ARM64_DOCUMENTS", documents);
         let mut session = Arm64Session::boot_app(std::path::Path::new(&bundle)).expect("boot game");
         session.run_main().expect("run main");
         advance(&mut session, 12.0);
@@ -25041,10 +26105,6 @@ mod game_tests {
         std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "1");
         let bundle = std::env::var("POMEHLE_ARM64_APP_BUNDLE")
             .expect("set POMEHLE_ARM64_APP_BUNDLE to Fieldrunners.app");
-        let documents = "/tmp/pomehle-arm64-tower-watch-docs";
-        let _ = std::fs::remove_dir_all(documents);
-        std::fs::create_dir_all(documents).unwrap();
-        std::env::set_var("POMEHLE_ARM64_DOCUMENTS", documents);
         let bundle_path = std::path::Path::new(&bundle);
         let (_, screen_size, interface_orientation) =
             crate::arm64_window::bundle_orientation(bundle_path);
@@ -25260,22 +26320,10 @@ mod game_tests {
     /// bundle's own orientation, PLAY, the map, START and the game's own
     /// "first touch unpauses" step. Returns the session plus the guest objects
     /// the tower assertions read.
-    fn boot_to_first_game(documents: &str) -> (Arm64Session, u64, u64, u64) {
+    fn boot_to_first_game() -> (Arm64Session, u64, u64, u64) {
         std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "1");
         let bundle = std::env::var("POMEHLE_ARM64_APP_BUNDLE")
             .expect("set POMEHLE_ARM64_APP_BUNDLE to Fieldrunners.app");
-        let documents = match std::env::var("POMEHLE_ARM64_TEST_DOCUMENTS") {
-            Ok(path) if !path.is_empty() => {
-                std::fs::create_dir_all(&path).unwrap();
-                path
-            }
-            _ => {
-                let _ = std::fs::remove_dir_all(documents);
-                std::fs::create_dir_all(documents).unwrap();
-                documents.to_string()
-            }
-        };
-        std::env::set_var("POMEHLE_ARM64_DOCUMENTS", &documents);
         let bundle_path = std::path::Path::new(&bundle);
         let (_, screen_size, interface_orientation) =
             crate::arm64_window::bundle_orientation(bundle_path);
@@ -25416,8 +26464,7 @@ mod game_tests {
     #[ignore = "requires POMEHLE_ARM64_APP_BUNDLE and a macOS build"]
     fn arm64_fieldrunners_countdown_probe() {
         std::env::set_var("POMEHLE_ARM64_COUNTDOWN_TRACE", "1");
-        let (mut session, _hud, map, _player) =
-            boot_to_first_game("/tmp/pomehle-arm64-countdown-docs");
+        let (mut session, _hud, map, _player) = boot_to_first_game();
         let enemy_list = guest_int(&mut session, map, "_enemyList");
         for step in 0..150 {
             let base = session.timer_now();
@@ -25454,7 +26501,7 @@ mod game_tests {
     #[ignore = "requires POMEHLE_ARM64_APP_BUNDLE and a macOS build"]
     fn arm64_fieldrunners_xml_trace_probe() {
         std::env::set_var("POMEHLE_ARM64_XML_TRACE", "1");
-        let (mut session, _hud, map, _player) = boot_to_first_game("/tmp/pomehle-arm64-xml-docs");
+        let (mut session, _hud, map, _player) = boot_to_first_game();
         let enemy_list = guest_int(&mut session, map, "_enemyList");
         println!(
             "[xml-probe] enemies after boot: {}",
@@ -25472,10 +26519,6 @@ mod game_tests {
         std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "1");
         let bundle = std::env::var("POMEHLE_ARM64_APP_BUNDLE")
             .expect("set POMEHLE_ARM64_APP_BUNDLE to Fieldrunners.app");
-        let documents = "/tmp/pomehle-arm64-title-docs";
-        let _ = std::fs::remove_dir_all(documents);
-        std::fs::create_dir_all(documents).unwrap();
-        std::env::set_var("POMEHLE_ARM64_DOCUMENTS", documents);
         let bundle_path = std::path::Path::new(&bundle);
         let (_, screen_size, interface_orientation) =
             crate::arm64_window::bundle_orientation(bundle_path);
@@ -25524,8 +26567,7 @@ mod game_tests {
     #[test]
     #[ignore = "requires POMEHLE_ARM64_APP_BUNDLE and a macOS build"]
     fn arm64_fieldrunners_drop_probe() {
-        let (mut session, hud, map, player) =
-            boot_to_first_game("/tmp/pomehle-arm64-drop-probe-docs");
+        let (mut session, hud, map, player) = boot_to_first_game();
         // Same prelude as the strict placement test, before the first wave.
         let resources_before = guest_int(&mut session, player, "_resources");
         let towers_before = guest_towers(&mut session, map);
@@ -25601,8 +26643,7 @@ mod game_tests {
     #[test]
     #[ignore = "requires POMEHLE_ARM64_APP_BUNDLE and a macOS build"]
     fn arm64_fieldrunners_build_scan_probe() {
-        let (mut session, hud, map, player) =
-            boot_to_first_game("/tmp/pomehle-arm64-build-scan-docs");
+        let (mut session, hud, map, player) = boot_to_first_game();
         let across = guest_int(&mut session, map, "_tilesAcross").max(1);
         let down = guest_int(&mut session, map, "_tilesDown").max(1);
         let bounds = guest_build_bounds(&mut session, map);
@@ -25677,7 +26718,7 @@ mod game_tests {
     #[test]
     #[ignore = "requires POMEHLE_ARM64_APP_BUNDLE and a macOS build"]
     fn arm64_fieldrunners_wave_probe() {
-        let (mut session, _hud, map, _player) = boot_to_first_game("/tmp/pomehle-arm64-wave-docs");
+        let (mut session, _hud, map, _player) = boot_to_first_game();
         let enemy_list = guest_int(&mut session, map, "_enemyList");
         let path_list = guest_int(&mut session, map, "_pathList");
         let projectile_list = read_u64(&session.mem, map + 88).unwrap_or(0);
@@ -25764,8 +26805,7 @@ mod game_tests {
     #[test]
     #[ignore = "requires POMEHLE_ARM64_APP_BUNDLE and a macOS build"]
     fn arm64_fieldrunners_strict_tower_placement() {
-        let (mut session, hud, map, player) =
-            boot_to_first_game("/tmp/pomehle-arm64-tower-placement-docs");
+        let (mut session, hud, map, player) = boot_to_first_game();
         let tower_button = (291.0f64, 288.0f64);
         let resources_before = guest_int(&mut session, player, "_resources");
         let towers_before = guest_towers(&mut session, map);
@@ -25987,8 +27027,7 @@ mod game_tests {
     #[test]
     #[ignore = "requires POMEHLE_ARM64_APP_BUNDLE and a macOS build"]
     fn arm64_fieldrunners_strict_tower_rejection() {
-        let (mut session, hud, map, player) =
-            boot_to_first_game("/tmp/pomehle-arm64-tower-rejection-docs");
+        let (mut session, hud, map, player) = boot_to_first_game();
         let tower_button = (291.0f64, 288.0f64);
         let resources_before = guest_int(&mut session, player, "_resources");
 
@@ -26146,10 +27185,6 @@ mod game_tests {
         std::env::set_var("POMEHLE_ARM64_EXPERIMENTAL", "1");
         let bundle = std::env::var("POMEHLE_ARM64_APP_BUNDLE")
             .expect("set POMEHLE_ARM64_APP_BUNDLE to Fieldrunners.app");
-        let documents = "/tmp/pomehle-arm64-map-selection-docs";
-        let _ = std::fs::remove_dir_all(documents);
-        std::fs::create_dir_all(documents).unwrap();
-        std::env::set_var("POMEHLE_ARM64_DOCUMENTS", documents);
         let mut session = Arm64Session::boot_app(std::path::Path::new(&bundle)).expect("boot game");
         session.run_main().expect("run main");
         println!(
@@ -26325,9 +27360,57 @@ mod game_tests {
             "_CC_SHA256",
             "_CC_SHA384",
             "_CC_SHA512",
+            "_CCCrypt",
+            "_setxattr",
         ] {
             assert!(is_known_arm64_hle_symbol(sym), "{sym} must be registered");
         }
+    }
+
+    #[test]
+    fn commoncrypto_cccrypt_oneshot_roundtrips_aes_cbc_pkcs7() {
+        let key = b"0123456789abcdef";
+        let iv = b"fedcba9876543210";
+        let plain = b"MHP2G ARM64 save payload test!";
+        let ct = crate::libc::crypto::cccrypt_one_shot(0, 0, 1, key, Some(iv), plain).unwrap();
+        assert_eq!(ct.len(), 32);
+        assert_ne!(ct.as_slice(), plain.as_slice());
+        let pt = crate::libc::crypto::cccrypt_one_shot(1, 0, 1, key, Some(iv), &ct).unwrap();
+        assert_eq!(pt.as_slice(), plain.as_slice());
+    }
+
+    #[test]
+    fn arm64_sandbox_root_isolates_per_bundle_id_and_maps_search_paths() {
+        let a = Arm64Session::sandbox_root_for_bundle("jp.co.capcom.mhp2gjp").unwrap();
+        let b = Arm64Session::sandbox_root_for_bundle("com.505games.terraria").unwrap();
+        assert_ne!(a, b);
+        assert!(a.ends_with(std::path::Path::new("PomeHLE_sandbox/jp.co.capcom.mhp2gjp")));
+        assert!(b.ends_with(std::path::Path::new(
+            "PomeHLE_sandbox/com.505games.terraria"
+        )));
+        assert!(Arm64Session::sandbox_root_for_bundle("../escape").is_err());
+        assert!(Arm64Session::sandbox_root_for_bundle("").is_err());
+
+        let root = std::env::temp_dir().join("pomehle_arm64_sandbox_layout_test");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            Arm64Session::resolve_search_path_dir(&root, 9),
+            Some(root.join("Documents"))
+        );
+        assert_eq!(
+            Arm64Session::resolve_search_path_dir(&root, 5),
+            Some(root.join("Library"))
+        );
+        assert_eq!(
+            Arm64Session::resolve_search_path_dir(&root, 13),
+            Some(root.join("Library/Caches"))
+        );
+        assert_eq!(
+            Arm64Session::resolve_search_path_dir(&root, 14),
+            Some(root.join("Library/Application Support"))
+        );
+        assert_eq!(Arm64Session::resolve_search_path_dir(&root, 999), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
