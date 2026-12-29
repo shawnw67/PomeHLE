@@ -20,12 +20,12 @@ extern const char pome_ops_names[];
 
 static void probe_instructions(void) {
     for (unsigned i=0; i<8; ++i) {
-        uint64_t out[128] = {0};
+        uint64_t out[192] = {0};
         uint64_t *end = pome_ops(out, pome_ops_inputs[i][0], pome_ops_inputs[i][1]);
         const char *name = pome_ops_names;
         for (uint64_t *word = out; word < end; ++word) {
             size_t n = strcspn(name, ",");
-            NSCAssert(n && word < out + 128, @"ARM64 probe record overflow");
+            NSCAssert(n && word < out + 192, @"ARM64 probe record overflow");
             printf("TRACE_IOS family=insn case=%.*s_%u value=%llx\n",
                    (int)n, name, i, (unsigned long long)*word);
             name += n;

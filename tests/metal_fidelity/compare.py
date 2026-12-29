@@ -29,7 +29,8 @@ def trace(path, *, ios=False, require_current=False):
 LEGACY_COUNTS = {"arm64": 1458, "abi": 20, "gles": 58}
 PREVIOUS_COUNTS = {"arm64": 1584, "abi": 58, "gles": 187}
 ES2_COUNTS = {"arm64": 1584, "abi": 58, "gles": 302, "insn": 608}
-SAMPLE_COUNTS = {"arm64": 1584, "abi": 58, "gles": 417, "insn": 992}
+ES3_COUNTS = {"arm64": 1584, "abi": 58, "gles": 417, "insn": 992}
+SAMPLE_COUNTS = {"arm64": 1584, "abi": 58, "gles": 429, "insn": 1152}
 
 
 def runtime_trace(path, *, ios=False, require_current=False):
@@ -52,7 +53,7 @@ def runtime_trace(path, *, ios=False, require_current=False):
         rows[family, case] = value
         counts[family] += 1
     observed = {k: v for k, v in counts.items() if v}
-    if observed != SAMPLE_COUNTS and (require_current or observed not in (ES2_COUNTS, PREVIOUS_COUNTS, LEGACY_COUNTS)):
+    if observed != SAMPLE_COUNTS and (require_current or observed not in (ES2_COUNTS, ES3_COUNTS, PREVIOUS_COUNTS, LEGACY_COUNTS)):
         raise ValueError(f"{path}: incomplete runtime observations {counts}")
     return rows
 

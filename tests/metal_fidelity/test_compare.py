@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from compare import (
-    ES2_COUNTS, LEGACY_COUNTS, PASS_CASES, PREVIOUS_COUNTS, SAMPLE_COUNTS,
+    ES3_COUNTS, ES2_COUNTS, LEGACY_COUNTS, PASS_CASES, PREVIOUS_COUNTS, SAMPLE_COUNTS,
     compare_runtime, runtime_trace, trace,
 )
 
@@ -72,7 +72,7 @@ class TestTrace(unittest.TestCase):
         self.assertIn(f"gles 1/{SAMPLE_COUNTS['gles']} mismatches", report.getvalue())
 
     def test_historical_runtime_not_accepted_as_current(self):
-        for counts in (LEGACY_COUNTS, PREVIOUS_COUNTS, ES2_COUNTS):
+        for counts in (LEGACY_COUNTS, PREVIOUS_COUNTS, ES2_COUNTS, ES3_COUNTS):
             with self.subTest(counts=counts):
                 rows = [f"TRACE_IOS family={family} case=case_{i} value=1"
                         for family, count in counts.items() for i in range(count)]
@@ -88,7 +88,7 @@ class TestTrace(unittest.TestCase):
         ref = Path(__file__).with_name("ios-27.3-a20-pro.txt")
         values = runtime_trace(ref, ios=True, require_current=True)
         text = ref.read_text()
-        for group, count in (("context", 9), ("draw", 32), ("transfer", 42), ("layers", 32)):
+        for group, count in (("context", 9), ("draw", 32), ("transfer", 42), ("layers", 32), ("scope", 12)):
             prefix = f"TRACE_IOS family=gles case=es3_{group}_"
             rows = [row for row in text.splitlines() if row.startswith(prefix)]
             self.assertEqual(len(rows), count, group)

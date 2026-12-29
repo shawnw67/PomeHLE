@@ -376,6 +376,46 @@ _pome_ops:
     fmaxnmv s3, v2.4s
     fmov w4, s3
     str x4, [x0], #8  // fmaxnmv
+    cmeq v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // cmeq
+    cmge v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // cmge
+    cmgt v2.4s, v0.4s, v1.4s
+    str d2, [x0], #8  // cmgt
+    cmhi v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // cmhi
+    cmhs v2.4s, v0.4s, v1.4s
+    str d2, [x0], #8  // cmhs
+    cmtst v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // cmtst
+    sshr v2.16b, v0.16b, #3
+    str d2, [x0], #8  // sshr
+    ushr v2.8h, v0.8h, #7
+    str d2, [x0], #8  // ushr
+    srshr v2.8h, v0.8h, #5
+    str d2, [x0], #8  // srshr
+    urshr v2.4s, v0.4s, #9
+    str d2, [x0], #8  // urshr
+    shl v2.8h, v0.8h, #3
+    str d2, [x0], #8  // shl
+    ushl v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // ushl
+    srshl v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // srshl
+    urshl v2.4s, v0.4s, v1.4s
+    str d2, [x0], #8  // urshl
+    trn1 v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // trn1
+    zip1 v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // zip1
+    uzp2 v2.4s, v0.4s, v1.4s
+    str d2, [x0], #8  // uzp2
+    rev32 v2.16b, v0.16b
+    str d2, [x0], #8  // rev32_vec
+    rev64 v2.16b, v0.16b
+    str d2, [x0], #8  // rev64
+    dup v2.8h, v0.h[5]
+    str d2, [x0], #8  // dup
     mov x30, x14
     msr fpcr, x12
     msr fpsr, x13
@@ -398,4 +438,4 @@ _pome_ops_inputs:
     .quad 0x8000000000000001, 0x0001020304050607
 .globl _pome_ops_names
 _pome_ops_names:
-    .asciz "fp_mode,adds,adds_nzcv,adcs,adcs_nzcv,sbcs,sbcs_nzcv,csneg,ccmp,smulh,umulh,sdiv,udiv,rorv,extr,cls,clz,rbit,rev16,sbfm,bfi,smaddl,umaddl,ldaxr_stlxr,frintn,frinta,frintm,frintp,frintz,frintx,fcvtas,fcvtns,fcvtms,fcvtps,fcvtzs,fcvtzu,fcmp,fcsel,fmadd,fmsub,fpsr,sqadd,sqadd_hi,uqsub,uqsub_hi,sqrdmulh,sqrdmulh_hi,sshl,sshl_hi,tbl,tbl_hi,ext,ext_hi,zip2,zip2_hi,uzp1,uzp1_hi,trn2,trn2_hi,cnt,cnt_hi,sqrshrn,uaddlv,qc,mrs_nzcv,mrs_x16,mrs_x17,mrs_q16,mrs_q31,mrs_fpcr,mrs_fpsr,mrs_rd16,mrs_rd17,mrs_rd30,mrs_rw,mrs_red_zone,mrs_keep_fpcr,mrs_keep_fpsr,mrs_rd3,frinti_down,scvtf_fixed,ucvtf_fixed,fccmp,fminnm_nan,fmaxnm,fsqrt_down,fnmadd,fnmsub,fdiv_down,fp_down_flags,smsubl,umsubl,madd_w,msub,subs_sxtw,csinc_w,csinv,ccmn,asrv,lslv_w,lsrv,ubfx,rev32,ldrsb_indexed,ldursh_unaligned,ldrsw_scaled,ldpsw_post,ldaxrb_stlxrb,ldxrh_stxrh,ldaxp_stlxp_w,clrex_stxr,xtn,xtn2,sqxtun,uqrshrn,ushll2,smull2,smlal,sadalp,addp,tbx_pair,bsl_hi,fmla_vec,fmaxnmv"
+    .asciz "fp_mode,adds,adds_nzcv,adcs,adcs_nzcv,sbcs,sbcs_nzcv,csneg,ccmp,smulh,umulh,sdiv,udiv,rorv,extr,cls,clz,rbit,rev16,sbfm,bfi,smaddl,umaddl,ldaxr_stlxr,frintn,frinta,frintm,frintp,frintz,frintx,fcvtas,fcvtns,fcvtms,fcvtps,fcvtzs,fcvtzu,fcmp,fcsel,fmadd,fmsub,fpsr,sqadd,sqadd_hi,uqsub,uqsub_hi,sqrdmulh,sqrdmulh_hi,sshl,sshl_hi,tbl,tbl_hi,ext,ext_hi,zip2,zip2_hi,uzp1,uzp1_hi,trn2,trn2_hi,cnt,cnt_hi,sqrshrn,uaddlv,qc,mrs_nzcv,mrs_x16,mrs_x17,mrs_q16,mrs_q31,mrs_fpcr,mrs_fpsr,mrs_rd16,mrs_rd17,mrs_rd30,mrs_rw,mrs_red_zone,mrs_keep_fpcr,mrs_keep_fpsr,mrs_rd3,frinti_down,scvtf_fixed,ucvtf_fixed,fccmp,fminnm_nan,fmaxnm,fsqrt_down,fnmadd,fnmsub,fdiv_down,fp_down_flags,smsubl,umsubl,madd_w,msub,subs_sxtw,csinc_w,csinv,ccmn,asrv,lslv_w,lsrv,ubfx,rev32,ldrsb_indexed,ldursh_unaligned,ldrsw_scaled,ldpsw_post,ldaxrb_stlxrb,ldxrh_stxrh,ldaxp_stlxp_w,clrex_stxr,xtn,xtn2,sqxtun,uqrshrn,ushll2,smull2,smlal,sadalp,addp,tbx_pair,bsl_hi,fmla_vec,fmaxnmv,cmeq,cmge,cmgt,cmhi,cmhs,cmtst,sshr,ushr,srshr,urshr,shl,ushl,srshl,urshl,trn1,zip1,uzp2,rev32_vec,rev64,dup"

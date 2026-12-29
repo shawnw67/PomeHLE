@@ -57,7 +57,7 @@ fn fidelity_arm64_instructions() -> Result<(), String> {
     let _detach = Detach;
     let out = STACK_BASE + 256;
     let count = names.split(',').count();
-    assert!(count < 128);
+    assert!(count < 192);
     let end = out + 8 * count as u64;
     for (i, [a, b]) in inputs.into_iter().enumerate() {
         session.mem.write_u64(end, u64::MAX).unwrap();

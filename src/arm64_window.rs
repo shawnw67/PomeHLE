@@ -256,11 +256,17 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         // Keep the guest timer clock tied to the wall clock; never busy-wait or
         // force updateView directly.
         if let Some(gl_ctx) = &portable_gl {
-            unsafe {
-                window.make_gl_context_current(gl_ctx);
+            // Preserve a current guest context across frames. On resume SDL
+            // must restore its window surface before reattaching the guest.
+            #[cfg(target_os = "android")]
+            let rebind = redraw_after_resume || !crate::gles64::selected_egl_is_current();
+            #[cfg(not(target_os = "android"))]
+            let rebind = true;
+            if rebind {
+                unsafe { window.make_gl_context_current(gl_ctx) };
             }
         }
-        session.gles.begin_frame();
+        session.gles.begin_frame()?;
         let tick_started = Instant::now();
         session.with_native_session_lock(|s| s.tick())?;
         fps_tick_total += tick_started.elapsed();

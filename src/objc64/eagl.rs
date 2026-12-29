@@ -86,6 +86,11 @@ impl Objc64Runtime {
         Ok(receiver)
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn eagl_group(&self, id: u64) -> Option<u64> {
+        self.eagl_contexts.get(&id).map(|c| c.sharegroup)
+    }
+
     pub(crate) fn current_eagl_context(&self) -> u64 {
         let tid = crate::arm64_native::get_current_guest_tid();
         self.eagl_current

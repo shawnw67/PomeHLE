@@ -12,7 +12,53 @@ const SHADING_LANGUAGE_VERSION: u32 = 0x8b8c;
 const MAJOR_VERSION: u32 = 0x821b;
 const MINOR_VERSION: u32 = 0x821c;
 
+#[cfg(target_os = "android")]
+#[derive(Default)]
+pub(super) struct LocalState {
+    drawable: programmable::Drawable,
+    arrays: programmable::ClientArrays,
+    invalid_enum: bool,
+    invalid_value: bool,
+}
+
 impl Gles64 {
+    #[cfg(target_os = "android")]
+    pub(crate) fn bind_guest_context(&mut self, objc: &Objc64Runtime, id: u64) -> bool {
+        if self.programmable.is_none() {
+            return true;
+        }
+        let group = if id == 0 {
+            0
+        } else if let Some(g) = objc.eagl_group(id) {
+            g
+        } else {
+            return false;
+        };
+        if !self.contexts.bind(id, group) {
+            return false;
+        }
+        self.activate(id);
+        true
+    }
+
+    // GL driver state follows EGL. Move the emulator's associated state
+    // as well, including when guest threads alternate on the session lock.
+    #[cfg(target_os = "android")]
+    fn activate(&mut self, id: u64) {
+        if self.active_guest == id {
+            return;
+        }
+        let Some(drawable) = self.programmable.as_mut() else {
+            return;
+        };
+        let mut state = self.saved_state.remove(&id).unwrap_or_default();
+        std::mem::swap(drawable, &mut state.drawable);
+        std::mem::swap(&mut self.client_arrays, &mut state.arrays);
+        std::mem::swap(&mut self.pending_invalid_enum, &mut state.invalid_enum);
+        std::mem::swap(&mut self.pending_invalid_value, &mut state.invalid_value);
+        self.saved_state.insert(self.active_guest, state);
+        self.active_guest = id;
+    }
     pub(crate) fn handle_in_context(
         &mut self,
         objc: &mut Objc64Runtime,
@@ -23,7 +69,10 @@ impl Gles64 {
         mem: &mut Mem64,
     ) -> Result<u64, String> {
         #[cfg(target_os = "android")]
-        let programmable = self.programmable.is_some();
+        let programmable = {
+            self.activate(objc.current_eagl_context());
+            self.programmable.is_some()
+        };
         #[cfg(not(target_os = "android"))]
         let programmable = false;
         if programmable && name.starts_with("glGet") {

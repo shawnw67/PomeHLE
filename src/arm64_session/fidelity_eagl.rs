@@ -24,6 +24,7 @@ fn check_imports() -> Result<(), String> {
     let image = crate::mach_o64::tests::minimal_arm64_image(&[0xd65f_03c0]);
     let mut s = Arm64Session::boot(&image)?;
     let _detach = Detach;
+    crate::gles64::init_android_host_egl();
     s.gles.enable_programmable();
     s.gles.enable_native_gles();
     let class = s.objc.class_address("EAGLContext").unwrap();
@@ -69,6 +70,65 @@ fn check_imports() -> Result<(), String> {
     assert_eq!(call!("_glGetError"), gl::INVALID_ENUM as u64);
     assert_eq!(call!("_glGetError"), 0);
     assert_eq!(send!(class, "setCurrentContext:", a), 1);
+
+    let group = send!(a, "sharegroup");
+    let shared = send!(class, "alloc");
+    let shared = send!(shared, "initWithAPI:sharegroup:", 3, group);
+    let other = send!(class, "alloc");
+    let other = send!(other, "initWithAPI:", 3);
+    macro_rules! generate {
+        ($name:literal) => {{
+            call!($name, 1, out);
+            s.mem.read_u32(out).unwrap()
+        }};
+    }
+    let tex = generate!("_glGenTextures");
+    call!("_glBindTexture", gl::TEXTURE_2D, tex);
+    let buf = generate!("_glGenBuffers");
+    call!("_glBindBuffer", gl::UNIFORM_BUFFER, buf);
+    call!("_glBufferData", gl::UNIFORM_BUFFER, 256, 0, gl::STATIC_DRAW);
+    call!("_glBindBufferBase", gl::UNIFORM_BUFFER, 1, buf);
+    let sampler = generate!("_glGenSamplers");
+    call!("_glBindSampler", 0, sampler);
+    let vao = generate!("_glGenVertexArrays");
+    call!("_glBindVertexArray", vao);
+    let tf = generate!("_glGenTransformFeedbacks");
+    call!("_glBindTransformFeedback", gl::TRANSFORM_FEEDBACK, tf);
+    let q = generate!("_glGenQueries");
+    call!("_glBeginQuery", gl::ANY_SAMPLES_PASSED, q);
+    call!("_glEndQuery", gl::ANY_SAMPLES_PASSED);
+    call!("_glPixelStorei", gl::UNPACK_ALIGNMENT, 1);
+    let fence = call!("_glFenceSync", gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
+    call!("_glFinish");
+    assert_eq!(call!("_glGetError"), 0);
+    for (i, ctx) in [a, shared, other, a].into_iter().enumerate() {
+        assert_ne!(ctx, 0);
+        assert_eq!(send!(class, "setCurrentContext:", ctx), 1);
+        let t = call!("_glIsTexture", tex);
+        let u = call!("_glIsBuffer", buf);
+        let v = call!("_glIsSampler", sampler);
+        let w = call!("_glIsSync", fence);
+        let err = call!("_glGetError");
+        println!("TRACE_IOS family=gles case=es3_scope_objects_{i} value={t},{u},{v},{w},{err}");
+        let t = call!("_glIsVertexArray", vao);
+        let u = call!("_glIsTransformFeedback", tf);
+        let v = call!("_glIsQuery", q);
+        let err = call!("_glGetError");
+        println!("TRACE_IOS family=gles case=es3_scope_containers_{i} value={t},{u},{v},0,{err}");
+        call!("_glGetIntegerv", gl::UNPACK_ALIGNMENT, out);
+        let align = s.mem.read_u32(out).unwrap();
+        call!("_glGetIntegerv", gl::TEXTURE_BINDING_2D, out);
+        let bound = u32::from(s.mem.read_u32(out) == Some(tex));
+        call!("_glGetIntegeri_v", gl::UNIFORM_BUFFER_BINDING, 1, out);
+        let base = u32::from(s.mem.read_u32(out) == Some(buf));
+        s.mem.write_u64(out, u64::MAX).unwrap();
+        call!("_glGetInteger64i_v", gl::UNIFORM_BUFFER_SIZE, 1, out);
+        let size = s.mem.read_u64(out).unwrap() as u32;
+        let err = call!("_glGetError");
+        println!("TRACE_IOS family=gles case=es3_scope_state_{i} value={align},{bound},{base},{size},{err}");
+    }
+    call!("_glDeleteSync", fence);
+    call!("_glPixelStorei", gl::UNPACK_ALIGNMENT, 4);
 
     let target = gl::TEXTURE_2D_ARRAY;
     let pixels = out + 32;
@@ -129,6 +189,41 @@ fn check_imports() -> Result<(), String> {
     assert_eq!(call!("_glGetError"), 0);
     // iPhone es3_layers_array_image_client_h4_s1, second layer.
     assert_eq!(s.mem.read_bytes(out, 4).unwrap(), [108, 109, 110, 111]);
+    // Attach the shared image to a new, context-local FBO. Reuse neither
+    // the original readback bytes nor its framebuffer binding.
+    call!("_glFinish");
+    assert_eq!(send!(class, "setCurrentContext:", shared), 1);
+    call!("_glGetIntegerv", gl::FRAMEBUFFER_BINDING, out);
+    assert_eq!(s.mem.read_u32(out), Some(0));
+    let second = generate!("_glGenFramebuffers");
+    call!("_glBindFramebuffer", gl::FRAMEBUFFER, second);
+    call!(
+        "_glFramebufferTextureLayer",
+        gl::FRAMEBUFFER,
+        gl::COLOR_ATTACHMENT0,
+        texture,
+        0,
+        1
+    );
+    s.mem.write_u32(out, 0).unwrap();
+    call!(
+        "_glReadPixels",
+        0,
+        0,
+        1,
+        1,
+        gl::RGBA,
+        gl::UNSIGNED_BYTE,
+        out
+    );
+    assert_eq!(call!("_glGetError"), 0);
+    assert_eq!(s.mem.read_bytes(out, 4).unwrap(), [108, 109, 110, 111]);
+    assert_eq!(send!(class, "setCurrentContext:", other), 1);
+    assert_eq!(call!("_glIsTexture", texture), 0);
+    assert_eq!(send!(class, "setCurrentContext:", a), 1);
+    call!("_glGetIntegerv", gl::FRAMEBUFFER_BINDING, out);
+    assert_eq!(s.mem.read_u32(out), Some(fb));
+    println!("EAGL shared pixel readback and framebuffer restore passed");
     call!("_objc_storeStrong", slot, 0);
     assert_eq!(send!(class, "setCurrentContext:", 0), 1);
     Ok(())

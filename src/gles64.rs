@@ -106,6 +106,12 @@ pub struct Gles64 {
     programmable: Option<programmable::Drawable>,
     #[cfg(target_os = "android")]
     client_arrays: programmable::ClientArrays,
+    #[cfg(target_os = "android")]
+    contexts: android_host_egl::Contexts,
+    #[cfg(target_os = "android")]
+    active_guest: u64,
+    #[cfg(target_os = "android")]
+    saved_state: std::collections::HashMap<u64, profile::LocalState>,
     bound_framebuffer: u32,
     bound_renderbuffer: u32,
     bound_array_buffer: u32,
@@ -342,10 +348,111 @@ mod android_host_egl {
             .map_or(0, |host| (host.fns.get_current_ctx)() as usize)
     }
 
-    /// Bind a per-thread host GLES3 context sharing the main context's
-    /// sharegroup on threads that have no current context. Main context is never
-    /// unbound or borrowed.
-    pub fn ensure() {
+    // EGL surfaces belong to the window or worker. Only the context changes.
+    #[link(name = "EGL")]
+    extern "C" {
+        fn eglGetCurrentSurface(which: i32) -> *mut std::ffi::c_void;
+        fn eglDestroyContext(display: *mut std::ffi::c_void, ctx: *mut std::ffi::c_void) -> u32;
+    }
+    thread_local! {
+        static SELECTED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn select(h: &HostHandles, ctx: usize) -> bool {
+        if (h.fns.get_current_ctx)() as usize == ctx {
+            return true;
+        }
+        unsafe {
+            (h.fns.make_current)(
+                h.display as *mut _,
+                eglGetCurrentSurface(0x3059),
+                eglGetCurrentSurface(0x305a),
+                ctx as *mut _,
+            ) != 0
+        }
+    }
+
+    pub(super) struct GuestContext {
+        handle: usize,
+        group: u64,
+    }
+    impl Drop for GuestContext {
+        fn drop(&mut self) {
+            if let Some(h) = HOST.get() {
+                if SELECTED.get() == self.handle {
+                    SELECTED.set(0);
+                }
+                unsafe {
+                    eglDestroyContext(h.display as *mut _, self.handle as *mut _);
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Contexts(std::collections::HashMap<u64, GuestContext>);
+    impl Contexts {
+        pub(super) fn bind(&mut self, id: u64, group: u64) -> bool {
+            let Some(h) = HOST.get() else { return true };
+            if current_context() == 0 {
+                ensure_worker();
+            }
+            let ctx = if id == 0 {
+                let worker = WORKER_CTX.get();
+                if worker != 0 {
+                    worker
+                } else {
+                    h.context
+                }
+            } else if let Some(existing) = self.0.get(&id) {
+                existing.handle
+            } else {
+                let share = self
+                    .0
+                    .values()
+                    .find(|c| c.group == group)
+                    .map_or(0, |c| c.handle);
+                let attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+                let handle = (h.fns.create_context)(
+                    h.display as *mut _,
+                    h.config as *mut _,
+                    share as *mut _,
+                    attrs.as_ptr(),
+                ) as usize;
+                if handle == 0 {
+                    return false;
+                }
+                self.0.insert(id, GuestContext { handle, group });
+                handle
+            };
+            if !select(h, ctx) {
+                return false;
+            }
+            SELECTED.set(if id == 0 { 0 } else { ctx });
+            true
+        }
+    }
+
+    pub fn selected_is_current() -> bool {
+        let ctx = SELECTED.get();
+        ctx != 0 && current_context() == ctx
+    }
+
+    pub fn ensure() -> Result<(), String> {
+        let Some(h) = HOST.get() else { return Ok(()) };
+        let ctx = SELECTED.get();
+        if ctx == 0 {
+            ensure_worker();
+        } else if !select(h, ctx) {
+            return Err(format!(
+                "Could not restore EGL context: {:#x}",
+                (h.fns.get_error)()
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_worker() {
         let Some(h) = HOST.get() else { return };
         unsafe {
             let cur = (h.fns.get_current_ctx)() as usize;
@@ -415,8 +522,8 @@ pub(crate) fn init_android_host_egl() {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn ensure_android_host_gl() {
-    android_host_egl::ensure();
+pub(crate) fn selected_egl_is_current() -> bool {
+    android_host_egl::selected_is_current()
 }
 
 impl Gles64 {
@@ -463,6 +570,12 @@ impl Gles64 {
             programmable: None,
             #[cfg(target_os = "android")]
             client_arrays: programmable::ClientArrays::default(),
+            #[cfg(target_os = "android")]
+            contexts: Default::default(),
+            #[cfg(target_os = "android")]
+            active_guest: 0,
+            #[cfg(target_os = "android")]
+            saved_state: Default::default(),
             bound_framebuffer: 0,
             bound_renderbuffer: 0,
             bound_array_buffer: 0,
@@ -530,7 +643,13 @@ impl Gles64 {
         self.present_size = (width.max(1), height.max(1));
     }
 
-    pub fn begin_frame(&mut self) {}
+    pub fn begin_frame(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        if self.programmable.is_some() {
+            android_host_egl::ensure()?;
+        }
+        Ok(())
+    }
 
     pub fn mark_presented(&mut self) -> bool {
         #[cfg(target_os = "android")]
@@ -802,7 +921,7 @@ impl Gles64 {
     ) -> Result<u64, String> {
         #[cfg(target_os = "android")]
         if self.programmable.is_some() {
-            ensure_android_host_gl();
+            android_host_egl::ensure()?;
         }
         self.calls += 1;
         match name {

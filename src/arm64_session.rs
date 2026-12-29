@@ -11454,6 +11454,13 @@ impl Arm64Session {
                     } else {
                         None
                     };
+                #[cfg(target_os = "android")]
+                if matches!(method, crate::objc64::NativeMethod::EaglSetCurrent) {
+                    let id = args.first().copied().unwrap_or(0);
+                    if !self.gles.bind_guest_context(&self.objc, id) {
+                        return Ok(0);
+                    }
+                }
                 let native_args = variadic_args.as_deref().unwrap_or(args);
                 let res = self.objc.call_native(
                     method,
@@ -11489,12 +11496,6 @@ impl Arm64Session {
                             h
                         );
                     }
-                }
-                #[cfg(target_os = "android")]
-                if matches!(method, crate::objc64::NativeMethod::EaglSetCurrent)
-                    && args.first().copied().unwrap_or(0) != 0
-                {
-                    crate::gles64::ensure_android_host_gl();
                 }
                 if matches!(method, crate::objc64::NativeMethod::EaglRenderbufferStorage) {
                     let (w, h) = self.backing_pixel_size();
