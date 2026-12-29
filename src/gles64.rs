@@ -111,6 +111,8 @@ pub struct Gles64 {
     #[cfg(target_os = "android")]
     active_guest: u64,
     #[cfg(target_os = "android")]
+    presented_by: u64,
+    #[cfg(target_os = "android")]
     saved_state: std::collections::HashMap<u64, profile::LocalState>,
     bound_framebuffer: u32,
     bound_renderbuffer: u32,
@@ -180,6 +182,7 @@ fn convert_bgra(
 #[cfg(target_os = "android")]
 mod android_host_egl {
     use std::cell::Cell;
+    #[cfg(test)]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
@@ -229,12 +232,33 @@ mod android_host_egl {
 
     static HOST: OnceLock<HostHandles> = OnceLock::new();
 
-    thread_local! {
-        static WORKER_CTX: Cell<usize> = const { Cell::new(0) };
-        static WORKER_SURF: Cell<usize> = const { Cell::new(0) };
+    // Worker fallbacks support GL calls made before a guest selects EAGL.
+    // The guest context itself belongs to the session and may migrate.
+    struct Worker {
+        context: Cell<usize>,
+        surface: Cell<usize>,
     }
 
-    static LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static WORKER: Worker = const { Worker {
+            context: Cell::new(0),
+            surface: Cell::new(0),
+        } };
+        // Restore the window context only on the thread it came from.
+        static BASE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    static WORKER_COUNTS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+    #[cfg(test)]
+    impl super::Gles64 {
+        pub(crate) fn worker_egl_counts() -> [usize; 4] {
+            WORKER_COUNTS
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed))
+        }
+    }
 
     unsafe fn sym(name: &[u8]) -> usize {
         unsafe {
@@ -352,6 +376,8 @@ mod android_host_egl {
     #[link(name = "EGL")]
     extern "C" {
         fn eglGetCurrentSurface(which: i32) -> *mut std::ffi::c_void;
+        fn eglDestroySurface(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void)
+            -> u32;
         fn eglDestroyContext(display: *mut std::ffi::c_void, ctx: *mut std::ffi::c_void) -> u32;
     }
     thread_local! {
@@ -359,8 +385,16 @@ mod android_host_egl {
     }
 
     fn select(h: &HostHandles, ctx: usize) -> bool {
-        if (h.fns.get_current_ctx)() as usize == ctx {
+        let current = current_context();
+        if current == ctx {
             return true;
+        }
+        if ctx == 0 {
+            let null = std::ptr::null_mut();
+            return (h.fns.make_current)(h.display as *mut _, null, null, null) != 0;
+        }
+        if current == 0 {
+            return WORKER.with(|worker| worker.bind(h, ctx));
         }
         unsafe {
             (h.fns.make_current)(
@@ -372,9 +406,26 @@ mod android_host_egl {
         }
     }
 
+    pub(super) fn on_window_thread() -> bool {
+        HOST.get()
+            .is_none_or(|h| BASE.get() == h.context || current_context() == h.context)
+    }
+
     pub(super) struct GuestContext {
         handle: usize,
         group: u64,
+    }
+    impl GuestContext {
+        fn create(h: &HostHandles, group: u64, share: usize) -> Option<Self> {
+            let attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            let handle = (h.fns.create_context)(
+                h.display as *mut _,
+                h.config as *mut _,
+                share as *mut _,
+                attrs.as_ptr(),
+            ) as usize;
+            (handle != 0).then(|| Self { handle, group })
+        }
     }
     impl Drop for GuestContext {
         fn drop(&mut self) {
@@ -390,44 +441,99 @@ mod android_host_egl {
     }
 
     #[derive(Default)]
-    pub(super) struct Contexts(std::collections::HashMap<u64, GuestContext>);
+    pub(super) struct Contexts {
+        guests: std::collections::HashMap<u64, GuestContext>,
+        // Only required when the producer is still current on another thread.
+        reader: Option<(GuestContext, super::programmable::Drawable)>,
+    }
     impl Contexts {
-        pub(super) fn bind(&mut self, id: u64, group: u64) -> bool {
-            let Some(h) = HOST.get() else { return true };
-            if current_context() == 0 {
-                ensure_worker();
+        pub(super) fn current(&self, id: u64) -> bool {
+            if id == 0 {
+                return SELECTED.get() == 0;
             }
-            let ctx = if id == 0 {
-                let worker = WORKER_CTX.get();
-                if worker != 0 {
-                    worker
-                } else {
-                    h.context
+            self.guests
+                .get(&id)
+                .is_some_and(|c| c.handle == current_context())
+        }
+
+        // The guest binding (SELECTED) must survive the window's temporary
+        // EGL switch. Never look up an FBO by name in a different context.
+        pub(super) unsafe fn present(
+            &mut self,
+            id: u64,
+            frame: &mut super::programmable::Drawable,
+            viewport: (i32, i32, i32, i32),
+        ) -> bool {
+            if self.current(id) {
+                return frame.present(viewport);
+            }
+            let (Some(h), Some(owner)) = (HOST.get(), self.guests.get(&id)) else {
+                return false;
+            };
+            let previous = current_context();
+            if previous == 0 {
+                return false;
+            }
+            let ok = if !frame.staged() {
+                if !select(h, owner.handle) {
+                    return false;
                 }
-            } else if let Some(existing) = self.0.get(&id) {
+                frame.present(viewport)
+            } else {
+                // A renderbuffer is shared, but its FBO and bindings are not.
+                // Don't steal an EGL context that is current on the producer.
+                if self
+                    .reader
+                    .as_ref()
+                    .is_none_or(|(ctx, _)| ctx.group != owner.group)
+                {
+                    let Some(ctx) = GuestContext::create(h, owner.group, owner.handle) else {
+                        return false;
+                    };
+                    self.reader = Some((ctx, Default::default()));
+                }
+                let (ctx, reader) = self.reader.as_mut().unwrap();
+                if !select(h, ctx.handle) {
+                    return false;
+                }
+                frame.present_shared(reader, viewport)
+            };
+            select(h, previous) && ok
+        }
+
+        pub(super) fn bind(&mut self, id: u64, group: u64) -> bool {
+            let Some(h) = HOST.get() else { return id == 0 };
+            // Preserve the prior window or fallback, including no context on
+            // a fresh pthread. Binding a guest needs no extra shared context.
+            let base = if SELECTED.get() == 0 {
+                if id == 0 {
+                    return true;
+                }
+                current_context()
+            } else {
+                BASE.get()
+            };
+            let ctx = if id == 0 {
+                base
+            } else if let Some(existing) = self.guests.get(&id) {
                 existing.handle
             } else {
                 let share = self
-                    .0
+                    .guests
                     .values()
                     .find(|c| c.group == group)
                     .map_or(0, |c| c.handle);
-                let attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
-                let handle = (h.fns.create_context)(
-                    h.display as *mut _,
-                    h.config as *mut _,
-                    share as *mut _,
-                    attrs.as_ptr(),
-                ) as usize;
-                if handle == 0 {
+                let Some(guest) = GuestContext::create(h, group, share) else {
                     return false;
-                }
-                self.0.insert(id, GuestContext { handle, group });
+                };
+                let handle = guest.handle;
+                self.guests.insert(id, guest);
                 handle
             };
             if !select(h, ctx) {
                 return false;
             }
+            BASE.set(base);
             SELECTED.set(if id == 0 { 0 } else { ctx });
             true
         }
@@ -442,7 +548,7 @@ mod android_host_egl {
         let Some(h) = HOST.get() else { return Ok(()) };
         let ctx = SELECTED.get();
         if ctx == 0 {
-            ensure_worker();
+            ensure_worker(h)?;
         } else if !select(h, ctx) {
             return Err(format!(
                 "Could not restore EGL context: {:#x}",
@@ -452,67 +558,111 @@ mod android_host_egl {
         Ok(())
     }
 
-    fn ensure_worker() {
-        let Some(h) = HOST.get() else { return };
-        unsafe {
-            let cur = (h.fns.get_current_ctx)() as usize;
-            if cur == h.context {
-                return;
+    impl Worker {
+        // When no surface is current, try surfaceless rendering first. A
+        // driver requiring a pbuffer still needs only one per worker thread.
+        fn bind(&self, h: &HostHandles, ctx: usize) -> bool {
+            let bind = |surface: usize| {
+                (h.fns.make_current)(
+                    h.display as *mut _,
+                    surface as *mut _,
+                    surface as *mut _,
+                    ctx as *mut _,
+                ) != 0
+            };
+            let surface = self.surface.get();
+            if surface != 0 {
+                return bind(surface);
             }
-            WORKER_CTX.with(|wc| {
-                let mut ctx = wc.get();
-                if ctx == 0 {
-                    let attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
-                    ctx = (h.fns.create_context)(
-                        h.display as *mut _,
-                        h.config as *mut _,
-                        h.context as *mut _,
-                        attrs.as_ptr(),
-                    ) as usize;
-                    if ctx == 0 {
-                        if LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 5 {
-                            log!("[arm64-gles] WARN create worker EGLContext failed err={:#x}", (h.fns.get_error)());
-                        }
-                        return;
-                    }
-                    wc.set(ctx);
-                }
-                if cur == ctx {
-                    return;
-                }
-                if (h.fns.make_current)(
-                    h.display as *mut _,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    ctx as *mut _,
-                ) != 0 {
-                    if LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
-                        log!("[arm64-gles] shared worker EGL context {ctx:#x} bound surfaceless on tid={:#x}", libc::pthread_self());
-                    }
-                    return;
-                }
-                let mut surf = WORKER_SURF.with(|s| s.get());
-                if surf == 0 {
-                    let sattrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
-                    surf = (h.fns.create_pbuffer)(h.display as *mut _, h.config as *mut _, sattrs.as_ptr()) as usize;
-                    WORKER_SURF.with(|s| s.set(surf));
-                }
-                if surf != 0 && (h.fns.make_current)(
-                    h.display as *mut _,
-                    surf as *mut _,
-                    surf as *mut _,
-                    ctx as *mut _,
-                ) != 0 {
-                    if LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
-                        log!("[arm64-gles] shared worker EGL context {ctx:#x} bound to pbuffer on tid={:#x}", libc::pthread_self());
-                    }
-                    return;
-                }
-                if LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
-                    log!("[arm64-gles] WARN failed to make worker context current on tid={:#x} err={:#x}", libc::pthread_self(), (h.fns.get_error)());
-                }
-            });
+            if bind(0) {
+                return true;
+            }
+            // Don't retry ownership or context-loss failures as surface errors.
+            const EGL_BAD_MATCH: u32 = 0x3009;
+            const EGL_BAD_SURFACE: u32 = 0x300d;
+            let error = (h.fns.get_error)();
+            if !matches!(error, EGL_BAD_MATCH | EGL_BAD_SURFACE) {
+                log!("[arm64-gles] worker bind failed err={error:#x}");
+                return false;
+            }
+            let attrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
+            let surface =
+                (h.fns.create_pbuffer)(h.display as *mut _, h.config as *mut _, attrs.as_ptr())
+                    as usize;
+            if surface == 0 {
+                return false;
+            }
+            self.surface.set(surface);
+            #[cfg(test)]
+            WORKER_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            bind(surface)
         }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let Some(h) = HOST.get() else { return };
+            let ctx = self.context.get();
+            let surface = self.surface.get();
+            let current = current_context();
+            // Unbind on this thread only. Guest EGL handles stay owned by
+            // Contexts, even when a pthread exits with its guest still bound.
+            if current != 0
+                && current != h.context
+                && (current == ctx || SELECTED.try_with(Cell::get).ok() == Some(current))
+            {
+                let _ = select(h, 0);
+            }
+            if surface != 0 {
+                if unsafe { eglDestroySurface(h.display as *mut _, surface as *mut _) } == 0 {
+                    log!("[arm64-gles] worker pbuffer cleanup failed");
+                } else {
+                    #[cfg(test)]
+                    WORKER_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if ctx != 0 {
+                if unsafe { eglDestroyContext(h.display as *mut _, ctx as *mut _) } == 0 {
+                    log!("[arm64-gles] worker fallback cleanup failed");
+                } else {
+                    #[cfg(test)]
+                    WORKER_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn ensure_worker(h: &HostHandles) -> Result<(), String> {
+        let current = current_context();
+        if current == h.context {
+            return Ok(());
+        }
+        WORKER.with(|worker| {
+            let mut ctx = worker.context.get();
+            if ctx == 0 {
+                let attrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+                ctx = (h.fns.create_context)(
+                    h.display as *mut _,
+                    h.config as *mut _,
+                    h.context as *mut _,
+                    attrs.as_ptr(),
+                ) as usize;
+                if ctx == 0 {
+                    return Err(format!(
+                        "Could not create worker EGL context: {:#x}",
+                        (h.fns.get_error)()
+                    ));
+                }
+                worker.context.set(ctx);
+                #[cfg(test)]
+                WORKER_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            }
+            if current == ctx || worker.bind(h, ctx) {
+                Ok(())
+            } else {
+                Err("Could not bind worker EGL context".to_owned())
+            }
+        })
     }
 }
 
@@ -574,6 +724,8 @@ impl Gles64 {
             contexts: Default::default(),
             #[cfg(target_os = "android")]
             active_guest: 0,
+            #[cfg(target_os = "android")]
+            presented_by: 0,
             #[cfg(target_os = "android")]
             saved_state: Default::default(),
             bound_framebuffer: 0,
@@ -651,12 +803,25 @@ impl Gles64 {
         Ok(())
     }
 
+    // Most games return to the window immediately, so they can use the
+    // original GPU buffer. Preserve its pixels before a write or handoff.
+    #[cfg(target_os = "android")]
+    fn stage_pending(&mut self) -> bool {
+        if self.presented && self.presented_by == self.active_guest {
+            if let Some(surface) = &mut self.programmable {
+                return unsafe { surface.stage() };
+            }
+        }
+        true
+    }
+
     pub fn mark_presented(&mut self) -> bool {
         #[cfg(target_os = "android")]
         if let Some(drawable) = &mut self.programmable {
-            if !unsafe { drawable.select_presented() } {
+            if !unsafe { drawable.select_presented(!android_host_egl::on_window_thread()) } {
                 return false;
             }
+            self.presented_by = self.active_guest;
         }
         self.presented = true;
         true
@@ -669,6 +834,10 @@ impl Gles64 {
     /// Called by `-[EAGLContext renderbufferStorage:fromDrawable:]` to back the
     /// currently bound renderbuffer with a real GPU color texture.
     pub fn bind_present_renderbuffer(&mut self) -> bool {
+        #[cfg(target_os = "android")]
+        if !self.stage_pending() {
+            return false;
+        }
         #[cfg(target_os = "android")]
         if let Some(drawable) = &mut self.programmable {
             let (w, h) = self.renderbuffer_size;
@@ -717,16 +886,23 @@ impl Gles64 {
 
     /// Blit the GPU offscreen color texture (`present_tex`) directly onto the
     /// window's default framebuffer 0 without any CPU readback.
-    pub fn blit_to_window(&self, drawable: (i32, i32), viewport: (i32, i32, i32, i32)) {
+    pub fn blit_to_window(&mut self, drawable: (i32, i32), viewport: (i32, i32, i32, i32)) -> bool {
         #[cfg(any(target_os = "android", target_os = "macos"))]
         unsafe {
             #[cfg(target_os = "android")]
-            if let Some(surface) = &self.programmable {
-                surface.present(viewport);
-                return;
+            if let Some(active) = &mut self.programmable {
+                let owner = self.presented_by;
+                let frame = if owner == self.active_guest {
+                    active
+                } else if let Some(saved) = self.saved_state.get_mut(&owner) {
+                    &mut saved.drawable
+                } else {
+                    return false;
+                };
+                return self.contexts.present(owner, frame, viewport);
             }
             if !self.native_ready || self.present_tex == 0 {
-                return;
+                return false;
             }
             Self::bind_fbo_raw(0);
             gl::BindBuffer(GL_ARRAY_BUFFER, 0);
@@ -866,6 +1042,7 @@ impl Gles64 {
             );
             Self::bind_fbo_raw(self.bound_framebuffer);
         }
+        true
     }
 
     #[cfg(target_os = "android")]
@@ -922,6 +1099,17 @@ impl Gles64 {
         #[cfg(target_os = "android")]
         if self.programmable.is_some() {
             android_host_egl::ensure()?;
+            if self.presented
+                && (name.starts_with("glDraw")
+                    || name.starts_with("glClear")
+                    || name.starts_with("glBlitFramebuffer")
+                    || name.starts_with("glInvalidate")
+                    || name.starts_with("glRenderbufferStorage")
+                    || name.starts_with("glDeleteRenderbuffers"))
+                && !self.stage_pending()
+            {
+                return Err("Failed to preserve pending EAGL frame".into());
+            }
         }
         self.calls += 1;
         match name {
@@ -1623,7 +1811,9 @@ impl Gles64 {
         #[cfg(target_os = "android")]
         if let Some(drawable) = &self.programmable {
             extra.push(' ');
-            extra.push_str(&unsafe { drawable.trace_summary() });
+            if self.contexts.current(self.active_guest) {
+                extra.push_str(&unsafe { drawable.trace_summary() });
+            }
             if self.trace_gl {
                 let mut counts: Vec<_> = self.call_counts.iter().collect();
                 counts.sort_by(|a, b| b.1.cmp(a.1));
@@ -1679,7 +1869,7 @@ impl Gles64 {
         Vec::new()
     }
 
-    pub fn framebuffer(&self) -> (u32, u32, &[u8]) {
+    pub fn framebuffer(&self) -> (u32, u32, &'static [u8]) {
         (self.present_size.0, self.present_size.1, &[])
     }
 

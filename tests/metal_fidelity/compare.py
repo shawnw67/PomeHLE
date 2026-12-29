@@ -30,7 +30,8 @@ LEGACY_COUNTS = {"arm64": 1458, "abi": 20, "gles": 58}
 PREVIOUS_COUNTS = {"arm64": 1584, "abi": 58, "gles": 187}
 ES2_COUNTS = {"arm64": 1584, "abi": 58, "gles": 302, "insn": 608}
 ES3_COUNTS = {"arm64": 1584, "abi": 58, "gles": 417, "insn": 992}
-SAMPLE_COUNTS = {"arm64": 1584, "abi": 58, "gles": 429, "insn": 1152}
+SCOPE_COUNTS = {"arm64": 1584, "abi": 58, "gles": 429, "insn": 1152}
+SAMPLE_COUNTS = {"arm64": 1584, "abi": 58, "gles": 489, "insn": 1408}
 
 
 def runtime_trace(path, *, ios=False, require_current=False):
@@ -53,13 +54,38 @@ def runtime_trace(path, *, ios=False, require_current=False):
         rows[family, case] = value
         counts[family] += 1
     observed = {k: v for k, v in counts.items() if v}
-    if observed != SAMPLE_COUNTS and (require_current or observed not in (ES2_COUNTS, ES3_COUNTS, PREVIOUS_COUNTS, LEGACY_COUNTS)):
+    if observed != SAMPLE_COUNTS and (require_current or observed not in (ES2_COUNTS, ES3_COUNTS, SCOPE_COUNTS, PREVIOUS_COUNTS, LEGACY_COUNTS)):
         raise ValueError(f"{path}: incomplete runtime observations {counts}")
     return rows
 
 
-def compare_runtime(path, reference):
-    values = runtime_trace(path)
+def feedback_layout():
+    """GLES 3.0 §2.15. Only emitted points advance the destination."""
+    # es3_feedback.inc: (label, first emitted ID, second emitted ID, range start).
+    # Both the short (2) and long (6) ranges fit the two captured points.
+    cases = (
+        ("single0", 0, 1, 1), ("single3", 3, 4, 1),
+        ("split00", 0, 0, 1), ("split01", 0, 1, 1), ("split03", 0, 3, 1),
+        ("pause03", 0, 3, 1), ("gap03", 0, 3, 1), ("gap01", 0, 1, 1),
+        ("gap00", 0, 0, 1), ("gap03_short", 0, 3, 1),
+        ("gap03_zero", 0, 3, 0), ("gap03_zero_short", 0, 3, 0),
+    )
+
+    def record(i):
+        return bytes(seed + i * delta for seed, delta in zip((17, 33, 65, 255), (1, 2, 3, 0)))
+
+    rows = {("gles", "es3_feedback_second"): ",".join(map(str, record(3))) + ",0"}
+    for label, first, second, start in cases:
+        key = f"es3_feedback_matrix_{label}"
+        a, b = (int.from_bytes(record(i), "little") for i in (first, second))
+        rows["gles", key + "_data"] = f"{a},{b},0,0,0"
+        # Primitive count, occupied slots, guards intact, successful unmap, GL error.
+        rows["gles", key + "_meta"] = f"2,{0b11 << start},1,1,0"
+    return rows
+
+
+def compare_runtime(path, reference, *, feedback_spec=False):
+    values = runtime_trace(path, require_current=feedback_spec)
     if values.keys() != reference.keys():
         raise ValueError(f"{path}: different runtime case sets")
     failed = [k for k, v in values.items() if v != reference[k]]
@@ -69,24 +95,44 @@ def compare_runtime(path, reference):
         print(f"{path}: {family} {total}/{count} mismatches")
     for key in failed:
         print(f"  {'/'.join(key)}: got {values[key]}, reference {reference[key]}")
-    return bool(failed)
+    if not feedback_spec:
+        return bool(failed)
+
+    # The iOS trace can write outside the bound range for nonzero first.
+    # Always show its exact discrepancies above, and gate the layout separately.
+    layout = feedback_layout()
+    missing = layout.keys() - values.keys()
+    if missing:
+        raise ValueError(f"{path}: missing transform feedback cases {sorted(missing)}")
+    drift = set(failed) - layout.keys()
+    incorrect = [k for k in layout if values[k] != layout[k]]
+    print(f"{path}: iOS outside feedback layout {len(drift)}/{len(values)-len(layout)} mismatches")
+    print(f"{path}: feedback layout iOS {len(failed)-len(drift)}/{len(layout)} mismatches, "
+          f"GLES 3.0 spec {len(incorrect)}/{len(layout)} violations")
+    for key in incorrect:
+        print(f"  {'/'.join(key)}: got {values[key]}, spec {layout[key]}")
+    return bool(drift or incorrect)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("guest", type=Path)
     parser.add_argument("--ios", type=Path, help="stdout from MetalFidelity.app on a physical iOS device")
     parser.add_argument("--before", type=Path, help="optional baseline from the same probe")
     parser.add_argument("--require-current", action="store_true", help="reject historical suites")
     parser.add_argument("--runtime", action="store_true", help="compare ARM64, ABI and GLES rows")
-    args = parser.parse_args()
+    parser.add_argument("--feedback-spec", action="store_true",
+                        help="report raw device differences and enforce GLES 3.0 transform feedback layout")
+    args = parser.parse_args(argv)
+    if args.feedback_spec and not (args.runtime and args.require_current):
+        parser.error("--feedback-spec requires --runtime --require-current")
     if args.runtime:
         if not args.ios:
             parser.error("--runtime requires a physical --ios reference")
         reference = runtime_trace(args.ios, ios=True, require_current=args.require_current)
         if args.before:
             compare_runtime(args.before, reference)
-        return int(compare_runtime(args.guest, reference))
+        return int(compare_runtime(args.guest, reference, feedback_spec=args.feedback_spec))
     current = trace(args.guest, require_current=args.require_current)
     if args.ios:
         reference = {k: v for k, (v, _) in trace(args.ios, ios=True).items()}

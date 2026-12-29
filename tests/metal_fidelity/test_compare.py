@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 
 from compare import (
-    ES3_COUNTS, ES2_COUNTS, LEGACY_COUNTS, PASS_CASES, PREVIOUS_COUNTS, SAMPLE_COUNTS,
-    compare_runtime, runtime_trace, trace,
+    SCOPE_COUNTS, ES3_COUNTS, ES2_COUNTS, LEGACY_COUNTS, PASS_CASES, PREVIOUS_COUNTS, SAMPLE_COUNTS,
+    compare_runtime, feedback_layout, main, runtime_trace, trace,
 )
 
 
@@ -71,8 +71,58 @@ class TestTrace(unittest.TestCase):
             self.assertTrue(compare_runtime(self.log, values))
         self.assertIn(f"gles 1/{SAMPLE_COUNTS['gles']} mismatches", report.getvalue())
 
+    def test_feedback_spec_is_explicit_and_preserves_raw_report(self):
+        ref = Path(__file__).with_name("ios-27.3-a20-pro.txt")
+        args = [str(self.log), "--ios", str(ref)]
+        for flags in ([], ["--runtime"], ["--require-current"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(args + flags + ["--feedback-spec"])
+        args += ["--runtime", "--require-current"]
+        expected = feedback_layout()
+        self.assertEqual(len(expected), 25)
+        self.assertEqual(expected["gles", "es3_feedback_second"], "20,39,74,255,0")
+        self.assertEqual(expected["gles", "es3_feedback_matrix_single3_data"],
+                         f"{0xff4a2714},{0xff4d2915},0,0,0")
+        self.assertEqual(expected["gles", "es3_feedback_matrix_gap03_zero_meta"], "2,3,1,1,0")
+        rows = runtime_trace(ref, ios=True)
+        rows.update(expected)
+        self.log.write_text("\n".join(f"TRACE_IOS family={f} case={k} value={v}"
+                                      for (f, k), v in rows.items()))
+        with contextlib.redirect_stdout(io.StringIO()) as raw:
+            self.assertEqual(main(args), 1)
+        with contextlib.redirect_stdout(io.StringIO()) as gated:
+            self.assertEqual(main(args + ["--feedback-spec"]), 0)
+        self.assertIn("gles/es3_feedback_second:", raw.getvalue())
+        self.assertTrue(gated.getvalue().startswith(raw.getvalue()))
+        self.assertIn("GLES 3.0 spec 0/25 violations", gated.getvalue())
+
+    def test_feedback_spec_rejects_corruption_and_missing_cases(self):
+        ref = Path(__file__).with_name("ios-27.3-a20-pro.txt")
+        reference = runtime_trace(ref, ios=True)
+        rows = reference | feedback_layout()
+
+        def check(data, baseline=reference):
+            self.log.write_text("\n".join(f"TRACE_IOS family={f} case={k} value={v}"
+                                          for (f, k), v in data.items()))
+            with contextlib.redirect_stdout(io.StringIO()):
+                return compare_runtime(self.log, baseline, feedback_spec=True)
+
+        self.assertTrue(check(reference))  # Even a raw iOS match must obey the bound range.
+        for key, value in feedback_layout().items():
+            bad = value.replace(",1,1,0", ",0,1,0") if key[1].endswith("_meta") else "0,0,0,0,0"
+            with self.subTest(case=key):
+                self.assertTrue(check(rows | {key: bad}))
+        for case in ("es3_feedback_guards", "es3_threads_acquire_1"):
+            self.assertTrue(check(rows | {("gles", case): "0,0,0,0,0"}))
+        del rows["gles", "es3_feedback_matrix_gap03_meta"]
+        with self.assertRaises(ValueError):
+            check(rows)
+        rows["gles", "es3_feedback_matrix_unknown_meta"] = "2,6,1,1,0"
+        with self.assertRaises(ValueError):
+            check(rows, rows)  # Both traces renamed the same row.
+
     def test_historical_runtime_not_accepted_as_current(self):
-        for counts in (LEGACY_COUNTS, PREVIOUS_COUNTS, ES2_COUNTS, ES3_COUNTS):
+        for counts in (LEGACY_COUNTS, PREVIOUS_COUNTS, ES2_COUNTS, ES3_COUNTS, SCOPE_COUNTS):
             with self.subTest(counts=counts):
                 rows = [f"TRACE_IOS family={family} case=case_{i} value=1"
                         for family, count in counts.items() for i in range(count)]
@@ -88,7 +138,8 @@ class TestTrace(unittest.TestCase):
         ref = Path(__file__).with_name("ios-27.3-a20-pro.txt")
         values = runtime_trace(ref, ios=True, require_current=True)
         text = ref.read_text()
-        for group, count in (("context", 9), ("draw", 32), ("transfer", 42), ("layers", 32), ("scope", 12)):
+        for group, count in (("context", 9), ("draw", 32), ("transfer", 42), ("layers", 32), ("scope", 12),
+                             ("feedback", 40), ("threads", 20)):
             prefix = f"TRACE_IOS family=gles case=es3_{group}_"
             rows = [row for row in text.splitlines() if row.startswith(prefix)]
             self.assertEqual(len(rows), count, group)

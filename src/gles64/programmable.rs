@@ -232,8 +232,94 @@ pub(super) unsafe fn upload_rgba(args: &[u64], rgba: &[u32]) {
 #[derive(Default)]
 pub(super) struct Drawable {
     read_fb: u32,
+    snapshot: Snapshot,
+    staged: bool,
     pub(super) native_bgra: Option<bool>,
     size: (i32, i32),
+}
+
+// Reused for asynchronous presentation only. The producer owns both GL
+// objects. The reader can attach the renderbuffer to its own private FBO.
+// Their lifetime is bounded by the owning EGL context / share group.
+#[derive(Default)]
+struct Snapshot {
+    fb: u32,
+    rb: u32,
+    size: (i32, i32),
+    ready: usize,
+    consumed: usize,
+}
+
+impl Snapshot {
+    unsafe fn signal(slot: &mut usize) {
+        if *slot != 0 {
+            es::DeleteSync(*slot as _);
+        }
+        *slot = es::FenceSync(es::SYNC_GPU_COMMANDS_COMPLETE, 0) as usize;
+        if *slot != 0 {
+            es::Flush();
+        } else {
+            // Do not hand off unsynchronized storage if a fence cannot be allocated.
+            es::Finish();
+        }
+    }
+
+    unsafe fn wait(slot: &mut usize) {
+        let sync = std::mem::take(slot);
+        if sync != 0 {
+            es::WaitSync(sync as _, 0, u64::MAX);
+            es::DeleteSync(sync as _);
+        }
+    }
+
+    unsafe fn copy(&mut self, source: u32, (w, h): (i32, i32)) -> bool {
+        Self::wait(&mut self.consumed);
+        if self.fb == 0 {
+            es::GenFramebuffers(1, &mut self.fb);
+        }
+        if self.rb == 0 {
+            es::GenRenderbuffers(1, &mut self.rb);
+        }
+        if self.fb == 0 || self.rb == 0 {
+            return false;
+        }
+        let draw = integer(es::DRAW_FRAMEBUFFER_BINDING);
+        es::BindFramebuffer(es::DRAW_FRAMEBUFFER, self.fb);
+        if self.size != (w, h) {
+            let rb = integer(es::RENDERBUFFER_BINDING);
+            es::BindRenderbuffer(es::RENDERBUFFER, self.rb);
+            es::RenderbufferStorage(es::RENDERBUFFER, es::RGBA8, w, h);
+            let allocated = Drawable::bound_size() == (w, h);
+            es::BindRenderbuffer(es::RENDERBUFFER, rb as u32);
+            es::FramebufferRenderbuffer(
+                es::DRAW_FRAMEBUFFER,
+                es::COLOR_ATTACHMENT0,
+                es::RENDERBUFFER,
+                self.rb,
+            );
+            if !allocated
+                || es::CheckFramebufferStatus(es::DRAW_FRAMEBUFFER) != es::FRAMEBUFFER_COMPLETE
+            {
+                es::BindFramebuffer(es::DRAW_FRAMEBUFFER, draw as u32);
+                return false;
+            }
+            self.size = (w, h);
+        }
+        let read = integer(es::READ_FRAMEBUFFER_BINDING);
+        es::BindFramebuffer(es::READ_FRAMEBUFFER, source);
+        let scissor = es::IsEnabled(es::SCISSOR_TEST) != 0;
+        if scissor {
+            es::Disable(es::SCISSOR_TEST);
+        }
+        es::BlitFramebuffer(0, 0, w, h, 0, 0, w, h, es::COLOR_BUFFER_BIT, es::NEAREST);
+        if scissor {
+            es::Enable(es::SCISSOR_TEST);
+        }
+        es::BindFramebuffer(es::READ_FRAMEBUFFER, read as u32);
+        es::BindFramebuffer(es::DRAW_FRAMEBUFFER, draw as u32);
+        Self::signal(&mut self.ready);
+        true
+    }
 }
 
 impl Drawable {
@@ -325,8 +411,8 @@ impl Drawable {
 
     // Capture the renderbuffer bound at presentRenderbuffer:, independently
     // of allocation order or subsequent guest framebuffer bindings.
-    pub(super) unsafe fn select_presented(&mut self) -> bool {
-        let (mut rb, mut prev) = (0, 0);
+    pub(super) unsafe fn select_presented(&mut self, worker: bool) -> bool {
+        let mut rb = 0;
         es::GetIntegerv(es::RENDERBUFFER_BINDING, &mut rb);
         if rb == 0 {
             return false;
@@ -335,6 +421,53 @@ impl Drawable {
         if w <= 0 || h <= 0 {
             return false;
         }
+        if !self.attach(rb as u32, (w, h)) {
+            return false;
+        }
+        self.staged = false;
+        !worker || self.stage()
+    }
+
+    pub(super) unsafe fn stage(&mut self) -> bool {
+        if !self.staged {
+            self.staged = self.snapshot.copy(self.read_fb, self.size);
+        }
+        self.staged
+    }
+
+    pub(super) fn staged(&self) -> bool {
+        self.staged
+    }
+
+    pub(super) unsafe fn present_shared(
+        &mut self,
+        reader: &mut Self,
+        viewport: (i32, i32, i32, i32),
+    ) -> bool {
+        if !self.staged {
+            return false;
+        }
+        Snapshot::wait(&mut self.snapshot.ready);
+        // A resize, resume or context switch may have changed the reader.
+        Snapshot::wait(&mut self.snapshot.consumed);
+        if !reader.attach(self.snapshot.rb, self.size) {
+            return false;
+        }
+        let shown = reader.present(viewport);
+        Snapshot::signal(&mut self.snapshot.consumed);
+        shown
+    }
+
+    fn source(&self) -> u32 {
+        if self.staged {
+            self.snapshot.fb
+        } else {
+            self.read_fb
+        }
+    }
+
+    unsafe fn attach(&mut self, rb: u32, size: (i32, i32)) -> bool {
+        let mut prev = 0;
         es::GetIntegerv(es::READ_FRAMEBUFFER_BINDING, &mut prev);
         if self.read_fb == 0 {
             es::GenFramebuffers(1, &mut self.read_fb);
@@ -347,12 +480,12 @@ impl Drawable {
             es::READ_FRAMEBUFFER,
             es::COLOR_ATTACHMENT0,
             es::RENDERBUFFER,
-            rb as u32,
+            rb,
         );
         let ok = es::CheckFramebufferStatus(es::READ_FRAMEBUFFER) == es::FRAMEBUFFER_COMPLETE;
         es::BindFramebuffer(es::READ_FRAMEBUFFER, prev as u32);
         if ok {
-            self.size = (w, h);
+            self.size = size;
         }
         ok
     }
@@ -360,10 +493,16 @@ impl Drawable {
     pub(super) unsafe fn trace_summary(&self) -> String {
         let mut read = 0;
         es::GetIntegerv(es::READ_FRAMEBUFFER_BINDING, &mut read);
-        if self.read_fb == 0 {
+        if self.read_fb == 0
+            || integer(es::PIXEL_PACK_BUFFER_BINDING) != 0
+            || integer(es::PACK_SKIP_ROWS) != 0
+            || integer(es::PACK_SKIP_PIXELS) != 0
+        {
+            // A diagnostic pixel is a four-byte client buffer, never a PBO
+            // offset or a subrectangle in guest pack storage.
             return String::new();
         }
-        es::BindFramebuffer(es::READ_FRAMEBUFFER, self.read_fb);
+        es::BindFramebuffer(es::READ_FRAMEBUFFER, self.source());
         let (sw, sh) = self.size;
         let mut samples = Vec::new();
         for (fx, fy) in [
@@ -398,10 +537,10 @@ impl Drawable {
         )
     }
 
-    pub(super) unsafe fn present(&self, (x, y, w, h): (i32, i32, i32, i32)) {
+    pub(super) unsafe fn present(&self, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
         let (sw, sh) = self.size;
-        if sw == 0 || sh == 0 {
-            return;
+        if sw == 0 || sh == 0 || w <= 0 || h <= 0 {
+            return false;
         }
         let (mut read, mut draw) = (0, 0);
         es::GetIntegerv(es::READ_FRAMEBUFFER_BINDING, &mut read);
@@ -410,7 +549,7 @@ impl Drawable {
         if scissor {
             es::Disable(es::SCISSOR_TEST);
         }
-        es::BindFramebuffer(es::READ_FRAMEBUFFER, self.read_fb);
+        es::BindFramebuffer(es::READ_FRAMEBUFFER, self.source());
         es::BindFramebuffer(es::DRAW_FRAMEBUFFER, 0);
         let mut mask = [0; 4];
         es::GetBooleanv(es::COLOR_WRITEMASK, mask.as_mut_ptr());
@@ -434,6 +573,7 @@ impl Drawable {
         if scissor {
             es::Enable(es::SCISSOR_TEST);
         }
+        true
     }
 }
 

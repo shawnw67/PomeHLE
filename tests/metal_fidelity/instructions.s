@@ -416,6 +416,89 @@ _pome_ops:
     str d2, [x0], #8  // rev64
     dup v2.8h, v0.h[5]
     str d2, [x0], #8  // dup
+
+    // Additional baseline ARMv8.0 SIMD coverage. Use a 64-byte-aligned
+    // region of a temporary stack allocation initialized from x1 and x2.
+    sub sp, sp, #128
+    add x6, sp, #63
+    and x6, x6, #-64
+    stp x1, x2, [x6]
+    stp x1, x2, [x6, #16]
+    stp x1, x2, [x6, #32]
+    stp x1, x2, [x6, #48]
+    ld2 {v2.16b, v3.16b}, [x6]
+    str d2, [x0], #8  // ld2
+    ld3 {v2.8h, v3.8h, v4.8h}, [x6]
+    str d2, [x0], #8  // ld3
+    ld4 {v2.4s, v3.4s, v4.4s, v5.4s}, [x6]
+    str d2, [x0], #8  // ld4
+    add sp, sp, #128
+    sabd v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // sabd
+    uabd v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // uabd
+    mov v2.16b, v1.16b
+    saba v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // saba
+    mov v2.16b, v0.16b
+    uaba v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // uaba
+    shadd v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // shadd
+    uhadd v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // uhadd
+    srhadd v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // srhadd
+    urhadd v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // urhadd
+    shsub v2.16b, v0.16b, v1.16b
+    str d2, [x0], #8  // shsub
+    uhsub v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // uhsub
+    sabdl v2.8h, v0.8b, v1.8b
+    str d2, [x0], #8  // sabdl
+    uabdl v2.8h, v0.8b, v1.8b
+    str d2, [x0], #8  // uabdl
+    ssubl v2.4s, v0.4h, v1.4h
+    str d2, [x0], #8  // ssubl
+    usubl v2.4s, v0.4h, v1.4h
+    str d2, [x0], #8  // usubl
+    sqdmulh v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // sqdmulh
+    sqdmull v2.4s, v0.4h, v1.4h
+    str d2, [x0], #8  // sqdmull
+    sqdmull2 v2.4s, v0.8h, v1.8h
+    str d2, [x0], #8  // sqdmull2
+    mov v2.16b, v0.16b
+    sqdmlal v2.4s, v0.4h, v1.4h
+    str d2, [x0], #8  // sqdmlal
+    umull v2.4s, v0.4h, v1.4h
+    str d2, [x0], #8  // umull
+    umull2 v2.4s, v0.8h, v1.8h
+    str d2, [x0], #8  // umull2
+    mov v2.16b, v1.16b
+    umlal v2.4s, v0.4h, v1.4h
+    str d2, [x0], #8  // umlal
+    mov v2.16b, v0.16b
+    smlal2 v2.4s, v0.8h, v1.8h
+    str d2, [x0], #8  // smlal2
+    movi v2.16b, #0
+    addv h2, v0.8h
+    str d2, [x0], #8  // addv
+    movi v2.16b, #0
+    saddlv h2, v0.16b
+    str d2, [x0], #8  // saddlv
+    smax v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // smax
+    umin v2.4s, v0.4s, v1.4s
+    str d2, [x0], #8  // umin
+    mul v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // mul
+    mov v2.16b, v0.16b
+    mla v2.8h, v0.8h, v1.8h
+    str d2, [x0], #8  // mla
+    abs v2.16b, v0.16b
+    str d2, [x0], #8  // abs
     mov x30, x14
     msr fpcr, x12
     msr fpsr, x13
@@ -438,4 +521,4 @@ _pome_ops_inputs:
     .quad 0x8000000000000001, 0x0001020304050607
 .globl _pome_ops_names
 _pome_ops_names:
-    .asciz "fp_mode,adds,adds_nzcv,adcs,adcs_nzcv,sbcs,sbcs_nzcv,csneg,ccmp,smulh,umulh,sdiv,udiv,rorv,extr,cls,clz,rbit,rev16,sbfm,bfi,smaddl,umaddl,ldaxr_stlxr,frintn,frinta,frintm,frintp,frintz,frintx,fcvtas,fcvtns,fcvtms,fcvtps,fcvtzs,fcvtzu,fcmp,fcsel,fmadd,fmsub,fpsr,sqadd,sqadd_hi,uqsub,uqsub_hi,sqrdmulh,sqrdmulh_hi,sshl,sshl_hi,tbl,tbl_hi,ext,ext_hi,zip2,zip2_hi,uzp1,uzp1_hi,trn2,trn2_hi,cnt,cnt_hi,sqrshrn,uaddlv,qc,mrs_nzcv,mrs_x16,mrs_x17,mrs_q16,mrs_q31,mrs_fpcr,mrs_fpsr,mrs_rd16,mrs_rd17,mrs_rd30,mrs_rw,mrs_red_zone,mrs_keep_fpcr,mrs_keep_fpsr,mrs_rd3,frinti_down,scvtf_fixed,ucvtf_fixed,fccmp,fminnm_nan,fmaxnm,fsqrt_down,fnmadd,fnmsub,fdiv_down,fp_down_flags,smsubl,umsubl,madd_w,msub,subs_sxtw,csinc_w,csinv,ccmn,asrv,lslv_w,lsrv,ubfx,rev32,ldrsb_indexed,ldursh_unaligned,ldrsw_scaled,ldpsw_post,ldaxrb_stlxrb,ldxrh_stxrh,ldaxp_stlxp_w,clrex_stxr,xtn,xtn2,sqxtun,uqrshrn,ushll2,smull2,smlal,sadalp,addp,tbx_pair,bsl_hi,fmla_vec,fmaxnmv,cmeq,cmge,cmgt,cmhi,cmhs,cmtst,sshr,ushr,srshr,urshr,shl,ushl,srshl,urshl,trn1,zip1,uzp2,rev32_vec,rev64,dup"
+    .asciz "fp_mode,adds,adds_nzcv,adcs,adcs_nzcv,sbcs,sbcs_nzcv,csneg,ccmp,smulh,umulh,sdiv,udiv,rorv,extr,cls,clz,rbit,rev16,sbfm,bfi,smaddl,umaddl,ldaxr_stlxr,frintn,frinta,frintm,frintp,frintz,frintx,fcvtas,fcvtns,fcvtms,fcvtps,fcvtzs,fcvtzu,fcmp,fcsel,fmadd,fmsub,fpsr,sqadd,sqadd_hi,uqsub,uqsub_hi,sqrdmulh,sqrdmulh_hi,sshl,sshl_hi,tbl,tbl_hi,ext,ext_hi,zip2,zip2_hi,uzp1,uzp1_hi,trn2,trn2_hi,cnt,cnt_hi,sqrshrn,uaddlv,qc,mrs_nzcv,mrs_x16,mrs_x17,mrs_q16,mrs_q31,mrs_fpcr,mrs_fpsr,mrs_rd16,mrs_rd17,mrs_rd30,mrs_rw,mrs_red_zone,mrs_keep_fpcr,mrs_keep_fpsr,mrs_rd3,frinti_down,scvtf_fixed,ucvtf_fixed,fccmp,fminnm_nan,fmaxnm,fsqrt_down,fnmadd,fnmsub,fdiv_down,fp_down_flags,smsubl,umsubl,madd_w,msub,subs_sxtw,csinc_w,csinv,ccmn,asrv,lslv_w,lsrv,ubfx,rev32,ldrsb_indexed,ldursh_unaligned,ldrsw_scaled,ldpsw_post,ldaxrb_stlxrb,ldxrh_stxrh,ldaxp_stlxp_w,clrex_stxr,xtn,xtn2,sqxtun,uqrshrn,ushll2,smull2,smlal,sadalp,addp,tbx_pair,bsl_hi,fmla_vec,fmaxnmv,cmeq,cmge,cmgt,cmhi,cmhs,cmtst,sshr,ushr,srshr,urshr,shl,ushl,srshl,urshl,trn1,zip1,uzp2,rev32_vec,rev64,dup,ld2,ld3,ld4,sabd,uabd,saba,uaba,shadd,uhadd,srhadd,urhadd,shsub,uhsub,sabdl,uabdl,ssubl,usubl,sqdmulh,sqdmull,sqdmull2,sqdmlal,umull,umull2,umlal,smlal2,addv,saddlv,smax,umin,mul,mla,abs"

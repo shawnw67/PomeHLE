@@ -266,75 +266,49 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 unsafe { window.make_gl_context_current(gl_ctx) };
             }
         }
-        session.gles.begin_frame()?;
+        session.with_native_session_lock(|s| s.gles.begin_frame())?;
         let tick_started = Instant::now();
         session.with_native_session_lock(|s| s.tick())?;
         fps_tick_total += tick_started.elapsed();
         if let Ok(dir) = std::env::var("POMEHLE_ARM64_SAVE_TEXTURES") {
             if frame_number.is_multiple_of(60) {
                 let _ = std::fs::create_dir_all(&dir);
-                for id in session.gles.texture_ids() {
-                    let path = format!("{dir}/texture-{id}.png");
-                    let _ = session.gles.save_texture_png(id, &path);
-                }
+                session.with_native_session_lock(|s| {
+                    for id in s.gles.texture_ids() {
+                        let path = format!("{dir}/texture-{id}.png");
+                        let _ = s.gles.save_texture_png(id, &path);
+                    }
+                });
             }
         }
         let trace_frame = trace && frame_number.is_multiple_of(60);
-        let mut game_snapshot = None;
-        let (debug_forms, debug_timers) = session.with_native_session_lock(|s| {
-            if trace_frame {
-                (Some(s.debug_form_names()), Some(s.timer_debug()))
-            } else {
-                (None, None)
-            }
-        });
-        // Gameplay diagnostics are read-only getters. In addition to the
-        // 60-frame window trace, log them every 5 frames when GAME_TRACE=1 so
-        // short-lived projectile/damage events remain observable in a real
-        // window run.
-        let debug_hud = session.with_native_session_lock(|s| {
-            if trace_frame || (game_trace && frame_number.is_multiple_of(5)) {
-                let snapshot = s.debug_hud_state();
-                if !trace_frame {
-                    game_snapshot = snapshot.clone();
-                }
-                snapshot
-            } else {
-                None
-            }
-        });
-        let gl_state = if trace_frame {
-            Some(session.gles.debug_state())
-        } else {
-            None
-        };
-        let last_timer_fire =
-            session.with_native_session_lock(|s| s.last_timer_fire().map(str::to_owned));
-        let (width, height, pixels) = session.gles.framebuffer();
-        // Scanning the whole software framebuffer (e.g. 1980x1320) every frame
-        // just to detect an all-clear frame costs milliseconds on Android.
-        // Only do it for diagnostic frames or when the software framebuffer is
-        // actually going to be presented (non-direct-present fallback).
-        let mut colors: Option<usize> = trace_frame.then(|| count_framebuffer_colors(pixels));
-        if let (Some(forms), Some(timers)) = (debug_forms, debug_timers) {
-            let draw_diag = if std::env::var("POMEHLE_ARM64_GLES_RECENT").as_deref() == Ok("1") {
-                session.gles.draw_diagnostics(trace_frame)
-            } else {
-                String::new()
-            };
+        let (width, height, pixels) = session.with_native_session_lock(|s| s.gles.framebuffer());
+        // Scan only diagnostic and software presentation frames.
+        let mut colors = trace_frame.then(|| count_framebuffer_colors(pixels));
+        if trace_frame {
+            let recent = std::env::var("POMEHLE_ARM64_GLES_RECENT").as_deref() == Ok("1");
+            let details = session.with_native_session_lock(|s| {
+                let forms = s.debug_form_names();
+                let timers = s.timer_debug();
+                let hud = s.debug_hud_state();
+                let gl_state = Some(s.gles.debug_state());
+                let draw_diag = if recent { s.gles.draw_diagnostics(true) } else { String::new() };
+                format!(
+                    "calls={} unknown={} gl_state={gl_state:?} forms={forms:?} timers={timers:?} first_draw={:?} timer={:?} hud={hud:?} {draw_diag}",
+                    s.gles.calls,
+                    s.gles.unknown.len(),
+                    s.gles.first_draw,
+                    s.last_timer_fire()
+                )
+            });
             eprintln!(
-                "[arm64-window] frame={frame_number} fb={}x{} colors={} calls={} unknown={} gl_state={gl_state:?} forms={forms:?} timers={timers:?} first_draw={:?} timer={:?} hud={:?} {draw_diag}",
-                width,
-                height,
-                colors.unwrap_or(0),
-                session.gles.calls,
-                session.gles.unknown.len(),
-                session.gles.first_draw,
-                last_timer_fire,
-                debug_hud
+                "[arm64-window] frame={frame_number} fb={width}x{height} colors={} {details}",
+                colors.unwrap_or(0)
             );
-        } else if let Some(hud) = game_snapshot {
-            eprintln!("[arm64-game] frame={frame_number} {hud}");
+        } else if game_trace && frame_number.is_multiple_of(5) {
+            if let Some(hud) = session.with_native_session_lock(|s| s.debug_hud_state()) {
+                eprintln!("[arm64-game] frame={frame_number} {hud}");
+            }
         }
         frame_number = frame_number.wrapping_add(1);
         // Some iOS 11 apps clear the single software framebuffer on every
@@ -342,11 +316,23 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         // Presenting that clear would blank the window, so retain the last
         // frame that actually contained rendered pixels.
         let present_started = Instant::now();
-        if session.gles.is_native_active() {
-            if session.gles.take_presented() || redraw_after_resume {
-                redraw_after_resume = false;
-                let (drawable, viewport) = window.drawable_and_viewport();
-                session.gles.blit_to_window(drawable, viewport);
+        // A worker may present or switch contexts between any two lock
+        // acquisitions. Consume and blit one frame together, then let the
+        // worker run while the window waits for the display.
+        let native = session.with_native_session_lock(|s| {
+            if !s.gles.is_native_active() {
+                return None;
+            }
+            if !s.gles.take_presented() && !redraw_after_resume {
+                return Some(false);
+            }
+            let (drawable, viewport) = window.drawable_and_viewport();
+            let blitted = s.gles.blit_to_window(drawable, viewport);
+            redraw_after_resume = !blitted;
+            Some(blitted)
+        });
+        if let Some(blitted) = native {
+            if blitted {
                 window.swap_buffers();
                 fps_presents += 1;
             }
@@ -375,6 +361,8 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         let fps_elapsed = fps_log_time.elapsed();
         if fps_elapsed >= Duration::from_secs(5) {
             let seconds = fps_elapsed.as_secs_f64();
+            let (gl_calls, diagnostics) = session
+                .with_native_session_lock(|s| (s.gles.calls, s.gles.draw_diagnostics(trace)));
             log!(
                 "[arm64-window] fps {:.1} ({} frames in {:.1}s) tick={:.1}ms present={:.1}ms scale={} gl_calls={} presents={} diag=({})",
                 f64::from(fps_log_frames) / seconds,
@@ -383,9 +371,9 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 fps_tick_total.as_secs_f64() * 1000.0 / f64::from(fps_log_frames.max(1)),
                 fps_present_total.as_secs_f64() * 1000.0 / f64::from(fps_log_frames.max(1)),
                 screen_scale,
-                session.gles.calls,
+                gl_calls,
                 fps_presents,
-                session.gles.draw_diagnostics(trace)
+                diagnostics
             );
             if trace {
                 log!(

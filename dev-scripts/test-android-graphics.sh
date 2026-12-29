@@ -79,7 +79,7 @@ run_suite() {
 }
 device shell "cd '$dir' && chmod 700 pome-tests"
 run_suite 'timeout 120 ./pome-tests --include-ignored --nocapture --test-threads=1 --skip bench_region_readback gpu_tests shader_reuse draw_range range_upload scan_index programmable_gles gles64:: frameworks::opengles:: gles::' \
-    render_pass_attachment_actions readback_invalidation bench_readback_workloads fidelity_color fidelity_metal fidelity_gles_es1 fidelity_gles_ios fidelity_es1_extra fidelity_es2_extra fidelity_es3_context fidelity_es3_draw fidelity_es3_transfer fidelity_es3_layers es1_guest_transfer_bounds es1_guest_string_errors es1_headless_strings_keep_storage blit_to_volume_uses_guest_image_pitch \
+    render_pass_attachment_actions readback_invalidation bench_readback_workloads fidelity_color fidelity_metal fidelity_gles_es1 fidelity_gles_ios fidelity_es1_extra fidelity_es2_extra fidelity_es3_context fidelity_es3_draw fidelity_es3_feedback fidelity_es3_transfer fidelity_es3_layers es1_guest_transfer_bounds es1_guest_string_errors es1_headless_strings_keep_storage blit_to_volume_uses_guest_image_pitch \
     vulkan_indexed_instanced_readback gles_hardware_readback gles_client_vertex_readback gles_client_vertex_bounds index_range_respects_restart_and_unsigned_elements es1_pixel_readback bench_msl_reuse compressed_upload_maps_exactly_the_bound_range | tee "$trace_file"
 # Detect lost or interleaved observations, even when all libtests passed.
 python3 tests/metal_fidelity/compare.py --require-current "$trace_file" \
@@ -89,11 +89,13 @@ run_suite 'timeout 100 ./pome-tests --test-threads=1 abi:: cpu:: libc::math:: dy
 # Each probe owns a native guest, so run in separate processes.
 for probe in fidelity_math::fidelity_short_text fidelity_math::fidelity_math \
              fidelity_math::fidelity_arm64_ios fidelity_format::fidelity_arm64_format \
-             fidelity_eagl::native_eagl_imports \
+             fidelity_eagl::native_eagl_imports fidelity_eagl::native_eagl_present \
+             fidelity_threads::native_eagl_threads fidelity_threads::native_eagl_worker_present \
+             fidelity_eagl::native_eagl_worker_cleanup \
              fidelity_instructions::fidelity_arm64_instructions; do
     run_suite "timeout 60 ./pome-tests --ignored --nocapture --test-threads=1 --exact arm64_session::$probe" "$probe" | tee -a "$trace_file"
 done
-python3 tests/metal_fidelity/compare.py --runtime --require-current "$trace_file" \
+python3 tests/metal_fidelity/compare.py --runtime --require-current --feedback-spec "$trace_file" \
     --ios "${POMEHLE_IOS_TRACE:-tests/metal_fidelity/ios-27.3-a20-pro.txt}"
 run_suite 'timeout 90 ./pome-tests --test-threads=1 dyld64:: mach_o64:: mem64:: objc64:: audio::metadata_tests:: audio::sound_test:: ios_version:: arm64_session::symbol_index arm64_session::fidelity_math::rounding_modes_and_inexact arm64_session::darwin_format:: arm64_session::audio_session64:: arm64_msl::' \
     hle_index_resolves_constants_only_in_dispatch_patterns rounding_modes_and_inexact checked_buffer_respects_object_size numbered_arguments_read_only_referenced_slots foundation_unichars_across_guest_pages foundation_combines_only_adjacent_surrogates bytes_and_stars bounded_count_and_floats objc64::tests::

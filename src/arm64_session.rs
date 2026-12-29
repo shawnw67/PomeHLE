@@ -2355,6 +2355,8 @@ mod fidelity_format;
 #[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
 mod fidelity_eagl;
 #[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
+mod fidelity_threads;
+#[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
 mod fidelity_instructions;
 #[cfg(all(test, target_arch = "aarch64", unix))]
 mod fidelity_math;
@@ -11496,6 +11498,17 @@ impl Arm64Session {
                             h
                         );
                     }
+                }
+                #[cfg(target_os = "android")]
+                if matches!(
+                    method,
+                    crate::objc64::NativeMethod::EaglRenderbufferStorage
+                        | crate::objc64::NativeMethod::EaglPresent
+                ) {
+                    // Another guest thread may have made the most recent GL
+                    // call. ObjC drawable operations also use context state.
+                    self.gles.activate(self.objc.current_eagl_context());
+                    self.gles.begin_frame()?;
                 }
                 if matches!(method, crate::objc64::NativeMethod::EaglRenderbufferStorage) {
                     let (w, h) = self.backing_pixel_size();

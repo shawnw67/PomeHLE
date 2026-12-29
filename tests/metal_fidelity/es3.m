@@ -20,6 +20,8 @@ static void gles3_result(const char *name, uint32_t a, uint32_t b, uint32_t c, u
 #include "es3_draw.inc"
 #include "es3_transfer.inc"
 #include "es3_layers.inc"
+#include "es3_feedback.inc"
+#include "es3_threads.inc"
 
 static void probe_context(void) {
     EAGLContext *saved = [EAGLContext currentContext];
@@ -126,5 +128,7 @@ void probe_es3(void) {
     probe_es3_draw();
     probe_es3_transfer();
     probe_es3_layers();
+    probe_es3_feedback();
+    probe_es3_threads();
 }
 #pragma clang diagnostic pop

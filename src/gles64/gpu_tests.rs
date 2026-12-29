@@ -9,6 +9,8 @@ mod es2_extra;
 mod es3_context;
 #[path = "es3_draw.rs"]
 mod es3_draw;
+#[path = "es3_feedback.rs"]
+mod es3_feedback;
 #[path = "es3_layers.rs"]
 mod es3_layers;
 #[path = "es3_transfer.rs"]
@@ -324,7 +326,7 @@ unsafe fn exercise() {
         );
         assert_eq!(g("glGetError", &[]), 0);
         g("glBindRenderbuffer", &[0x8d41, spare as u64]);
-        ctx.borrow().0.blit_to_window((32, 32), (0, 0, 32, 32));
+        assert!(ctx.borrow_mut().0.blit_to_window((32, 32), (0, 0, 32, 32)));
         assert_eq!(g("glIsEnabled", &[0xc11]), 1);
         g("glDisable", &[0xc11]);
         let mut binding = 0i32;

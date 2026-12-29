@@ -15,7 +15,7 @@ const MINOR_VERSION: u32 = 0x821c;
 #[cfg(target_os = "android")]
 #[derive(Default)]
 pub(super) struct LocalState {
-    drawable: programmable::Drawable,
+    pub(super) drawable: programmable::Drawable,
     arrays: programmable::ClientArrays,
     invalid_enum: bool,
     invalid_value: bool,
@@ -34,6 +34,13 @@ impl Gles64 {
         } else {
             return false;
         };
+        let old = objc.current_eagl_context();
+        if old != 0 && old != id && self.presented && self.presented_by == old {
+            self.activate(old);
+            if android_host_egl::ensure().is_err() || !self.stage_pending() {
+                return false;
+            }
+        }
         if !self.contexts.bind(id, group) {
             return false;
         }
@@ -44,7 +51,7 @@ impl Gles64 {
     // GL driver state follows EGL. Move the emulator's associated state
     // as well, including when guest threads alternate on the session lock.
     #[cfg(target_os = "android")]
-    fn activate(&mut self, id: u64) {
+    pub(crate) fn activate(&mut self, id: u64) {
         if self.active_guest == id {
             return;
         }

@@ -10,10 +10,48 @@ use PomeHLE_gl_bindings::gles30 as gl;
 #[test]
 #[ignore = "owns the native guest session and an Android EGL context"]
 fn native_eagl_imports() {
-    crate::gles64::with_es3_test_context(|| check_imports().unwrap());
+    crate::gles64::with_es3_test_context(|| with_session(check_imports).unwrap());
 }
 
-fn check_imports() -> Result<(), String> {
+#[test]
+#[ignore = "owns the native guest session and an Android EGL context"]
+fn native_eagl_present() {
+    crate::gles64::with_es3_test_context(|| with_session(check_present).unwrap());
+}
+
+#[test]
+#[ignore = "requires an isolated Android EGL process"]
+fn native_eagl_worker_cleanup() {
+    use crate::gles64::Gles64;
+    crate::gles64::with_es3_test_context(|| {
+        crate::gles64::init_android_host_egl();
+        let before = Gles64::worker_egl_counts();
+        for _ in 0..8 {
+            std::thread::spawn(|| {
+                let mut mem = crate::mem64::Mem64::new_native();
+                let mut gl_state = Gles64::new(&mut mem).unwrap();
+                gl_state.enable_programmable();
+                gl_state.enable_native_gles();
+                for _ in 0..2 {
+                    gl_state.begin_frame().unwrap();
+                    let mut value = 0;
+                    unsafe {
+                        gl::GetIntegerv(gl::UNPACK_ALIGNMENT, &mut value);
+                    }
+                    assert_eq!(value, 4);
+                }
+            })
+            .join()
+            .unwrap();
+        }
+        let after = Gles64::worker_egl_counts();
+        let delta = std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]);
+        println!("worker EGL allocations and releases {delta:?}");
+        assert_eq!(delta, [8, 8, delta[2], delta[2]]);
+    });
+}
+
+fn with_session(probe: fn(&mut Arm64Session) -> Result<(), String>) -> Result<(), String> {
     struct Detach;
     impl Drop for Detach {
         fn drop(&mut self) {
@@ -27,6 +65,10 @@ fn check_imports() -> Result<(), String> {
     crate::gles64::init_android_host_egl();
     s.gles.enable_programmable();
     s.gles.enable_native_gles();
+    probe(&mut s)
+}
+
+fn check_imports(s: &mut Arm64Session) -> Result<(), String> {
     let class = s.objc.class_address("EAGLContext").unwrap();
     let msg = s.dyld.trampoline_for("_objc_msgSend", &mut s.mem)?;
     macro_rules! send {
@@ -226,5 +268,137 @@ fn check_imports() -> Result<(), String> {
     println!("EAGL shared pixel readback and framebuffer restore passed");
     call!("_objc_storeStrong", slot, 0);
     assert_eq!(send!(class, "setCurrentContext:", 0), 1);
+    Ok(())
+}
+
+// The window consumes a frame after the game has changed EAGL contexts.
+// Both contexts use independent namespaces, even if the GL names coincide.
+fn check_present(s: &mut Arm64Session) -> Result<(), String> {
+    s.set_screen_size((32, 32));
+    let class = s.objc.class_address("EAGLContext").unwrap();
+    let layer_class = s.objc.class_address("CAEAGLLayer").unwrap();
+    let out = STACK_BASE + 256;
+    macro_rules! call {
+        ($name:literal $(, $arg:expr)*) => {{
+            let pc = s.dyld.trampoline_for($name, &mut s.mem)?;
+            s.call_guest(pc, &[$($arg as u64),*])?
+        }};
+    }
+    macro_rules! send {
+        ($obj:expr, $sel:literal $(, $arg:expr)*) => {{
+            let sel = s.objc.intern_selector(&mut s.mem, $sel)?;
+            call!("_objc_msgSend", $obj, sel $(, $arg)*)
+        }};
+    }
+    macro_rules! pixel {
+        () => {{
+            s.mem.write_u32(out, 0).unwrap();
+            call!(
+                "_glReadPixels",
+                16,
+                16,
+                1,
+                1,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                out
+            );
+            assert_eq!(call!("_glGetError"), 0);
+            s.mem.read_u32(out).unwrap().to_le_bytes()
+        }};
+    }
+
+    let a = send!(class, "alloc");
+    let a = send!(a, "initWithAPI:", 3);
+    let b = send!(class, "alloc");
+    let b = send!(b, "initWithAPI:", 3);
+    assert_ne!(a, 0);
+    assert_ne!(b, 0);
+    assert_ne!(send!(a, "sharegroup"), send!(b, "sharegroup"));
+    for (owner, next, channel) in [(a, b, 0), (b, a, 1)] {
+        assert_eq!(send!(class, "setCurrentContext:", owner), 1);
+        let layer = send!(layer_class, "new");
+        assert_ne!(layer, 0);
+        call!("_glGenRenderbuffers", 1, out);
+        let rb = s.mem.read_u32(out).unwrap();
+        call!("_glBindRenderbuffer", gl::RENDERBUFFER, rb);
+        assert_eq!(
+            send!(
+                owner,
+                "renderbufferStorage:fromDrawable:",
+                gl::RENDERBUFFER,
+                layer
+            ),
+            1
+        );
+        call!("_glGenFramebuffers", 1, out);
+        let fb = s.mem.read_u32(out).unwrap();
+        call!("_glBindFramebuffer", gl::FRAMEBUFFER, fb);
+        call!(
+            "_glFramebufferRenderbuffer",
+            gl::FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            gl::RENDERBUFFER,
+            rb
+        );
+        assert_eq!(
+            call!("_glCheckFramebufferStatus", gl::FRAMEBUFFER),
+            gl::FRAMEBUFFER_COMPLETE as u64
+        );
+        let mut color = [0.0_f32, 0.0, 0.0, 1.0];
+        color[channel] = 1.0;
+        call!("_glClearBufferfv", gl::COLOR, 0, color.as_ptr());
+        let expected = color.map(|v| (v * 255.0) as u8);
+        assert_eq!(pixel!(), expected);
+        assert_eq!(send!(owner, "presentRenderbuffer:", gl::RENDERBUFFER), 1);
+
+        call!("_glPixelStorei", gl::PACK_SKIP_ROWS, 1);
+        assert!(!s.gles.draw_diagnostics(true).contains("present_px="));
+        call!("_glGetIntegerv", gl::PACK_SKIP_ROWS, out);
+        assert_eq!(s.mem.read_u32(out), Some(1));
+        call!("_glPixelStorei", gl::PACK_SKIP_ROWS, 0);
+        // Test both a pure context switch and guest reuse before the switch.
+        if channel == 1 {
+            let yellow = [1.0_f32, 1., 0., 1.];
+            call!("_glClearBufferfv", gl::COLOR, 0, yellow.as_ptr());
+            assert_eq!(pixel!(), [255, 255, 0, 255]);
+        }
+        assert_eq!(send!(class, "setCurrentContext:", next), 1);
+        call!("_glBindFramebuffer", gl::FRAMEBUFFER, 0);
+        let blue = [0.0_f32, 0.0, 1.0, 1.0];
+        call!("_glClearBufferfv", gl::COLOR, 0, blue.as_ptr());
+        assert_eq!(pixel!(), [0, 0, 255, 255]);
+        call!("_glEnable", gl::SCISSOR_TEST);
+        call!("_glScissor", 0, 0, 1, 1);
+        assert!(s.gles.take_presented());
+        assert!(s.gles.blit_to_window((32, 32), (0, 0, 32, 32)));
+        assert_eq!(send!(class, "currentContext"), next);
+        assert_eq!(call!("_glIsEnabled", gl::SCISSOR_TEST), 1);
+        for binding in [gl::READ_FRAMEBUFFER_BINDING, gl::DRAW_FRAMEBUFFER_BINDING] {
+            s.mem.write_u32(out, u32::MAX).unwrap();
+            call!("_glGetIntegerv", binding, out);
+            assert_eq!(s.mem.read_u32(out), Some(0));
+        }
+        assert_eq!(
+            pixel!(),
+            expected,
+            "window lost the presenting context's frame"
+        );
+        call!("_glDisable", gl::SCISSOR_TEST);
+        assert!(!s.gles.take_presented());
+        assert_eq!(send!(class, "setCurrentContext:", owner), 1);
+        call!("_glGetIntegerv", gl::FRAMEBUFFER_BINDING, out);
+        assert_eq!(s.mem.read_u32(out), Some(fb));
+        assert_eq!(
+            pixel!(),
+            if channel == 0 {
+                expected
+            } else {
+                [255, 255, 0, 255]
+            }
+        );
+    }
+    assert_eq!(send!(class, "setCurrentContext:", 0), 1);
+    println!("EAGL deferred presentation across independent contexts passed in both directions");
     Ok(())
 }
