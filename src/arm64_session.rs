@@ -44,6 +44,168 @@ static NATIVE_SESSION_PTR: AtomicPtr<Arm64Session> = AtomicPtr::new(std::ptr::nu
 static NATIVE_THREADS: OnceLock<std::sync::Arc<crate::arm64_native::NativeThreadRuntime>> =
     OnceLock::new();
 
+static SVC_TRACE_ON: OnceLock<bool> = OnceLock::new();
+static FAST_SVC_COUNTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static SLOW_SVC_MAP: OnceLock<std::sync::Mutex<HashMap<(u64, String, u64), u64>>> = OnceLock::new();
+static MUTEX_SAMPLE_MAP: OnceLock<std::sync::Mutex<HashMap<(u64, u64, u64), u64>>> =
+    OnceLock::new();
+static LAST_SVC_FLUSH: OnceLock<std::sync::Mutex<std::time::Instant>> = OnceLock::new();
+
+fn svc_trace_on() -> bool {
+    *SVC_TRACE_ON.get_or_init(|| std::env::var_os("POMEHLE_ARM64_SVC_TRACE").is_some())
+}
+
+fn fast_op_label(op: u8) -> &'static str {
+    match op {
+        1 => "FAST_OP_USLEEP",
+        2 => "FAST_OP_NANOSLEEP",
+        3 => "FAST_OP_SCHED_YIELD",
+        4 => "FAST_OP_PTHREAD_SELF",
+        5 => "FAST_OP_PTHREAD_GET_STACKADDR",
+        6 => "FAST_OP_PTHREAD_GET_STACKSIZE",
+        7 => "FAST_OP_PTHREAD_GETSPECIFIC",
+        8 => "FAST_OP_PTHREAD_SETSPECIFIC",
+        9 => "FAST_OP_MUTEX_LOCK",
+        10 => "FAST_OP_MUTEX_TRYLOCK",
+        11 => "FAST_OP_CPP_MUTEX_TRYLOCK",
+        12 => "FAST_OP_MUTEX_UNLOCK",
+        14 => "FAST_OP_COND_WAIT",
+        17 => "FAST_OP_COND_SIGNAL",
+        18 => "FAST_OP_COND_BROADCAST",
+        21 => "FAST_OP_DISPATCH_SEM_SIGNAL",
+        22 => "FAST_OP_MACH_SEM_SIGNAL",
+        23 => "FAST_OP_POSIX_SEM_POST",
+        24 => "FAST_OP_POSIX_SEM_WAIT",
+        25 => "FAST_OP_MACH_SEM_WAIT",
+        26 => "FAST_OP_PTHREAD_JOIN",
+        30 => "FAST_OP_POWF",
+        31 => "FAST_OP_LOG2F",
+        32 => "FAST_OP_LOGF",
+        33 => "FAST_OP_LOG10F",
+        34 => "FAST_OP_EXPF",
+        35 => "FAST_OP_EXP2F",
+        36 => "FAST_OP_SINF",
+        37 => "FAST_OP_COSF",
+        38 => "FAST_OP_TANF",
+        39 => "FAST_OP_ASINF",
+        40 => "FAST_OP_ACOSF",
+        41 => "FAST_OP_ATANF",
+        42 => "FAST_OP_ATAN2F",
+        43 => "FAST_OP_SQRTF",
+        44 => "FAST_OP_FLOORF",
+        45 => "FAST_OP_CEILF",
+        46 => "FAST_OP_ROUNDF",
+        47 => "FAST_OP_FMODF",
+        48 => "FAST_OP_FABSF",
+        49 => "FAST_OP_POW",
+        50 => "FAST_OP_LOG",
+        51 => "FAST_OP_LOG2",
+        52 => "FAST_OP_EXP",
+        53 => "FAST_OP_SIN",
+        54 => "FAST_OP_COS",
+        55 => "FAST_OP_TAN",
+        56 => "FAST_OP_ATAN2",
+        57 => "FAST_OP_SQRT",
+        58 => "FAST_OP_FLOOR",
+        59 => "FAST_OP_CEIL",
+        60 => "FAST_OP_FMOD",
+        61 => "FAST_OP_FABS",
+        _ => "fast_other",
+    }
+}
+
+fn flush_svc_trace(session: &Arm64Session) {
+    let last = LAST_SVC_FLUSH.get_or_init(|| std::sync::Mutex::new(std::time::Instant::now()));
+    let mut g = last.lock().unwrap();
+    if g.elapsed().as_secs_f64() < 5.0 {
+        return;
+    }
+    *g = std::time::Instant::now();
+    let mut items: Vec<((u64, String, u64), u64)> = SLOW_SVC_MAP
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .drain()
+        .collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1));
+    let slide = session.image_records.first().map(|r| r.slide).unwrap_or(0);
+    let top: Vec<String> = items
+        .into_iter()
+        .take(20)
+        .map(|((tid, name, lr), n)| {
+            format!(
+                "(tid={:#x} {} lr={:#x} n={})",
+                tid.wrapping_sub(slide),
+                name,
+                lr,
+                n
+            )
+        })
+        .collect();
+    let mut fast: Vec<(usize, u64)> = FAST_SVC_COUNTS
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i, c.swap(0, Ordering::Relaxed)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    fast.sort_by(|a, b| b.1.cmp(&a.1));
+    let ftop: Vec<String> = fast
+        .into_iter()
+        .take(10)
+        .map(|(op, n)| format!("{}={}", fast_op_label(op as u8), n))
+        .collect();
+    log!("[arm64-svc-trace] slow_top={top:?} fast={ftop:?}");
+    let mut mitems: Vec<((u64, u64, u64), u64)> = MUTEX_SAMPLE_MAP
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .drain()
+        .collect();
+    mitems.sort_by(|a, b| b.1.cmp(&a.1));
+    let mtop: Vec<String> = mitems
+        .into_iter()
+        .take(10)
+        .map(|((tid, lr, m), n)| {
+            format!(
+                "(tid={:#x} lr={:#x} m={:#x} n={})",
+                tid.wrapping_sub(slide),
+                lr,
+                m,
+                n
+            )
+        })
+        .collect();
+    log!("[arm64-svc-trace] mutex_lr_top={mtop:?}");
+    let rd_u64 = |a: u64| -> u64 {
+        session
+            .mem
+            .read_bytes(a, 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0)
+    };
+    let q_slot = slide.wrapping_add(0x100614150);
+    let q_ref = rd_u64(q_slot);
+    let q = rd_u64(q_ref);
+    if q != 0 {
+        let hdr = session.mem.read_bytes(q, 0xd0).unwrap_or_default();
+        let b = |o: usize| hdr.get(o).copied().unwrap_or(0);
+        let b9 = b(9);
+        let b8 = b(8);
+        let b10 = b(0xa);
+        let q0 = rd_u64(q);
+        let c4 = u32::from_le_bytes([b(0xc4), b(0xc5), b(0xc6), b(0xc7)]);
+        let n90 = u32::from_le_bytes([b(0x90), b(0x91), b(0x92), b(0x93)]);
+        let list_hex = session
+            .mem
+            .read_bytes(q0, 96)
+            .map(|v| v.iter().map(|x| format!("{x:02x}")).collect::<String>())
+            .unwrap_or_default();
+        log!("[arm64-q-dump] q={q:#x} b8={b8} b9={b9} b10={b10} c4={c4} n90={n90} q0={q0:#x} list={list_hex}");
+    } else {
+        log!("[arm64-q-dump] q_slot={q_slot:#x} q_ref={q_ref:#x} q=0");
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 extern "C" fn arm64_native_hle_dispatch(
     svc_index: u32,
@@ -56,6 +218,39 @@ extern "C" fn arm64_native_hle_dispatch(
     let f = unsafe { &mut *frame };
     let fast_op = NATIVE_SVC_FAST_OP[svc_index as usize].load(Ordering::Relaxed);
     if fast_op != 0 {
+        #[cfg(test)]
+        {
+            let lock = NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);
+            lock.lock();
+            if let Some(session) = unsafe { NATIVE_SESSION_PTR.load(Ordering::Acquire).as_mut() } {
+                if let Some(symbol) = session.dyld.symbol_for_svc(svc_index) {
+                    session
+                        .trace
+                        .push(format!("{symbol} (native #{svc_index})"));
+                }
+            }
+            lock.unlock();
+        }
+        if svc_trace_on() && (fast_op as usize) < 64 {
+            FAST_SVC_COUNTS[fast_op as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        if svc_trace_on()
+            && fast_op == crate::arm64_native::FAST_OP_MUTEX_LOCK
+            && FAST_SVC_COUNTS[fast_op as usize].load(Ordering::Relaxed) % 4096 == 0
+        {
+            let sptr = NATIVE_SESSION_PTR.load(Ordering::Acquire);
+            let slide = if sptr.is_null() {
+                0
+            } else {
+                unsafe { (*sptr).image_records.first().map(|r| r.slide).unwrap_or(0) }
+            };
+            *MUTEX_SAMPLE_MAP
+                .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap()
+                .entry((get_current_guest_tid(), f.lr.wrapping_sub(slide), f.x[0]))
+                .or_insert(0) += 1;
+        }
         // 100% lock-free fast path: zero RawSessionLock acquisitions, zero
         // syscalls, zero Arc clones, zero string comparisons!
         match fast_op {
@@ -264,64 +459,18 @@ extern "C" fn arm64_native_hle_dispatch(
                     }
                     return;
                 }
-                FAST_OP_MUTEX_LOCK => {
-                    f.x[0] = rt.mutex_lock(f.x[0], tid, false) as u64;
-                    return;
-                }
-                FAST_OP_MUTEX_TRYLOCK => {
-                    f.x[0] = rt.mutex_trylock(f.x[0], tid) as u64;
-                    return;
-                }
-                FAST_OP_CPP_MUTEX_TRYLOCK => {
-                    f.x[0] = if rt.mutex_trylock(f.x[0], tid) == 0 {
-                        1
-                    } else {
-                        0
-                    };
-                    return;
-                }
-                FAST_OP_MUTEX_UNLOCK => {
-                    f.x[0] = rt.mutex_unlock(f.x[0], tid) as u64;
-                    return;
-                }
-                FAST_OP_MUTEX_DESTROY => {
-                    rt.mutex_destroy(f.x[0]);
-                    f.x[0] = 0;
-                    return;
+                FAST_OP_MUTEX_LOCK
+                | FAST_OP_MUTEX_TRYLOCK
+                | FAST_OP_CPP_MUTEX_TRYLOCK
+                | FAST_OP_MUTEX_UNLOCK => {
+                    // First use checks the Darwin signature via Mem64 on the slow path.
+                    if let Some(result) = rt.mutex_op(fast_op, f.x[0], tid) {
+                        f.x[0] = result;
+                        return;
+                    }
                 }
                 FAST_OP_COND_WAIT => {
                     f.x[0] = rt.cond_wait(f.x[0], f.x[1], tid, None) as u64;
-                    return;
-                }
-                FAST_OP_COND_TIMEDWAIT_REL => {
-                    let dur = if f.x[2] != 0 {
-                        let secs = unsafe { *(f.x[2] as *const i64) }.max(0) as u64;
-                        let nsecs =
-                            unsafe { *((f.x[2] + 8) as *const i64) }.clamp(0, 999_999_999) as u32;
-                        Some(
-                            std::time::Duration::new(secs, nsecs)
-                                .min(std::time::Duration::from_secs(1)),
-                        )
-                    } else {
-                        Some(std::time::Duration::from_millis(16))
-                    };
-                    f.x[0] = rt.cond_wait(f.x[0], f.x[1], tid, dur) as u64;
-                    return;
-                }
-                FAST_OP_COND_TIMEDWAIT => {
-                    let dur = if f.x[2] != 0 {
-                        let secs = unsafe { *(f.x[2] as *const i64) }.max(0) as u64;
-                        let nsecs =
-                            unsafe { *((f.x[2] + 8) as *const i64) }.clamp(0, 999_999_999) as u32;
-                        let target = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
-                        target
-                            .duration_since(std::time::SystemTime::now())
-                            .unwrap_or(std::time::Duration::ZERO)
-                            .min(std::time::Duration::from_millis(16))
-                    } else {
-                        std::time::Duration::ZERO
-                    };
-                    f.x[0] = rt.cond_wait(f.x[0], f.x[1], tid, Some(dur)) as u64;
                     return;
                 }
                 FAST_OP_COND_SIGNAL => {
@@ -332,86 +481,37 @@ extern "C" fn arm64_native_hle_dispatch(
                     f.x[0] = rt.cond_signal(f.x[0], true) as u64;
                     return;
                 }
-                FAST_OP_CPP_COND_WAIT => {
-                    let mutex_ptr = if f.x[1] != 0 {
-                        unsafe { *(f.x[1] as *const u64) }
-                    } else {
-                        0
-                    };
-                    f.x[0] = rt.cond_wait(f.x[0], mutex_ptr, tid, None) as u64;
-                    return;
-                }
-                FAST_OP_CPP_COND_TIMEDWAIT => {
-                    let mutex_ptr = if f.x[1] != 0 {
-                        unsafe { *(f.x[1] as *const u64) }
-                    } else {
-                        0
-                    };
-                    let target_ns = f.x[2] as i64;
-                    let dur = if target_ns > 0 {
-                        let target = std::time::UNIX_EPOCH
-                            + std::time::Duration::from_nanos(target_ns as u64);
-                        target
-                            .duration_since(std::time::SystemTime::now())
-                            .unwrap_or(std::time::Duration::ZERO)
-                            .min(std::time::Duration::from_millis(16))
-                    } else {
-                        std::time::Duration::ZERO
-                    };
-                    f.x[0] = rt.cond_wait(f.x[0], mutex_ptr, tid, Some(dur)) as u64;
-                    return;
-                }
                 FAST_OP_DISPATCH_SEM_SIGNAL => {
-                    f.x[0] = rt.semaphore_signal(f.x[0]) as u64;
+                    f.x[0] = rt
+                        .semaphore_signal(f.x[0], false)
+                        .map(u64::from)
+                        .unwrap_or(u64::MAX);
+                    return;
+                }
+                FAST_OP_POSIX_SEM_POST => {
+                    f.x[0] = if rt.semaphore_signal(f.x[0], true).is_some() {
+                        0
+                    } else {
+                        u64::MAX
+                    };
                     return;
                 }
                 FAST_OP_MACH_SEM_SIGNAL => {
-                    let _ = rt.semaphore_signal(f.x[0] as u32 as u64);
-                    f.x[0] = 0;
-                    return;
-                }
-                FAST_OP_DISPATCH_SEM_WAIT => {
-                    if f.x[1] == u64::MAX {
-                        let session_ptr = NATIVE_SESSION_PTR.load(Ordering::Acquire);
-                        let lock = NATIVE_SESSION_LOCK.get_or_init(RawSessionLock::new);
-                        loop {
-                            if rt.semaphore_wait(f.x[0], Some(std::time::Duration::from_millis(5)))
-                            {
-                                f.x[0] = 0;
-                                return;
-                            }
-                            if !session_ptr.is_null() {
-                                lock.lock();
-                                let blk = unsafe { (*session_ptr).pending_blocks.pop_front() };
-                                if let Some(block) = blk {
-                                    let _ = unsafe { (&mut *session_ptr).invoke_block(block) };
-                                }
-                                lock.unlock();
-                            }
-                        }
+                    f.x[0] = if rt.semaphore_signal(f.x[0] as u32 as u64, false).is_some() {
+                        0
                     } else {
-                        let dur = if f.x[1] == 0 {
-                            std::time::Duration::ZERO
-                        } else {
-                            std::time::Duration::from_nanos(f.x[1])
-                                .min(std::time::Duration::from_millis(16))
-                        };
-                        f.x[0] = if rt.semaphore_wait(f.x[0], Some(dur)) {
-                            0
-                        } else {
-                            1
-                        };
-                        return;
-                    }
-                }
-                FAST_OP_POSIX_SEM_WAIT => {
-                    let _ = rt.semaphore_wait(f.x[0], None);
-                    f.x[0] = 0;
+                        4
+                    };
                     return;
                 }
-                FAST_OP_MACH_SEM_WAIT => {
-                    let _ = rt.semaphore_wait(f.x[0] as u32 as u64, None);
-                    f.x[0] = 0;
+                FAST_OP_POSIX_SEM_WAIT | FAST_OP_MACH_SEM_WAIT => {
+                    let posix = fast_op == FAST_OP_POSIX_SEM_WAIT;
+                    let handle = if posix { f.x[0] } else { f.x[0] as u32 as u64 };
+                    f.x[0] = if rt.semaphore_wait(handle, None, posix) == Some(true) {
+                        0
+                    } else {
+                        4
+                    };
                     return;
                 }
                 FAST_OP_PTHREAD_JOIN => {
@@ -432,6 +532,11 @@ extern "C" fn arm64_native_hle_dispatch(
     }
     let lock = NATIVE_SESSION_LOCK.get_or_init(RawSessionLock::new);
     lock.lock();
+    let session_ptr = NATIVE_SESSION_PTR.load(Ordering::Acquire);
+    if session_ptr.is_null() {
+        lock.unlock();
+        return;
+    }
     let session = unsafe { &mut *session_ptr };
     let prev_tid = session.current_thread;
     let prev_pthread_self = session.pthread_self;
@@ -453,6 +558,20 @@ extern "C" fn arm64_native_hle_dispatch(
         session.cpu.set_vector_reg(i, f.q[i]);
     }
     session.native_unwind_target = None;
+    if svc_trace_on() {
+        let sym = session
+            .dyld
+            .symbol_for_svc(svc_index)
+            .unwrap_or("?")
+            .to_string();
+        let slide = session.image_records.first().map(|r| r.slide).unwrap_or(0);
+        *SLOW_SVC_MAP
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .entry((tid, sym, f.lr.wrapping_sub(slide)))
+            .or_insert(0) += 1;
+    }
     let prof_t0 = if tick_profile_enabled() {
         let idx = svc_index as usize;
         if session.svc_prof_counts.len() <= idx {
@@ -463,23 +582,69 @@ extern "C" fn arm64_native_hle_dispatch(
     } else {
         None
     };
-    if let Err(err) = session.dispatch_svc(svc_index, f.lr) {
-        let name = session.dyld.symbol_for_svc(svc_index).unwrap_or("?");
-        log!("[arm64-native] HLE error in {name}: {err}");
-    }
+    let guest_lr = f.lr;
+    let pre_dispatch_x = f.x;
+    let pre_dispatch_q = f.q;
+    let wl_releases_before = WITHOUT_LOCK_RELEASES.with(|c| c.get());
+    dispatch_with_boundary(f, || {
+        if session.native_failure.get().is_some() {
+            return true;
+        }
+        if let Err(err) = session.dispatch_svc(svc_index, guest_lr) {
+            let name = session.dyld.symbol_for_svc(svc_index).unwrap_or("?");
+            log!("[arm64-native] HLE error in {name}: {err}");
+            if matches!(
+                name,
+                "_abort" | "___assert_rtn" | CPP_CXA_THROW | CPP_CXA_RETHROW | CPP_UNWIND_RESUME
+            ) {
+                let _ = session.native_failure.set(err);
+            }
+        }
+        session.native_failure.get().is_some()
+    });
     if let Some(t0) = prof_t0 {
         PROF_SVC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     let unwind_target = session.native_unwind_target.take();
-    for i in 0..9 {
-        f.x[i] = session.cpu.reg(i);
-    }
-    for i in 0..8 {
-        f.q[i] = session.cpu.vector_reg(i);
+    let failed = session.native_failure.get().is_some();
+    if !failed {
+        if WITHOUT_LOCK_RELEASES.with(|c| c.get()) == wl_releases_before {
+            for i in 0..9 {
+                f.x[i] = session.cpu.reg(i);
+            }
+            for i in 0..8 {
+                f.q[i] = session.cpu.vector_reg(i);
+            }
+        } else {
+            // This handler released NATIVE_SESSION_LOCK mid-dispatch (blocking
+            // cond/mutex/semaphore wait or nested guest callback), so shared
+            // `session.cpu` may have been written by other threads before the
+            // lock was re-acquired. Copy back the full AAPCS64 return register
+            // set — `x0..x1` (128-bit/pair integer returns like `NSRange`) and
+            // `q0..q3` (HFA struct returns like `CGPoint`, `CGSize`, `CGRect`)
+            // — which the handler updated under the re-acquired lock, while
+            // keeping incoming `x2..x8` and `q4..q7` isolated from other
+            // threads' register banks.
+            for i in 0..2 {
+                f.x[i] = session.cpu.reg(i);
+            }
+            for i in 2..9 {
+                f.x[i] = pre_dispatch_x[i];
+            }
+            for i in 0..4 {
+                f.q[i] = session.cpu.vector_reg(i);
+            }
+            for i in 4..8 {
+                f.q[i] = pre_dispatch_q[i];
+            }
+        }
     }
     session.current_thread = prev_tid;
     session.pthread_self = prev_pthread_self;
     lock.unlock();
+    if failed {
+        return;
+    }
     if let Some((target_pc, target_sp, target_regs)) = unwind_target {
         unsafe { jump_to_native_landing_pad(target_pc, target_sp, &target_regs) };
     }
@@ -598,18 +763,34 @@ const CPP_CXA_FREE_EXCEPTION: &str = "___cxa_free_exception";
 const CPP_CXA_RETHROW: &str = "___cxa_rethrow";
 const CPP_UNWIND_RESUME: &str = "__Unwind_Resume";
 
+// Guest Mach time uses nanosecond ticks. Reserve zero for NOW and MAX for FOREVER.
+fn dispatch_time(base: u64, delta: i64, now: u64) -> u64 {
+    match base {
+        DISPATCH_TIME_FOREVER => DISPATCH_TIME_FOREVER,
+        0 => now.saturating_add_signed(delta).max(1),
+        t => t.saturating_add_signed(delta).max(1),
+    }
+}
+
+#[test]
+fn dispatch_time_uses_relative_nanoseconds_and_preserves_sentinels() {
+    assert_eq!(dispatch_time(0, 35_000_000, 137), 35_000_137);
+    assert_eq!(dispatch_time(30, -7, 137), 23);
+    assert_eq!(dispatch_time(5, -7, 137), 1);
+    assert_eq!(dispatch_time(u64::MAX - 4, 9, 137), u64::MAX);
+    assert_eq!(
+        dispatch_time(DISPATCH_TIME_FOREVER, -1, 137),
+        DISPATCH_TIME_FOREVER
+    );
+}
+
 // libdispatch constants used by `_dispatch_semaphore_wait`.
 const DISPATCH_TIME_FOREVER: u64 = u64::MAX;
 /// `KERN_OPERATION_TIMED_OUT`, the non-zero result libdispatch expects when a
 /// timed wait did not acquire the semaphore.
 const DISPATCH_TIMED_OUT: i64 = 49;
 
-/// Darwin's `PTHREAD_MUTEX_INITIALIZER` signature (`_PTHREAD_MUTEX_SIG_init`).
-const PTHREAD_MUTEX_SIGNATURE: u32 = 0x32aa_aba7;
-const PTHREAD_MUTEX_RECURSIVE: i32 = 2;
 const PTHREAD_EINVAL: i32 = 22;
-const PTHREAD_EBUSY: i32 = 16;
-const PTHREAD_EPERM: i32 = 1;
 const PTHREAD_EDEADLK: i32 = 11;
 
 fn thread_trace(detail: &str) {
@@ -642,6 +823,16 @@ fn svc_basic_trace_enabled() -> bool {
     })
 }
 
+fn svc_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_present("POMEHLE_ARM64_SVC_LOG"))
+}
+
+fn startup_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_present("POMEHLE_ARM64_STARTUP_TRACE"))
+}
+
 fn svc_trace_detail_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_present("POMEHLE_ARM64_SVC_TRACE"))
@@ -650,6 +841,31 @@ fn svc_trace_detail_enabled() -> bool {
 fn hle_profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_present("POMEHLE_ARM64_HLE_PROFILE"))
+}
+
+static GL_CALLER_MAP: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<u64>>>,
+> = std::sync::OnceLock::new();
+
+fn gl_caller_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_present("POMEHLE_ARM64_WINDOW_TRACE"))
+}
+
+pub fn arm64_gl_caller_summary() -> String {
+    if !gl_caller_trace_on() {
+        return String::new();
+    }
+    let mut items: Vec<String> = Vec::new();
+    if let Some(map) = GL_CALLER_MAP.get().and_then(|m| m.lock().ok()) {
+        let mut keys: Vec<_> = map.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            let lrs: Vec<String> = map[&k].iter().map(|lr| format!("{lr:#x}")).collect();
+            items.push(format!("{k}@{:?}", lrs.join(",")));
+        }
+    }
+    format!(" gl_callers=[{}]", items.join(" | "))
 }
 
 fn libc_trace_enabled() -> bool {
@@ -949,28 +1165,6 @@ fn is_watched_selector(selector: &str) -> bool {
     )
 }
 
-fn format_argument_count(format: &str) -> usize {
-    let mut chars = format.chars().peekable();
-    let mut count = 0;
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            continue;
-        }
-        if chars.peek() == Some(&'%') {
-            chars.next();
-            continue;
-        }
-        while let Some(&next) = chars.peek() {
-            chars.next();
-            if next.is_ascii_alphabetic() || next == '@' {
-                count += 1;
-                break;
-            }
-        }
-    }
-    count
-}
-
 #[derive(Debug)]
 struct BitmapContext64 {
     width: usize,
@@ -988,6 +1182,15 @@ struct BitmapContext64 {
     ctm: [f64; 6],
     /// Fill colour components (red, green, blue, alpha), each in `0.0..=1.0`.
     fill_color: [f32; 4],
+}
+
+/// Host-backed Core Text font for arm64 `CTFont*` HLE functions.
+struct CtFont64 {
+    size: f32,
+    plan: crate::font::FontPlan,
+    /// Guest-visible glyph ID -> (index into `plan.fonts()`, host glyph ID).
+    /// Non-primary fonts get alias IDs so glyph IDs never collide across fonts.
+    glyph_sources: HashMap<u16, (usize, u16)>,
 }
 
 /// Map a `UILineBreakMode` to the wrap mode `font.rs` understands.
@@ -1143,14 +1346,31 @@ fn blit_glyph(
 
 #[derive(Debug)]
 struct GuestFile {
+    path: String,
     data: Vec<u8>,
     pos: usize,
     writable: bool,
+    append: bool,
+    dirty: bool,
     is_urandom: bool,
     eof: bool,
 }
 
 impl GuestFile {
+    fn flush(&mut self) -> Result<(), std::io::Error> {
+        if !self.writable || !self.dirty || self.path.is_empty() {
+            return Ok(());
+        }
+        let path = Path::new(&self.path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(path, &self.data)?;
+        self.dirty = false;
+        Ok(())
+    }
     fn read_into(&mut self, mem: &mut Mem64, ptr: u64, requested: usize) -> Result<usize, String> {
         let take = requested.min(self.data.len().saturating_sub(self.pos));
         if take != 0 {
@@ -1352,23 +1572,6 @@ impl std::hash::Hasher for FastIntHasher {
 type PtrMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<FastIntHasher>>;
 type PtrSet = HashSet<u64, std::hash::BuildHasherDefault<FastIntHasher>>;
 
-/// Minimal single-CPU model of a Darwin pthread mutex. The guest pointer is
-/// the key; the guest's own opaque bytes are never interpreted as host state.
-#[derive(Debug, Clone, Copy, Default)]
-struct GuestMutexState {
-    kind: i32,
-    locked: bool,
-    depth: u32,
-    owner: u64,
-}
-
-/// Minimal model of a Darwin pthread condition variable. Waiters park with
-/// the generation they observed; signal/broadcast bumps it so they wake.
-#[derive(Debug, Clone, Copy, Default)]
-struct GuestCondState {
-    generation: u64,
-}
-
 /// Saved guest CPU state for a suspended guest thread. The host stack is
 /// preserved separately by `FiberContext`; this is the architectural state
 /// that must be swapped when the single emulated CPU changes owner.
@@ -1414,14 +1617,7 @@ impl SavedCpu {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThreadWait {
-    Semaphore(u64),
-    Mutex(u64),
     Join(u64),
-    Condvar {
-        address: u64,
-        generation: u64,
-        deadline: Option<std::time::Instant>,
-    },
     Sleep(std::time::Instant),
 }
 
@@ -1839,17 +2035,10 @@ pub struct Arm64Session {
     nsurl_session_object: Option<u64>,
     http_tx: std::sync::mpsc::Sender<Arm64HttpResult>,
     http_rx: std::sync::mpsc::Receiver<Arm64HttpResult>,
-    /// Dispatch semaphores created by the guest: opaque guest handle -> count.
-    /// libdispatch objects are not ObjC objects, so they live here rather than
-    /// in `Objc64Runtime`.
-    dispatch_semaphores: PtrMap<i64>,
     sec_certificates: HashMap<u64, Vec<u8>>,
     sec_trusts: HashMap<u64, Arm64SecTrust>,
     next_sec_handle: u64,
-    mach_semaphores: PtrMap<i64>,
     next_mach_semaphore: u64,
-    pthread_mutexes: PtrMap<GuestMutexState>,
-    pthread_conds: PtrMap<GuestCondState>,
     pthread_mutex_attrs: PtrMap<i32>,
     /// `-performSelector:withObject:afterDelay:` work: target, selector,
     /// argument and the monotonic time it becomes due.
@@ -1870,6 +2059,9 @@ pub struct Arm64Session {
     threads: PtrMap<(u64, u64, u64)>,
     files: PtrMap<GuestFile>,
     next_file: u64,
+    strtok_cursors: HashMap<u64, u64>,
+    rand_state: u64,
+    dispatch_groups: HashMap<u64, (i64, u64, Vec<u64>)>,
     /// Descriptor table for guest `open(2)`/`read(2)`/`write(2)` calls.
     open_files: HashMap<i32, std::fs::File>,
     open_sockets: HashMap<i32, GuestSocket>,
@@ -1880,7 +2072,12 @@ pub struct Arm64Session {
     next_al_handle: u64,
     /// Decoded `AudioFileID` handles (WAV/CAF/IMA4/MP3/M4A -> 16-bit LPCM).
     guest_audio_files: HashMap<u64, GuestAudioFile>,
+    /// Decoded `ExtAudioFileRef` handles with cursor and client format state.
+    guest_ext_audio_files: HashMap<u64, GuestExtAudioFile>,
     next_audio_file_handle: u64,
+    /// Deferred `UIAlertView` dismissals `(alert_obj, button_index)` fired on
+    /// the next run-loop tick so `[alert show]` returns before delegate callbacks.
+    pending_alert_dismissals: VecDeque<(u64, i64)>,
     /// Streaming `AudioQueueRef` handles backed by host OpenAL Soft sources.
     guest_audio_queues: HashMap<u64, GuestAudioQueue>,
     next_open_fd: i32,
@@ -1890,6 +2087,7 @@ pub struct Arm64Session {
     next_dir_handle: u64,
     dirent_buffer: u64,
     bitmap_contexts: PtrMap<BitmapContext64>,
+    ct_fonts: HashMap<u64, CtFont64>,
     next_bitmap_context: u64,
     /// `UIGraphicsPushContext` / `UIGraphicsPopContext` stack. The top entry
     /// is what `UIGraphicsGetCurrentContext` and `-drawInRect:...` target.
@@ -1992,6 +2190,8 @@ pub struct Arm64Session {
     worker_budget_deadline: Option<std::time::Instant>,
     svc_prof_counts: Vec<u64>,
     native_unwind_target: Option<(u64, u64, [u64; 31])>,
+    /// Preserve the first failure through nested calls and across worker threads.
+    native_failure: OnceLock<String>,
     /// Next wall-clock instant at which a continuously running guest thread
     /// checks whether it should yield to other runnable guest threads. Real
     /// iOS preempts threads; the cooperative scheduler otherwise only runs
@@ -2149,6 +2349,13 @@ fn perform_arm64_http(task: u64, request: Arm64HttpRequest) -> Arm64HttpResult {
 }
 
 mod audio_session64;
+pub(crate) mod darwin_format;
+#[cfg(all(test, target_arch = "aarch64", unix))]
+mod fidelity_format;
+#[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
+mod fidelity_instructions;
+#[cfg(all(test, target_arch = "aarch64", unix))]
+mod fidelity_math;
 
 #[derive(Clone, Copy, Debug)]
 struct Arm64AudioFormat {
@@ -2159,10 +2366,35 @@ struct Arm64AudioFormat {
     format_flags: u32,
 }
 
+impl Drop for Arm64Session {
+    fn drop(&mut self) {
+        let lock = NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);
+        lock.lock();
+        let _ = NATIVE_SESSION_PTR.compare_exchange(
+            self as *mut Self,
+            std::ptr::null_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        lock.unlock();
+    }
+}
+
 struct GuestAudioFile {
     pcm: Vec<u8>,
     sample_rate: u32,
     channels: u32,
+}
+
+struct GuestExtAudioFile {
+    pcm: Vec<u8>,
+    sample_rate: u32,
+    channels: u32,
+    pos_frames: usize,
+    client_sample_rate: u32,
+    client_channels: u32,
+    client_bits: u32,
+    client_is_float: bool,
 }
 
 struct GuestAudioQueue {
@@ -2404,9 +2636,12 @@ impl Arm64Session {
                 ("UINavigationController", Some("UIViewController")),
                 ("UIView", Some("UIResponder")),
                 ("UITextField", Some("UIView")),
+                ("UITextView", Some("UIView")),
+                ("UIAlertView", Some("UIView")),
                 ("UIWindow", Some("UIView")),
                 ("UIApplication", Some("UIResponder")),
                 ("EAGLContext", Some("NSObject")),
+                ("EAGLSharegroup", Some("NSObject")),
                 ("CAEAGLLayer", Some("NSObject")),
                 ("UIScreen", Some("NSObject")),
                 ("CADisplayLink", Some("NSObject")),
@@ -2416,6 +2651,7 @@ impl Arm64Session {
                 ("NSScanner", Some("NSObject")),
                 ("UIFont", Some("NSObject")),
                 ("NSLock", Some("NSObject")),
+                ("NSRunLoop", Some("NSObject")),
             ] {
                 objc.register_hle_class(name, superclass)?;
             }
@@ -2497,13 +2733,33 @@ impl Arm64Session {
                 false,
                 crate::objc64::NativeMethod::StringSet,
             );
+            for (sel, m) in [
+                (
+                    "initWithUTF8String:",
+                    crate::objc64::NativeMethod::StringInitUtf8,
+                ),
+                (
+                    "stringWithUTF8String:",
+                    crate::objc64::NativeMethod::StringWithUtf8,
+                ),
+                (
+                    "initWithContentsOfURL:encoding:error:",
+                    crate::objc64::NativeMethod::StringInitContentsUrl,
+                ),
+                ("length", crate::objc64::NativeMethod::StringLength),
+                ("UTF8String", crate::objc64::NativeMethod::StringUtf8Ptr),
+                ("cString", crate::objc64::NativeMethod::StringUtf8Ptr),
+            ] {
+                objc.install_native("NSMutableString", sel, false, m);
+            }
             objc.prepare_deep_data_symbols(&mut mem)?;
             let mut report =
                 dyld.bind_symbols(bytes, &image, &mut mem, main_slide, &mut |name| match objc
                     .resolve_symbol(name)
                 {
                     Some(address) => SymbolResolution::Address(address),
-                    None => SymbolResolution::Trampoline,
+                    None if is_known_arm64_hle_symbol(name) => SymbolResolution::Trampoline,
+                    None => SymbolResolution::Missing,
                 })?;
             report.rebased = main_rebased;
             objc.refresh_superclasses(&mem)?;
@@ -2520,7 +2776,6 @@ impl Arm64Session {
             cpu.set_pc(image.entry_point);
             cpu.set_sp(stack_top - 16);
             cpu.set_pstate(0);
-            cpu.invalidate_cache_range(image.entry_point, 0x1000);
 
             let main_initializers = image.module_initializers(&mem, main_slide)?;
             let main_image_end = image
@@ -2573,14 +2828,10 @@ impl Arm64Session {
                 nsurl_session_object: None,
                 http_tx,
                 http_rx,
-                dispatch_semaphores: PtrMap::default(),
                 sec_certificates: HashMap::new(),
                 sec_trusts: HashMap::new(),
                 next_sec_handle: 0x5EC0_0000_0000_0001,
-                mach_semaphores: PtrMap::default(),
                 next_mach_semaphore: 0x1000,
-                pthread_mutexes: PtrMap::default(),
-                pthread_conds: PtrMap::default(),
                 pthread_mutex_attrs: PtrMap::default(),
                 pending_performs: Vec::new(),
                 deep_foundation: std::env::var("POMEHLE_ARM64_DEEP_FOUNDATION").as_deref()
@@ -2592,6 +2843,9 @@ impl Arm64Session {
                 threads: PtrMap::default(),
                 files: PtrMap::default(),
                 next_file: 0x0f00_0000_0000,
+                strtok_cursors: HashMap::new(),
+                rand_state: 1,
+                dispatch_groups: HashMap::new(),
                 open_files: HashMap::new(),
                 open_sockets: HashMap::new(),
                 guest_al_devices: HashMap::new(),
@@ -2599,13 +2853,16 @@ impl Arm64Session {
                 guest_al_current_context: 0,
                 next_al_handle: 0x7000_0000,
                 guest_audio_files: HashMap::new(),
+                guest_ext_audio_files: HashMap::new(),
                 next_audio_file_handle: 0x7100_0000,
+                pending_alert_dismissals: VecDeque::new(),
                 guest_audio_queues: HashMap::new(),
                 next_open_fd: 3,
                 open_dirs: PtrMap::default(),
                 next_dir_handle: 1,
                 dirent_buffer: 0,
                 bitmap_contexts: PtrMap::default(),
+                ct_fonts: HashMap::new(),
                 next_bitmap_context: 0x0e00_0000_0000,
                 graphics_contexts: Vec::new(),
                 guest_language_tags: None,
@@ -2654,6 +2911,7 @@ impl Arm64Session {
                 worker_budget_deadline: None,
                 svc_prof_counts: Vec::new(),
                 native_unwind_target: None,
+                native_failure: OnceLock::new(),
                 next_preempt_check: std::time::Instant::now(),
                 image_records: vec![GuestImageRecord {
                     path: image.name.clone(),
@@ -2708,9 +2966,6 @@ impl Arm64Session {
             session.cpu.set_tpidr(thread_pointer);
             session.main_thread_id = thread_pointer;
             session.current_thread = thread_pointer;
-            session
-                .dyld
-                .set_current_thread(&mut session.mem, thread_pointer);
             session.guest_threads.insert(
                 thread_pointer,
                 GuestThread {
@@ -3748,10 +4003,6 @@ impl Arm64Session {
             };
             let deadline = match thread.status {
                 ThreadStatus::Blocked(ThreadWait::Sleep(deadline)) => Some(deadline),
-                ThreadStatus::Blocked(ThreadWait::Condvar {
-                    deadline: Some(deadline),
-                    ..
-                }) => Some(deadline),
                 _ => None,
             };
             if let Some(deadline) = deadline {
@@ -3769,36 +4020,6 @@ impl Arm64Session {
     fn yield_current_thread(&mut self) -> Result<(), String> {
         std::thread::yield_now();
         Ok(())
-    }
-
-    /// Promote a guest-memory fast mutex (`fast_state` at `mutex+4`, `owner` at
-    /// `mutex+8`) into host-managed `self.pthread_mutexes` (`fast_state = 2`).
-    /// Called on slow paths (contention, condvar wait, unlock mismatch,
-    /// destroy) so guest and host never disagree on lock ownership.
-    fn sync_fast_mutex_to_host(&mut self, mutex: u64) {
-        if mutex == 0 {
-            return;
-        }
-        if self.mem.read_u32(mutex) != Some(PTHREAD_MUTEX_SIGNATURE) {
-            return;
-        }
-        let fast_state = self.mem.read_u32(mutex.wrapping_add(4)).unwrap_or(0);
-        if fast_state == 2 {
-            return;
-        }
-        let owner = read_u64(&self.mem, mutex.wrapping_add(8)).unwrap_or(0);
-        let entry = self
-            .pthread_mutexes
-            .entry(mutex)
-            .or_insert_with(GuestMutexState::default);
-        if fast_state == 1 {
-            entry.locked = true;
-            entry.depth = 1;
-            entry.owner = owner;
-        }
-        let _ = self
-            .mem
-            .write_bytes(mutex.wrapping_add(4), &2u32.to_le_bytes());
     }
 
     fn frame_chain_trace(&self) -> String {
@@ -3931,7 +4152,23 @@ impl Arm64Session {
             &[1, argv, argv + 8, argv + 8],
         )?;
         self.image_records[0].module_initializers = count;
+        let trace_startup = startup_trace_enabled();
+        if trace_startup {
+            log!(
+                "[arm64-startup] module initializers done ({count}); entering main at {:#x}",
+                self.entry_point
+            );
+        }
         let result = self.call_guest(self.entry_point, &[1, argv])?;
+        if trace_startup {
+            log!(
+                "[arm64-startup] main returned {result}; pending_threads={} pending_blocks={} display_links={} stop_after_ui_main={}",
+                self.pending_threads.len(),
+                self.pending_blocks.len(),
+                self.objc.active_display_links().len(),
+                self.stop_after_ui_main
+            );
+        }
         self.trace.push(format!("main returned {result}"));
         Ok(result)
     }
@@ -4045,11 +4282,7 @@ impl Arm64Session {
         Ok(0)
     }
 
-    /// Run the blocks `dispatch_async` queued since the last tick. Only the
-    /// blocks that were already queued run, so a block that queues another one
-    /// waits for the next tick the way it would for the next run-loop turn.
-    pub fn run_pending_blocks(&mut self) -> Result<usize, String> {
-        let now = std::time::Instant::now();
+    fn enqueue_due_blocks(&mut self, now: std::time::Instant) {
         let mut index = 0;
         while index < self.delayed_blocks.len() {
             if self.delayed_blocks[index].0 <= now {
@@ -4060,27 +4293,154 @@ impl Arm64Session {
                 index += 1;
             }
         }
+    }
+
+    fn dispatch_semaphore_wait(&mut self, handle: u64, when: u64) -> Result<u64, String> {
+        use std::time::{Duration, Instant};
+        let rt = NATIVE_THREADS.get().ok_or("thread runtime unavailable")?;
+        let lock = NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);
+        let deadline = (when != DISPATCH_TIME_FOREVER)
+            .then(|| self.timer_epoch.checked_add(Duration::from_nanos(when)))
+            .flatten();
+        let mut wait = Duration::ZERO;
+        loop {
+            let wait_res = lock.without_lock(|| rt.semaphore_wait(handle, Some(wait), false));
+            if NATIVE_SESSION_PTR.load(Ordering::Acquire).is_null() {
+                return Err("session shut down".to_string());
+            }
+            match wait_res {
+                Some(true) => return Ok(0),
+                None => return Err(format!("invalid dispatch semaphore {handle:#x}")),
+                Some(false) => {}
+            }
+            let now = Instant::now();
+            if deadline.is_some_and(|d| now >= d) {
+                return Ok(DISPATCH_TIMED_OUT as u64);
+            }
+            self.enqueue_due_blocks(now);
+            if let Some(block) = self.pending_blocks.pop_front() {
+                if cfg!(test) || svc_basic_trace_enabled() {
+                    self.trace.push(format!(
+                        "dispatch_semaphore_wait draining queued block={block:#x}"
+                    ));
+                }
+                self.invoke_deferred_block(block, &[])?;
+                wait = Duration::ZERO;
+            } else {
+                // Poll only for new guest work. Signals wake the condvar directly.
+                wait = deadline
+                    .into_iter()
+                    .chain(self.delayed_blocks.iter().map(|b| b.0))
+                    .map(|d| d.saturating_duration_since(now))
+                    .fold(Duration::from_millis(5), Duration::min);
+            }
+        }
+    }
+
+    /// A wait may drain queued work inside another deferred callback.
+    fn invoke_deferred_block(&mut self, block: u64, args: &[u64]) -> Result<u64, String> {
+        let previous = std::mem::replace(&mut self.in_deferred_work, true);
+        let result = self.invoke_block_with_args(block, args);
+        self.in_deferred_work = previous;
+        result
+    }
+
+    /// Run the blocks `dispatch_async` queued since the last tick. Only the
+    /// blocks that were already queued run, so a block that queues another one
+    /// waits for the next tick the way it would for the next run-loop turn.
+    /// C `strtok` with thread-local cursor state (Darwin uses `__thread` state).
+    /// `save_slot` switches to `strtok_r` semantics using guest `char **`.
+    fn c_strtok(&mut self, s: u64, sep: u64, save_slot: Option<u64>) -> u64 {
+        let seps: Vec<u8> = read_cstr(&self.mem, sep).unwrap_or_default().into_bytes();
+        let mut cur = if s != 0 {
+            s
+        } else if let Some(slot) = save_slot {
+            read_u64(&self.mem, slot).unwrap_or(0)
+        } else {
+            self.strtok_cursors
+                .get(&self.current_thread)
+                .copied()
+                .unwrap_or(0)
+        };
+        let set_cur = |this: &mut Self, v: u64| {
+            if let Some(slot) = save_slot {
+                let _ = this.mem.write_u64(slot, v);
+            } else {
+                this.strtok_cursors.insert(this.current_thread, v);
+            }
+        };
+        if cur == 0 {
+            set_cur(self, 0);
+            return 0;
+        }
+        while cur != 0 {
+            let b = self.mem.read_u8(cur).unwrap_or(0);
+            if b == 0 {
+                set_cur(self, 0);
+                return 0;
+            }
+            if !seps.contains(&b) {
+                break;
+            }
+            cur += 1;
+        }
+        let start = cur;
+        while cur != 0 {
+            let b = self.mem.read_u8(cur).unwrap_or(0);
+            if b == 0 {
+                set_cur(self, 0);
+                return start;
+            }
+            if seps.contains(&b) {
+                let _ = self.mem.write_u8(cur, 0);
+                set_cur(self, cur + 1);
+                return start;
+            }
+            cur += 1;
+        }
+        0
+    }
+
+    fn dispatch_group_leave_one(&mut self, group: u64) -> Result<(), String> {
+        let mut notify_now = Vec::new();
+        {
+            let Some((pending, sem, notify)) = self.dispatch_groups.get_mut(&group) else {
+                return Ok(());
+            };
+            if *pending > 0 {
+                *pending -= 1;
+            }
+            if *pending == 0 {
+                notify_now = std::mem::take(notify);
+                if let Some(rt) = NATIVE_THREADS.get() {
+                    rt.semaphore_signal(*sem, false);
+                }
+            }
+        }
+        for block in notify_now {
+            if block != 0 {
+                self.invoke_block(block)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_pending_blocks(&mut self) -> Result<usize, String> {
+        let now = std::time::Instant::now();
+        self.enqueue_due_blocks(now);
         let queued = self.pending_blocks.len();
         for _ in 0..queued {
             let Some(block) = self.pending_blocks.pop_front() else {
                 break;
             };
-            let previous = self.in_deferred_work;
-            self.in_deferred_work = true;
-            let result = self.invoke_block(block);
-            self.in_deferred_work = previous;
-            result?;
+            self.invoke_deferred_block(block, &[])?;
         }
         let calls = self.pending_block_calls.len();
         for _ in 0..calls {
             let Some((block, args)) = self.pending_block_calls.pop_front() else {
                 break;
             };
-            let previous = self.in_deferred_work;
-            self.in_deferred_work = true;
-            let result = self.invoke_block_with_args(block, &args);
-            self.in_deferred_work = previous;
-            result?;
+            self.invoke_deferred_block(block, &args)?;
         }
         Ok(queued + calls)
     }
@@ -4267,8 +4627,10 @@ impl Arm64Session {
             return Ok(0);
         }
         self.blocks_run += 1;
-        self.trace
-            .push(format!("block invoked block={block:#x} invoke={invoke:#x}"));
+        self.trace.push(format!(
+            "block invoked block={block:#x} invoke={invoke:#x} deferred={}",
+            self.in_deferred_work
+        ));
         let mut call_args = Vec::with_capacity(1 + extra.len());
         call_args.push(block);
         call_args.extend_from_slice(extra);
@@ -4943,6 +5305,7 @@ impl Arm64Session {
 
     fn restore_guest_al_context(&self) {
         if self.guest_al_current_context != 0 {
+            crate::audio::openal::invalidate_current_context_cache();
             unsafe {
                 PomeHLE_openal_soft_wrapper::alcMakeContextCurrent(
                     self.guest_al_current_context as *mut _,
@@ -5064,6 +5427,7 @@ impl Arm64Session {
                 if let Some(ctx) = self.guest_al_contexts.remove(&handle) {
                     if self.guest_al_current_context == ctx {
                         self.guest_al_current_context = 0;
+                        crate::audio::openal::invalidate_current_context_cache();
                         unsafe {
                             al_sys::alcMakeContextCurrent(std::ptr::null_mut());
                         }
@@ -5081,6 +5445,7 @@ impl Arm64Session {
                 } else {
                     self.guest_al_contexts.get(&handle).copied().unwrap_or(0)
                 };
+                crate::audio::openal::invalidate_current_context_cache();
                 let ok = unsafe {
                     al_sys::alcMakeContextCurrent(ctx as *mut al_sys::alc_types::ALCcontext)
                 };
@@ -5105,15 +5470,20 @@ impl Arm64Session {
                     }
                 }
             }
-            "_alcGetProcAddress" => {
-                let proc_name = read_cstr(&self.mem, self.cpu.reg(1)).unwrap_or_default();
+            "_alcGetProcAddress" | "_alGetProcAddress" => {
+                let name_ptr = if name == "_alcGetProcAddress" {
+                    self.cpu.reg(1)
+                } else {
+                    self.cpu.reg(0)
+                };
+                let proc_name = read_cstr(&self.mem, name_ptr).unwrap_or_default();
                 let ptr = if proc_name == "alBufferDataStatic" {
                     self.dyld
                         .trampoline_for("_alBufferDataStatic", &mut self.mem)?
                 } else {
                     0
                 };
-                log!("[arm64-al] alcGetProcAddress({proc_name:?}) -> {ptr:#x}");
+                log!("[arm64-al] {name}({proc_name:?}) -> {ptr:#x}");
                 self.cpu.set_reg(0, ptr);
             }
             "_alGenBuffers" | "_alGenSources" => {
@@ -5569,13 +5939,38 @@ impl Arm64Session {
         Ok(count)
     }
 
+    /// Serialize main-thread window/tick/touch entry points with worker-thread
+    /// native SVC dispatch. Both paths mutate shared `self.cpu` and ObjC
+    /// runtime state; `RawSessionLock` is non-recursive, so skip locking when
+    /// this thread already owns it and always release on drop.
+    pub fn with_native_session_lock<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let lock = NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);
+        if lock.is_held_by_current_thread() {
+            return f(self);
+        }
+        struct UnlockGuard<'a>(&'a crate::arm64_native::RawSessionLock);
+        impl Drop for UnlockGuard<'_> {
+            fn drop(&mut self) {
+                self.0.unlock();
+            }
+        }
+        lock.lock();
+        let _guard = UnlockGuard(lock);
+        f(self)
+    }
+
     pub fn tick(&mut self) -> Result<(), String> {
+        if svc_trace_on() {
+            flush_svc_trace(self);
+        }
         let prof = tick_profile_enabled();
         let tick_started = prof.then(std::time::Instant::now);
+        use std::sync::atomic::Ordering;
         self.run_pending_thread()?;
         self.poll_http_results()?;
         self.run_pending_blocks()?;
         self.fire_due_performs()?;
+        self.drain_pending_alert_dismissals()?;
         self.fire_due_timers()?;
         self.fire_due_cf_timers()?;
         self.arm64_audio_pump()?;
@@ -8409,6 +8804,10 @@ impl Arm64Session {
     }
 
     pub fn debug_form_names(&mut self) -> (String, String, String) {
+        self.with_native_session_lock(|s| s.debug_form_names_inner())
+    }
+
+    fn debug_form_names_inner(&mut self) -> (String, String, String) {
         let Some(delegate) = self.delegate else {
             return (String::new(), String::new(), String::new());
         };
@@ -8452,6 +8851,10 @@ impl Arm64Session {
     /// Read-only snapshot of the in-game HUD for ARM64 verification. This is
     /// diagnostic only: it never writes guest state or calls mutating methods.
     pub fn debug_hud_state(&mut self) -> Option<String> {
+        self.with_native_session_lock(|s| s.debug_hud_state_inner())
+    }
+
+    fn debug_hud_state_inner(&mut self) -> Option<String> {
         let delegate = self.delegate?;
         let gl_view = self.objc.intern_selector(&mut self.mem, "glView").ok()?;
         let view = self.send(delegate, gl_view, &[]).ok()?;
@@ -8671,6 +9074,16 @@ impl Arm64Session {
         self.objc.text_input_responder != 0
     }
 
+    /// Current text of the active `UITextField` / `UITextView`, if any.
+    pub fn active_text_input_text(&self) -> Option<String> {
+        let responder = self.objc.text_input_responder;
+        if responder == 0 {
+            None
+        } else {
+            Some(self.objc.text_field_text(responder))
+        }
+    }
+
     pub fn text_input(&mut self, event: TextInputKind) -> Result<(), String> {
         let responder = self.objc.text_input_responder;
         let text_trace = env_present("POMEHLE_ARM64_TEXT_TRACE");
@@ -8690,11 +9103,20 @@ impl Arm64Session {
                     Some(index) => (text[..index].to_string(), true),
                     None => (text, false),
                 };
-                if !text.is_empty() && self.text_field_replace(responder, delegate, None, &text)? {
-                    let mut current = self.objc.text_field_text(responder);
-                    current.push_str(&text);
-                    self.objc.set_text_field_text(responder, current);
-                    self.notify_text_field_changed(responder)?;
+                if !text.is_empty() {
+                    let allowed = self.text_field_replace(responder, delegate, None, &text)?;
+                    let current_before = self.objc.text_field_text(responder);
+                    if text_trace {
+                        eprintln!(
+                            "[arm64-text] input responder={responder:#x} cur={current_before:?} add={text:?} allowed={allowed}"
+                        );
+                    }
+                    if allowed {
+                        let mut current = current_before;
+                        current.push_str(&text);
+                        self.objc.set_text_field_text(responder, current);
+                        self.notify_text_field_changed(responder)?;
+                    }
                 }
                 if has_return {
                     self.text_field_return(responder, delegate)?;
@@ -8703,13 +9125,23 @@ impl Arm64Session {
             TextInputKind::Backspace => {
                 let current = self.objc.text_field_text(responder);
                 let Some(last) = current.chars().last() else {
+                    if text_trace {
+                        eprintln!("[arm64-text] backspace on empty text responder={responder:#x}");
+                    }
                     return Ok(());
                 };
                 let new_len = current.len() - last.len_utf8();
                 let new_text = current[..new_len].to_string();
                 let location = new_text.encode_utf16().count() as u64;
                 let length = last.len_utf16() as u64;
-                if self.text_field_replace(responder, delegate, Some((location, length)), "")? {
+                let allowed =
+                    self.text_field_replace(responder, delegate, Some((location, length)), "")?;
+                if text_trace {
+                    eprintln!(
+                        "[arm64-text] backspace responder={responder:#x} {current:?} -> {new_text:?} allowed={allowed}"
+                    );
+                }
+                if allowed {
                     self.objc.set_text_field_text(responder, new_text);
                     self.notify_text_field_changed(responder)?;
                 }
@@ -8731,7 +9163,12 @@ impl Arm64Session {
         range: Option<(u64, u64)>,
         replacement: &str,
     ) -> Result<bool, String> {
-        let selector_name = "textField:shouldChangeCharactersInRange:replacementString:";
+        let is_tv = self.objc.is_text_view_instance(&self.mem, responder);
+        let selector_name = if is_tv {
+            "textView:shouldChangeTextInRange:replacementText:"
+        } else {
+            "textField:shouldChangeCharactersInRange:replacementString:"
+        };
         if delegate == 0
             || !self
                 .objc
@@ -8758,6 +9195,7 @@ impl Arm64Session {
     }
 
     fn notify_text_field_changed(&mut self, responder: u64) -> Result<(), String> {
+        let is_tv = self.objc.is_text_view_instance(&self.mem, responder);
         for (target, action, events) in self.objc.text_field_targets(responder) {
             if target == 0 || action == 0 || events == 0 {
                 continue;
@@ -8768,7 +9206,22 @@ impl Arm64Session {
                 let _ = self.send(target, action, &[responder]);
             }
         }
-        let _ = self.post_notification("UITextFieldTextDidChangeNotification", responder);
+        if is_tv {
+            let delegate = self.objc.text_field_delegate(responder);
+            if delegate != 0
+                && self
+                    .objc
+                    .responds_to_selector(&self.mem, delegate, "textViewDidChange:")?
+            {
+                let sel = self
+                    .objc
+                    .intern_selector(&mut self.mem, "textViewDidChange:")?;
+                let _ = self.send(delegate, sel, &[responder])?;
+            }
+            let _ = self.post_notification("UITextViewTextDidChangeNotification", responder);
+        } else {
+            let _ = self.post_notification("UITextFieldTextDidChangeNotification", responder);
+        }
         Ok(())
     }
 
@@ -8811,6 +9264,16 @@ impl Arm64Session {
     }
 
     fn text_field_return(&mut self, responder: u64, delegate: u64) -> Result<(), String> {
+        if self.objc.is_text_view_instance(&self.mem, responder) {
+            let allowed = self.text_field_replace(responder, delegate, None, "\n")?;
+            if allowed && self.objc.text_input_responder == responder {
+                let mut current = self.objc.text_field_text(responder);
+                current.push('\n');
+                self.objc.set_text_field_text(responder, current);
+                self.notify_text_field_changed(responder)?;
+            }
+            return Ok(());
+        }
         let selector_name = "textFieldShouldReturn:";
         if delegate != 0
             && self
@@ -8823,32 +9286,77 @@ impl Arm64Session {
         Ok(())
     }
 
+    fn drain_pending_alert_dismissals(&mut self) -> Result<(), String> {
+        while let Some((alert, button_index)) = self.pending_alert_dismissals.pop_front() {
+            self.dismiss_alert_view(alert, button_index)?;
+        }
+        Ok(())
+    }
+
+    fn dismiss_alert_view(&mut self, alert: u64, button_index: i64) -> Result<(), String> {
+        let delegate = self.objc.alert_view_delegate(alert);
+        if delegate != 0 {
+            for sel_name in ["willPresentAlertView:", "didPresentAlertView:"] {
+                if self
+                    .objc
+                    .responds_to_selector(&self.mem, delegate, sel_name)?
+                {
+                    let sel = self.objc.intern_selector(&mut self.mem, sel_name)?;
+                    let _ = self.send(delegate, sel, &[alert])?;
+                }
+            }
+            for sel_name in [
+                "alertView:clickedButtonAtIndex:",
+                "alertView:willDismissWithButtonIndex:",
+            ] {
+                if self
+                    .objc
+                    .responds_to_selector(&self.mem, delegate, sel_name)?
+                {
+                    let sel = self.objc.intern_selector(&mut self.mem, sel_name)?;
+                    let _ = self.send(delegate, sel, &[alert, button_index as u64])?;
+                }
+            }
+        }
+        self.objc.alert_view_set_visible(alert, false);
+        if delegate != 0
+            && self.objc.responds_to_selector(
+                &self.mem,
+                delegate,
+                "alertView:didDismissWithButtonIndex:",
+            )?
+        {
+            let sel = self
+                .objc
+                .intern_selector(&mut self.mem, "alertView:didDismissWithButtonIndex:")?;
+            let _ = self.send(delegate, sel, &[alert, button_index as u64])?;
+        }
+        Ok(())
+    }
+
     fn text_field_become_first_responder(&mut self, receiver: u64) -> Result<u64, String> {
-        let text_trace = env_present("POMEHLE_ARM64_TEXT_TRACE");
-        if text_trace {
+        let is_tv = self.objc.is_text_view_instance(&self.mem, receiver);
+        let delegate = self.objc.text_field_delegate(receiver);
+        if env_present("POMEHLE_ARM64_TEXT_TRACE") {
             eprintln!(
-                "[text] becomeFirstResponder receiver={receiver:#x} delegate={:#x}",
-                self.objc.text_field_delegate(receiver)
+                "[arm64-text] becomeFirstResponder receiver={receiver:#x} is_tv={is_tv} delegate={delegate:#x}"
             );
         }
         if self.objc.text_input_responder == receiver {
             return Ok(1);
         }
-        let delegate = self.objc.text_field_delegate(receiver);
+        let should_begin = if is_tv {
+            "textViewShouldBeginEditing:"
+        } else {
+            "textFieldShouldBeginEditing:"
+        };
         if delegate != 0
-            && self.objc.responds_to_selector(
-                &self.mem,
-                delegate,
-                "textFieldShouldBeginEditing:",
-            )?
-        {
-            let selector = self
+            && self
                 .objc
-                .intern_selector(&mut self.mem, "textFieldShouldBeginEditing:")?;
+                .responds_to_selector(&self.mem, delegate, should_begin)?
+        {
+            let selector = self.objc.intern_selector(&mut self.mem, should_begin)?;
             if self.send(delegate, selector, &[receiver])? == 0 {
-                if text_trace {
-                    eprintln!("[text] delegate refused begin editing");
-                }
                 return Ok(0);
             }
         }
@@ -8859,40 +9367,48 @@ impl Arm64Session {
         }
         self.objc.set_text_field_editing(receiver, true);
         let _ = self.post_notification("UIKeyboardDidShowNotification", receiver);
+        let did_begin = if is_tv {
+            "textViewDidBeginEditing:"
+        } else {
+            "textFieldDidBeginEditing:"
+        };
         if delegate != 0
             && self
                 .objc
-                .responds_to_selector(&self.mem, delegate, "textFieldDidBeginEditing:")?
+                .responds_to_selector(&self.mem, delegate, did_begin)?
         {
-            let selector = self
-                .objc
-                .intern_selector(&mut self.mem, "textFieldDidBeginEditing:")?;
+            let selector = self.objc.intern_selector(&mut self.mem, did_begin)?;
             let _ = self.send(delegate, selector, &[receiver])?;
+        }
+        if is_tv {
+            let _ = self.post_notification("UITextViewTextDidBeginEditingNotification", receiver);
         }
         Ok(1)
     }
 
     fn text_field_resign_first_responder(&mut self, receiver: u64) -> Result<u64, String> {
+        let is_tv = self.objc.is_text_view_instance(&self.mem, receiver);
         if env_present("POMEHLE_ARM64_TEXT_TRACE") {
             eprintln!(
-                "[text] resignFirstResponder receiver={receiver:#x} active={:#x} lr={:#x} rel={}",
-                self.objc.text_input_responder,
-                self.last_svc_lr,
-                self.guest_image_relative(self.last_svc_lr)
+                "[arm64-text] resignFirstResponder receiver={receiver:#x} is_tv={is_tv} active={:#x}",
+                self.objc.text_input_responder
             );
         }
         if self.objc.text_input_responder != receiver {
             return Ok(1);
         }
         let delegate = self.objc.text_field_delegate(receiver);
+        let should_end = if is_tv {
+            "textViewShouldEndEditing:"
+        } else {
+            "textFieldShouldEndEditing:"
+        };
         if delegate != 0
             && self
                 .objc
-                .responds_to_selector(&self.mem, delegate, "textFieldShouldEndEditing:")?
+                .responds_to_selector(&self.mem, delegate, should_end)?
         {
-            let selector = self
-                .objc
-                .intern_selector(&mut self.mem, "textFieldShouldEndEditing:")?;
+            let selector = self.objc.intern_selector(&mut self.mem, should_end)?;
             if self.send(delegate, selector, &[receiver])? == 0 {
                 return Ok(0);
             }
@@ -8900,15 +9416,21 @@ impl Arm64Session {
         let _ = self.post_notification("UIKeyboardWillHideNotification", receiver);
         self.objc.set_text_field_editing(receiver, false);
         let _ = self.post_notification("UIKeyboardDidHideNotification", receiver);
+        let did_end = if is_tv {
+            "textViewDidEndEditing:"
+        } else {
+            "textFieldDidEndEditing:"
+        };
         if delegate != 0
             && self
                 .objc
-                .responds_to_selector(&self.mem, delegate, "textFieldDidEndEditing:")?
+                .responds_to_selector(&self.mem, delegate, did_end)?
         {
-            let selector = self
-                .objc
-                .intern_selector(&mut self.mem, "textFieldDidEndEditing:")?;
+            let selector = self.objc.intern_selector(&mut self.mem, did_end)?;
             let _ = self.send(delegate, selector, &[receiver])?;
+        }
+        if is_tv {
+            let _ = self.post_notification("UITextViewTextDidEndEditingNotification", receiver);
         }
         Ok(1)
     }
@@ -9011,6 +9533,29 @@ impl Arm64Session {
     }
 
     /// `objc_msgSend` with the receiver class, selector and arguments.
+    /// Run the C++ ivar constructors (`.cxx_construct`) of a freshly
+    /// allocated instance, root class first, exactly once per class.
+    fn cxx_construct_instance(&mut self, instance: u64) -> Result<u64, String> {
+        if instance == 0 {
+            return Ok(0);
+        }
+        let class_address = read_u64(&self.mem, instance)?;
+        let imps = self
+            .objc
+            .own_guest_imps_in_chain(class_address, ".cxx_construct");
+        if imps.is_empty() {
+            return Ok(instance);
+        }
+        let selector = self.objc.intern_selector(&mut self.mem, ".cxx_construct")?;
+        for imp in imps {
+            let result = self.call_guest(imp, &[instance, selector])?;
+            if result == 0 {
+                return Ok(0);
+            }
+        }
+        Ok(instance)
+    }
+
     pub fn send(&mut self, receiver: u64, selector: u64, args: &[u64]) -> Result<u64, String> {
         self.send_starting_at(receiver, selector, args, None)
     }
@@ -9540,6 +10085,20 @@ impl Arm64Session {
                 ));
             }
         }
+        if selector_name == "transform" {
+            // CGAffineTransform (6 doubles) is returned indirectly via x8.
+            let sret = self.cpu.reg(8);
+            if sret != 0 {
+                let identity: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                let mut bytes = [0u8; 48];
+                for (i, value) in identity.iter().enumerate() {
+                    bytes[i * 8..(i + 1) * 8].copy_from_slice(&value.to_le_bytes());
+                }
+                let _ = self.mem.write_bytes(sret, &bytes);
+            }
+            self.cpu.set_reg(0, 0);
+            return Ok(0);
+        }
         if let Some(values) = self.host_float_return(receiver, &selector_name) {
             for (index, value) in values.iter().enumerate() {
                 self.cpu.set_vector_reg(index, [value.to_bits(), 0]);
@@ -9743,14 +10302,13 @@ impl Arm64Session {
                     return self.objc.alloc_string(&mut self.mem, &encoded);
                 }
                 "initWithFormat:arguments:" => {
-                    let format = self
-                        .objc
-                        .read_string_object(&self.mem, args.first().copied().unwrap_or(0))?
-                        .unwrap_or_default();
-                    let va_list = args.get(1).copied().unwrap_or(0);
-                    let rendered = self.format_guest_vsnprintf(&format, va_list);
-                    let text = String::from_utf8_lossy(&rendered).into_owned();
-                    return self.objc.alloc_string(&mut self.mem, &text);
+                    return self.objc.call_string_format(
+                        &mut self.mem,
+                        crate::objc64::NativeMethod::StringInitFormat,
+                        receiver,
+                        args,
+                        Some(args.get(1).copied().unwrap_or(0)),
+                    );
                 }
                 "substringFromIndex:" | "substringToIndex:" => {
                     let text = self
@@ -10678,6 +11236,23 @@ impl Arm64Session {
             ));
             return Ok(0);
         }
+        if selector_name == "performSelectorOnMainThread:withObject:waitUntilDone:"
+            || selector_name == "performSelectorOnMainThread:withObject:waitUntilDone:modes:"
+        {
+            let target_selector = args.first().copied().unwrap_or(0);
+            let object = args.get(1).copied().unwrap_or(0);
+            let wait_until_done = args.get(2).copied().unwrap_or(0) != 0;
+            if target_selector != 0 {
+                if wait_until_done {
+                    let _ = self.send(receiver, target_selector, &[object])?;
+                } else {
+                    let due = self.timer_now();
+                    self.pending_performs
+                        .push((receiver, target_selector, object, due));
+                }
+            }
+            return Ok(0);
+        }
         if selector_name == "numberWithFloat:" {
             let bits = self.guest_call_vectors[0][0] as u32;
             return self
@@ -10690,7 +11265,7 @@ impl Arm64Session {
                 .objc
                 .alloc_number_float(&mut self.mem, f64::from_bits(bits));
         }
-        if self.objc.object_class(receiver) == Some("UITextField") {
+        if self.objc.is_text_input_instance(&self.mem, receiver) {
             if env_present("POMEHLE_ARM64_TEXT_TRACE") {
                 eprintln!("[text] selector {selector_name} receiver={receiver:#x} args={args:x?}");
             }
@@ -10710,6 +11285,28 @@ impl Arm64Session {
                 }
                 "deleteBackward" => {
                     return self.text_input(TextInputKind::Backspace).map(|()| 0);
+                }
+                _ => {}
+            }
+        }
+        if self.objc.is_alert_view_instance(&self.mem, receiver) {
+            match selector_name.as_str() {
+                "show" => {
+                    self.objc.alert_view_set_visible(receiver, true);
+                    let (title, message, buttons, delegate) =
+                        self.objc.alert_view_summary(&self.mem, receiver);
+                    let button_index = self.objc.alert_view_default_button_index(receiver);
+                    log!(
+                        "[arm64-alert] UIAlertView({receiver:#x}) show title={title:?} message={message:?} buttons={buttons} delegate={delegate:#x} -> auto-dismiss idx={button_index}"
+                    );
+                    self.pending_alert_dismissals
+                        .push_back((receiver, button_index));
+                    return Ok(0);
+                }
+                "dismissWithClickedButtonIndex:animated:" => {
+                    let button_index = args.first().copied().unwrap_or(0) as i64;
+                    self.dismiss_alert_view(receiver, button_index)?;
+                    return Ok(0);
                 }
                 _ => {}
             }
@@ -10818,25 +11415,43 @@ impl Arm64Session {
         );
         let result = match dispatch {
             Dispatch64::Native {
+                method:
+                    method @ (crate::objc64::NativeMethod::StringFormat
+                    | crate::objc64::NativeMethod::StringInitFormat
+                    | crate::objc64::NativeMethod::StringAppendFormat
+                    | crate::objc64::NativeMethod::StringAppendFormatTo),
+                ..
+            } => {
+                let sp = self.cpu.sp();
+                if env_present("POMEHLE_ARM64_FORMAT_TRACE") {
+                    let stack: Vec<_> = (0..4)
+                        .map(darwin_format::stack_args(&self.mem, sp))
+                        .collect();
+                    eprintln!("[format-args] {name} regs={args:?} stack={stack:?}");
+                }
+                self.objc.call_string_format(
+                    &mut self.mem,
+                    method,
+                    receiver,
+                    args,
+                    (sp >= 0x10000).then_some(sp),
+                )
+            }
+            Dispatch64::Native {
                 method,
                 class_address,
                 receiver_is_class,
                 ..
             } => {
-                let variadic_args = if matches!(
-                    method,
-                    crate::objc64::NativeMethod::StringFormat
-                        | crate::objc64::NativeMethod::StringInitFormat
-                ) {
-                    Some(self.variadic_arguments(args))
-                } else if matches!(method, crate::objc64::NativeMethod::DictWithObjects)
-                    || (matches!(method, crate::objc64::NativeMethod::ArrayAdd)
-                        && name == "arrayWithObjects:")
-                {
-                    Some(self.variadic_nil_terminated_arguments(args))
-                } else {
-                    None
-                };
+                let variadic_args =
+                    if matches!(method, crate::objc64::NativeMethod::DictWithObjects)
+                        || (matches!(method, crate::objc64::NativeMethod::ArrayAdd)
+                            && name == "arrayWithObjects:")
+                    {
+                        Some(self.variadic_nil_terminated_arguments(args))
+                    } else {
+                        None
+                    };
                 let native_args = variadic_args.as_deref().unwrap_or(args);
                 let res = self.objc.call_native(
                     method,
@@ -10846,6 +11461,15 @@ impl Arm64Session {
                     receiver_is_class,
                     native_args,
                 );
+                if matches!(
+                    method,
+                    crate::objc64::NativeMethod::Alloc | crate::objc64::NativeMethod::New
+                ) {
+                    let instance = res.as_ref().copied().unwrap_or(0);
+                    if instance != 0 {
+                        self.cxx_construct_instance(instance)?;
+                    }
+                }
                 if matches!(
                     name.as_str(),
                     "setContentScaleFactor:" | "setContentsScale:"
@@ -10864,12 +11488,22 @@ impl Arm64Session {
                         );
                     }
                 }
+                #[cfg(target_os = "android")]
+                if matches!(method, crate::objc64::NativeMethod::EaglSetCurrent)
+                    && args.first().copied().unwrap_or(0) != 0
+                {
+                    crate::gles64::ensure_android_host_gl();
+                }
                 if matches!(method, crate::objc64::NativeMethod::EaglRenderbufferStorage) {
                     let (w, h) = self.backing_pixel_size();
                     self.gles.resize(w, h);
-                    self.gles.bind_present_renderbuffer();
+                    if !self.gles.bind_present_renderbuffer() {
+                        return Ok(0);
+                    }
                 } else if matches!(method, crate::objc64::NativeMethod::EaglPresent) {
-                    self.gles.mark_presented();
+                    if !self.gles.mark_presented() {
+                        return Ok(0);
+                    }
                 }
                 res
             }
@@ -10881,19 +11515,6 @@ impl Arm64Session {
                 call_args_buf[2..2 + extra].copy_from_slice(&args[..extra]);
                 let call_args = &call_args_buf[..2 + extra];
                 let trace_guest = crate::objc64::debug_guest_calls(&class);
-                if forced_start.is_none()
-                    && receiver < 0x10_0000_0000
-                    && imp != 0
-                    && !trace_guest
-                    && !watch
-                {
-                    if let Ok(isa) = read_u64(&self.mem, receiver) {
-                        if isa != 0 {
-                            self.dyld
-                                .insert_objc_cache(&mut self.mem, isa, selector, imp);
-                        }
-                    }
-                }
                 if trace_guest {
                     eprintln!("[guest-enter] {class} -{name} imp={imp:#x}");
                 }
@@ -11017,6 +11638,27 @@ impl Arm64Session {
         }
         #[cfg(target_arch = "aarch64")]
         {
+            // Always own NATIVE_SESSION_LOCK before entering guest code. That
+            // guarantees the inner `without_lock` re-acquires the lock before
+            // writing `frame` results back into shared `self.cpu` below, even
+            // when a caller (e.g. window diagnostics) forgot to hold the lock.
+            self.with_native_session_lock(|this| {
+                this.call_guest_with_stack_locked(pc, args, stack_args)
+            })
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn call_guest_with_stack_locked(
+        &mut self,
+        pc: u64,
+        args: &[u64],
+        stack_args: &[u64; 16],
+    ) -> Result<u64, String> {
+        {
+            if let Some(error) = self.native_failure.get() {
+                return Err(error.clone());
+            }
             NATIVE_SESSION_PTR.store(self as *mut Self, Ordering::Release);
             let mut my_tid = crate::arm64_native::get_current_guest_tid();
             if my_tid == 0 {
@@ -11040,6 +11682,9 @@ impl Arm64Session {
             if my_tid != 0 {
                 self.current_thread = my_tid;
                 self.pthread_self = my_tid;
+            }
+            if let Some(error) = self.native_failure.get() {
+                return Err(error.clone());
             }
             for i in 0..9 {
                 self.cpu.set_reg(i, frame.x[i]);
@@ -11099,10 +11744,22 @@ impl Arm64Session {
         crate::host_fonts::FontStyle,
     ) {
         use crate::host_fonts::{FontStyle, GenericFamily};
-        let bold = name.contains("Bold");
-        let italic = name.contains("Italic") || name.contains("Oblique");
-        let mono = name.starts_with("Courier") || name.starts_with("AmericanTypewriter");
-        let serif = name.starts_with("Times") || name.starts_with("Georgia");
+        let lower = name.to_ascii_lowercase();
+        let bold = lower.contains("bold")
+            || lower.contains("w6")
+            || lower.contains("w7")
+            || lower.contains("w8")
+            || lower.contains("w9")
+            || lower.contains("semibold")
+            || lower.contains("heavy");
+        let italic = lower.contains("italic") || lower.contains("oblique");
+        let mono = lower.contains("courier")
+            || lower.contains("mono")
+            || lower.starts_with("americantypewriter");
+        let serif = ["times", "georgia", "serif"]
+            .iter()
+            .any(|word| lower.contains(word))
+            && !lower.contains("sans");
         let family = if mono {
             GenericFamily::Mono
         } else if serif {
@@ -11165,6 +11822,15 @@ impl Arm64Session {
     /// matched for this text, in order. Glyph lookup, advances, wrapping and
     /// drawing all use the same plan.
     fn plan_for_text(&mut self, name: &str, text: &str) -> Option<crate::font::FontPlan> {
+        self.plan_for_text_scaled(name, text, false)
+    }
+
+    fn plan_for_text_scaled(
+        &mut self,
+        name: &str,
+        text: &str,
+        use_em_size: bool,
+    ) -> Option<crate::font::FontPlan> {
         let (family, style) = Self::font_request_for_name(name);
         let guest_tags = self.guest_language_tags();
         let mut tags = crate::host_fonts::detect_language(text, &guest_tags);
@@ -11179,11 +11845,21 @@ impl Arm64Session {
         };
         let mut stack: Vec<crate::font::Font> = crate::host_fonts::resolve_runs(&request)
             .into_iter()
-            .map(|run| run.font)
+            .map(|run| {
+                if use_em_size {
+                    run.font.with_em_size()
+                } else {
+                    run.font
+                }
+            })
             .collect();
         if stack.is_empty() {
             if let Some((font, _matched)) = crate::host_fonts::primary_font(family, style, &tags) {
-                stack.push(font);
+                stack.push(if use_em_size {
+                    font.with_em_size()
+                } else {
+                    font
+                });
             }
         }
         if stack.is_empty() {
@@ -11191,6 +11867,16 @@ impl Arm64Session {
             return None;
         }
         Some(crate::font::FontPlan::new(stack))
+    }
+
+    fn ct_font_face<'a>(ct: &'a CtFont64, guest_glyph: u16) -> (&'a crate::font::Font, u16) {
+        let (fi, real_gid) = ct
+            .glyph_sources
+            .get(&guest_glyph)
+            .copied()
+            .unwrap_or((0, guest_glyph));
+        let face = ct.plan.fonts().get(fi).unwrap_or_else(|| ct.plan.primary());
+        (face, real_gid)
     }
 
     /// Draw `text` into a bitmap context, honouring its current transform,
@@ -11410,6 +12096,7 @@ impl Arm64Session {
     }
 
     fn dispatch_svc(&mut self, index: u32, pc: u64) -> Result<(), String> {
+        use crate::libc::math::scalar;
         let name_rc: std::sync::Arc<str> = self
             .dyld
             .symbol_for_svc_rc(index)
@@ -11513,6 +12200,28 @@ impl Arm64Session {
                     .map(|(n, c)| format!("{n}={c}"))
                     .collect();
                 log!("[hle-profile] n={total} {}", top.join(" "));
+            }
+        }
+        if svc_log_enabled() {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if name == "_objc_msgSend" || name == "_objc_msgSendSuper2" {
+                let sel = read_cstr(&self.mem, self.cpu.reg(1)).unwrap_or_else(|_| "?".into());
+                log!(
+                    "[svc-log] #{seq} tid={:#x} {name} sel={sel} x0={:#x} pc={pc:#x} lr={:#x}",
+                    self.current_thread,
+                    self.cpu.reg(0),
+                    self.cpu.reg(30)
+                );
+            } else {
+                log!(
+                    "[svc-log] #{seq} tid={:#x} {name} pc={pc:#x} lr={:#x} x0={:#x} x1={:#x} x2={:#x}",
+                    self.current_thread,
+                    self.cpu.reg(30),
+                    self.cpu.reg(0),
+                    self.cpu.reg(1),
+                    self.cpu.reg(2)
+                );
             }
         }
         if svc_trace_detail_enabled() && name != "_objc_msgSend" && name != "_objc_msgSendSuper2" {
@@ -12883,7 +13592,7 @@ impl Arm64Session {
             "_pthread_mutexattr_settype" => {
                 let attr = self.cpu.reg(0);
                 let kind = self.cpu.reg(1) as i32;
-                if attr != 0 && self.pthread_mutex_attrs.contains_key(&attr) {
+                if (0..=2).contains(&kind) && self.pthread_mutex_attrs.contains_key(&attr) {
                     self.pthread_mutex_attrs.insert(attr, kind);
                     self.cpu.set_reg(0, 0);
                 } else {
@@ -12897,218 +13606,112 @@ impl Arm64Session {
                 }
                 self.cpu.set_reg(0, 0);
             }
-            "_pthread_cond_init" => {
-                let cond = self.cpu.reg(0);
-                if cond == 0 {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                } else {
-                    let _ = self.mem.write_bytes(cond, &[0u8; 48]);
-                    self.pthread_conds.insert(cond, GuestCondState::default());
-                    self.cpu.set_reg(0, 0);
-                }
-            }
-            "_pthread_cond_destroy" => {
-                let cond = self.cpu.reg(0);
-                if cond == 0 {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                } else if self.pthread_conds.remove(&cond).is_some() {
-                    self.cpu.set_reg(0, 0);
-                } else {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                }
-            }
-            "_pthread_cond_signal" | "_pthread_cond_broadcast" => {
-                let cond = self.cpu.reg(0);
-                if cond == 0 {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                } else {
-                    // Broadcast bumps once: every waiter observed the older
-                    // generation and becomes runnable together.
-                    let entry = self
-                        .pthread_conds
-                        .entry(cond)
-                        .or_insert_with(GuestCondState::default);
-                    entry.generation = entry.generation.wrapping_add(1);
-                    self.cpu.set_reg(0, 0);
-                }
-            }
-            "_pthread_cond_wait" => {
-                // int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t
-                // *mutex);
-                let cond = self.cpu.reg(0);
-                let mutex = self.cpu.reg(1);
-                if cond == 0 || mutex == 0 {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                    return Ok(());
-                }
-                let generation = self
-                    .pthread_conds
-                    .entry(cond)
-                    .or_insert_with(GuestCondState::default)
-                    .generation;
-                // Release the associated mutex before parking.
-                self.sync_fast_mutex_to_host(mutex);
-                if let Some(entry) = self.pthread_mutexes.get_mut(&mutex) {
-                    entry.locked = false;
-                    entry.depth = 0;
-                    entry.owner = 0;
-                }
-                self.yield_current_thread()?;
-                loop {
-                    if self
-                        .pthread_conds
-                        .get(&cond)
-                        .map_or(true, |state| state.generation != generation)
-                    {
-                        break;
-                    }
-                    if let Err(error) = self.block_current_thread(ThreadWait::Condvar {
-                        address: cond,
-                        generation,
-                        deadline: None,
-                    }) {
-                        return Err(error);
-                    }
-                }
-                // Re-acquire the associated mutex for the returning waiter.
-                loop {
-                    let current = self.current_thread;
-                    match self.pthread_mutexes.get_mut(&mutex) {
-                        Some(entry) if !entry.locked => {
-                            entry.locked = true;
-                            entry.depth = 1;
-                            entry.owner = current;
-                            break;
-                        }
-                        Some(_) => {
-                            if let Err(error) = self.block_current_thread(ThreadWait::Mutex(mutex))
-                            {
-                                return Err(error);
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                self.cpu.set_reg(0, 0);
-            }
-            "_pthread_cond_timedwait_relative_np" => {
-                // int pthread_cond_timedwait_relative_np(pthread_cond_t *cond,
-                //     pthread_mutex_t *mutex, const struct timespec *reltime);
-                const ETIMEDOUT: i32 = 60;
-                let cond = self.cpu.reg(0);
-                let mutex = self.cpu.reg(1);
-                let reltime = self.cpu.reg(2);
-                if cond == 0 || mutex == 0 || reltime == 0 {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                    return Ok(());
-                }
-                let seconds = read_u64(&self.mem, reltime)? as i64;
-                let nanos = read_u64(&self.mem, reltime + 8)? as i64;
-                if seconds < 0 || nanos < 0 || nanos >= 1_000_000_000 {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                    return Ok(());
-                }
-                let duration = std::time::Duration::from_secs(seconds as u64)
-                    .saturating_add(std::time::Duration::from_nanos(nanos as u64));
-                let deadline = std::time::Instant::now() + duration;
-                let generation = self
-                    .pthread_conds
-                    .entry(cond)
-                    .or_insert_with(GuestCondState::default)
-                    .generation;
-                // Release the associated mutex before parking.
-                self.sync_fast_mutex_to_host(mutex);
-                if let Some(entry) = self.pthread_mutexes.get_mut(&mutex) {
-                    entry.locked = false;
-                    entry.depth = 0;
-                    entry.owner = 0;
-                }
-                self.yield_current_thread()?;
-                let mut timed_out = false;
-                loop {
-                    if self
-                        .pthread_conds
-                        .get(&cond)
-                        .map_or(true, |state| state.generation != generation)
-                    {
-                        break;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        timed_out = true;
-                        break;
-                    }
-                    if let Err(error) = self.block_current_thread(ThreadWait::Condvar {
-                        address: cond,
-                        generation,
-                        deadline: Some(deadline),
-                    }) {
-                        return Err(error);
-                    }
-                }
-                // Re-acquire the associated mutex for the returning waiter.
-                loop {
-                    let current = self.current_thread;
-                    match self.pthread_mutexes.get_mut(&mutex) {
-                        Some(entry) if !entry.locked => {
-                            entry.locked = true;
-                            entry.depth = 1;
-                            entry.owner = current;
-                            break;
-                        }
-                        Some(_) => {
-                            if let Err(error) = self.block_current_thread(ThreadWait::Mutex(mutex))
-                            {
-                                return Err(error);
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                self.cpu
-                    .set_reg(0, if timed_out { ETIMEDOUT as u64 } else { 0 });
-            }
             "_pthread_mutex_init" => {
-                // int pthread_mutex_init(pthread_mutex_t *mutex,
-                //     const pthread_mutexattr_t *attr);
-                let mutex = self.cpu.reg(0);
+                use crate::arm64_native::{ERRORCHECK, NORMAL, RECURSIVE};
+                let addr = self.cpu.reg(0);
                 let attr = self.cpu.reg(1);
-                if mutex == 0 {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                } else {
-                    let kind = if attr == 0 {
-                        0
-                    } else if let Some(kind) = self.pthread_mutex_attrs.get(&attr) {
-                        *kind
-                    } else {
+                let signature = match (attr, self.pthread_mutex_attrs.get(&attr)) {
+                    (0, _) | (_, Some(0)) => NORMAL,
+                    (_, Some(1)) => ERRORCHECK,
+                    (_, Some(2)) => RECURSIVE,
+                    _ => {
                         self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
                         return Ok(());
-                    };
-                    if let Some(rt) = NATIVE_THREADS.get() {
-                        rt.mutex_init(mutex, kind == 2);
                     }
-                    // Mark the guest storage so later locks can recognize a
-                    // statically-initialized or initialized mutex. Normal
-                    // mutexes (kind == 0) start in fast_state=0 so uncontended
-                    // lock/unlock run in guest JIT; recursive/errorcheck
-                    // mutexes start in fast_state=2 (host-managed).
-                    let mut init_hdr = [0u8; 16];
-                    init_hdr[0..4].copy_from_slice(&PTHREAD_MUTEX_SIGNATURE.to_le_bytes());
-                    let fast_state: u32 = if kind == 0 { 0 } else { 2 };
-                    init_hdr[4..8].copy_from_slice(&fast_state.to_le_bytes());
-                    self.mem
-                        .write_bytes(mutex, &init_hdr)
-                        .ok_or_else(|| format!("arm64 {name}: mutex {mutex:#x} is not writable"))?;
-                    self.pthread_mutexes.insert(
-                        mutex,
-                        GuestMutexState {
-                            kind,
-                            locked: false,
-                            depth: 0,
-                            owner: 0,
-                        },
-                    );
-                    self.cpu.set_reg(0, 0);
+                };
+                let rt = NATIVE_THREADS.get().ok_or("no native thread runtime")?;
+                let status = if addr == 0 || self.mem.write_bytes(addr, &(signature as u64).to_le_bytes()).is_none() {
+                    PTHREAD_EINVAL
+                } else {
+                    rt.register_mutex(addr, signature);
+                    0
+                };
+                self.cpu.set_reg(0, status as u64);
+            }
+            "_pthread_mutex_lock" | "_pthread_mutex_trylock" | "_pthread_mutex_unlock"
+            | "_pthread_mutex_destroy" | "__ZNSt3__15mutex4lockEv"
+            | "__ZNSt3__15mutex6unlockEv" | "__ZNSt3__15mutex8try_lockEv" => {
+                use crate::arm64_native::{fast_op_for_symbol, FAST_OP_CPP_MUTEX_TRYLOCK, RawSessionLock};
+                let addr = self.cpu.reg(0);
+                let op = fast_op_for_symbol(name);
+                let rt = NATIVE_THREADS.get().ok_or("no native thread runtime")?;
+                let tid = self.current_thread;
+                let status = if !rt.register_mutex(addr, self.mem.read_u32(addr).unwrap_or(0)) {
+                    if op == FAST_OP_CPP_MUTEX_TRYLOCK { 0 } else { PTHREAD_EINVAL as u64 }
+                } else if name == "_pthread_mutex_destroy" {
+                    let error = rt.mutex_destroy(addr);
+                    if error == 0 {
+                        self.mem.write_bytes(addr, &[0; 8]).ok_or("clear mutex signature")?;
+                    }
+                    error as u64
+                } else {
+                    NATIVE_SESSION_LOCK.get_or_init(RawSessionLock::new)
+                        .without_lock(|| rt.mutex_op(op, addr, tid))
+                        .unwrap_or(PTHREAD_EINVAL as u64)
+                };
+                self.cpu.set_reg(0, status);
+            }
+            "_pthread_cond_init" | "_pthread_cond_destroy" => {
+                const COND_SIGNATURE: u64 = 0x3cb0_b1bb;
+                let addr = self.cpu.reg(0);
+                let init = name == "_pthread_cond_init";
+                let rt = NATIVE_THREADS.get().ok_or("no native thread runtime")?;
+                let mut status = if addr == 0 || (!init && self.mem.read_u64(addr) != Some(COND_SIGNATURE)) {
+                    PTHREAD_EINVAL
+                } else {
+                    rt.cond_destroy(addr)
+                };
+                let signature = if init { COND_SIGNATURE } else { 0 };
+                if status == 0 && self.mem.write_bytes(addr, &signature.to_le_bytes()).is_none() {
+                    status = PTHREAD_EINVAL;
                 }
+                self.cpu.set_reg(0, status as u64);
+            }
+            "_pthread_cond_signal" | "_pthread_cond_broadcast"
+            | "__ZNSt3__118condition_variable10notify_oneEv"
+            | "__ZNSt3__118condition_variable10notify_allEv" => {
+                let rt = NATIVE_THREADS.get().ok_or("no native thread runtime")?;
+                let broadcast = crate::arm64_native::fast_op_for_symbol(name)
+                    == crate::arm64_native::FAST_OP_COND_BROADCAST;
+                self.cpu.set_reg(0, rt.cond_signal(self.cpu.reg(0), broadcast) as u64);
+            }
+            "_pthread_cond_wait" | "_pthread_cond_timedwait" | "_pthread_cond_timedwait_relative_np"
+            | "__ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE"
+            | "__ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_5ratioILl1ELl1000000000EEEEEEE" => {
+                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                let cond = self.cpu.reg(0);
+                let lock = self.cpu.reg(1);
+                let time = self.cpu.reg(2);
+                let absolute = |duration| {
+                    UNIX_EPOCH.checked_add(duration)
+                        .and_then(|t| t.duration_since(SystemTime::now()).ok())
+                        .unwrap_or_default()
+                };
+                let (mutex, timeout) = match name {
+                    "_pthread_cond_wait" => (lock, None),
+                    "_pthread_cond_timedwait" | "_pthread_cond_timedwait_relative_np" => {
+                        let secs = self.mem.read_u64(time).unwrap_or(u64::MAX);
+                        let nanos = self.mem.read_u64(time.wrapping_add(8)).unwrap_or(u64::MAX);
+                        if secs > i64::MAX as u64 || nanos >= 1_000_000_000 {
+                            self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
+                            return Ok(());
+                        }
+                        let duration = Duration::new(secs, nanos as u32);
+                        (lock, Some(if name.ends_with("_np") { duration } else { absolute(duration) }))
+                    }
+                    _ => {
+                        let mutex = self.mem.read_u64(lock).unwrap_or(0);
+                        let timeout = name.contains("timed_wait")
+                            .then(|| absolute(Duration::from_nanos((time as i64).max(0) as u64)));
+                        (mutex, timeout)
+                    }
+                };
+                let tid = self.current_thread;
+                let rt = NATIVE_THREADS.get().ok_or("no native thread runtime")?;
+                let status = NATIVE_SESSION_LOCK
+                    .get_or_init(crate::arm64_native::RawSessionLock::new)
+                    .without_lock(|| rt.cond_wait(cond, mutex, tid, timeout));
+                self.cpu.set_reg(0, status as u64);
             }
             "__ZNSt3__16chrono12steady_clock3nowEv" => {
                 let nanos = self.timer_epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -13120,199 +13723,6 @@ impl Arm64Session {
                     .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
                     .unwrap_or(0);
                 self.cpu.set_reg(0, nanos);
-            }
-            "__ZNSt3__118condition_variable10notify_oneEv"
-            | "__ZNSt3__118condition_variable10notify_allEv" => {
-                let cond = self.cpu.reg(0);
-                if cond != 0 {
-                    let entry = self
-                        .pthread_conds
-                        .entry(cond)
-                        .or_insert_with(GuestCondState::default);
-                    entry.generation = entry.generation.wrapping_add(1);
-                }
-                self.cpu.set_reg(0, 0);
-            }
-            "__ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_5ratioILl1ELl1000000000EEEEEEE" => {
-                let cond = self.cpu.reg(0);
-                let lock = self.cpu.reg(1);
-                let until_ns = self.cpu.reg(2) as i64;
-                if cond == 0 || lock == 0 {
-                    self.cpu.set_reg(0, 0);
-                } else {
-                    let mutex = read_u64(&self.mem, lock)?;
-                    let owns = self.mem.read_bytes(lock + 8, 1).map_or(false, |bytes| bytes[0] != 0);
-                    if owns && mutex != 0 {
-                        self.sync_fast_mutex_to_host(mutex);
-                        if let Some(entry) = self.pthread_mutexes.get_mut(&mutex) {
-                            entry.locked = false;
-                            entry.depth = 0;
-                            entry.owner = 0;
-                        }
-                        let _ = self.mem.write_bytes(lock + 8, &[0u8]);
-                    }
-                    let now_sys = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
-                        .unwrap_or(0);
-                    let wait_nanos = if until_ns > 0 {
-                        (until_ns as u64).saturating_sub(now_sys)
-                    } else {
-                        0
-                    };
-                    let deadline = std::time::Instant::now()
-                        + std::time::Duration::from_nanos(wait_nanos.min(60_000_000_000));
-                    let generation = self
-                        .pthread_conds
-                        .entry(cond)
-                        .or_insert_with(GuestCondState::default)
-                        .generation;
-                    self.yield_current_thread()?;
-                    let mut timed_out = false;
-                    loop {
-                        if self
-                            .pthread_conds
-                            .get(&cond)
-                            .map_or(true, |state| state.generation != generation)
-                        {
-                            break;
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            timed_out = true;
-                            break;
-                        }
-                        self.block_current_thread(ThreadWait::Condvar {
-                            address: cond,
-                            generation,
-                            deadline: Some(deadline),
-                        })?;
-                    }
-                    if owns && mutex != 0 {
-                        loop {
-                            let current = self.current_thread;
-                            match self.pthread_mutexes.get_mut(&mutex) {
-                                Some(entry) if !entry.locked => {
-                                    entry.locked = true;
-                                    entry.depth = 1;
-                                    entry.owner = current;
-                                    break;
-                                }
-                                Some(_) => {
-                                    self.block_current_thread(ThreadWait::Mutex(mutex))?;
-                                }
-                                None => {
-                                    self.pthread_mutexes.insert(mutex, GuestMutexState::default());
-                                }
-                            }
-                        }
-                        let _ = self.mem.write_bytes(lock + 8, &[1u8]);
-                    }
-                    self.cpu.set_reg(0, if timed_out { 0 } else { 1 });
-                }
-            }
-            "_pthread_mutex_lock" | "_pthread_mutex_trylock" | "__ZNSt3__15mutex4lockEv" => {
-                let mutex = self.cpu.reg(0);
-                let trylock = name == "_pthread_mutex_trylock";
-                let std_mutex = name == "__ZNSt3__15mutex4lockEv";
-                if mutex == 0 {
-                    self.cpu.set_reg(0, PTHREAD_EINVAL as u64);
-                } else {
-                    self.sync_fast_mutex_to_host(mutex);
-                    let result = loop {
-                        let current = self.current_thread;
-                        if let Some(entry) = self.pthread_mutexes.get_mut(&mutex) {
-                            if !entry.locked {
-                                entry.locked = true;
-                                entry.depth = 1;
-                                entry.owner = current;
-                                break 0;
-                            }
-                            let owned_by_current = entry.owner == current && entry.owner != 0;
-                            if owned_by_current && entry.kind == PTHREAD_MUTEX_RECURSIVE {
-                                entry.depth = entry.depth.saturating_add(1);
-                                break 0;
-                            }
-                            if owned_by_current {
-                                // A non-recursive mutex locked again by the
-                                // same
-                                // thread would deadlock on a real device.
-                                break if trylock {
-                                    PTHREAD_EBUSY
-                                } else {
-                                    PTHREAD_EDEADLK
-                                };
-                            }
-                            if trylock {
-                                break PTHREAD_EBUSY;
-                            }
-                            // Another guest thread owns the mutex: park this
-                            // thread
-                            // until the owner unlocks it and the scheduler
-                            // wakes us.
-                            if let Err(error) = self.block_current_thread(ThreadWait::Mutex(mutex))
-                            {
-                                return Err(error);
-                            }
-                            continue;
-                        }
-                        let signature = self.mem.read_u32(mutex);
-                        if signature == Some(PTHREAD_MUTEX_SIGNATURE) || std_mutex {
-                            self.pthread_mutexes
-                                .insert(mutex, GuestMutexState::default());
-                            continue;
-                        }
-                        break PTHREAD_EINVAL;
-                    };
-                    self.cpu.set_reg(0, result as u64);
-                }
-            }
-            "_pthread_mutex_unlock" | "__ZNSt3__15mutex6unlockEv" => {
-                let mutex = self.cpu.reg(0);
-                self.sync_fast_mutex_to_host(mutex);
-                let current = self.current_thread;
-                let result = match self.pthread_mutexes.get_mut(&mutex) {
-                    None if name == "__ZNSt3__15mutex6unlockEv" => 0,
-                    None => PTHREAD_EINVAL,
-                    Some(entry) if !entry.locked => PTHREAD_EPERM,
-                    Some(entry) if entry.owner != 0 && entry.owner != current => PTHREAD_EPERM,
-                    Some(entry) => {
-                        entry.depth = entry.depth.saturating_sub(1);
-                        if entry.depth == 0 {
-                            entry.locked = false;
-                            entry.owner = 0;
-                            let normal_kind = entry.kind == 0;
-                            if normal_kind {
-                                let has_waiter = self.guest_threads.values().any(|t| {
-                                    matches!(t.status, ThreadStatus::Blocked(ThreadWait::Mutex(m)) if m == mutex)
-                                });
-                                if !has_waiter
-                                    && self.mem.read_u32(mutex) == Some(PTHREAD_MUTEX_SIGNATURE)
-                                {
-                                    // Return uncontended normal mutex to guest
-                                    // fast path.
-                                    let _ = self
-                                        .mem
-                                        .write_bytes(mutex.wrapping_add(4), &[0u8; 12]);
-                                }
-                            }
-                        }
-                        0
-                    }
-                };
-                self.cpu.set_reg(0, result as u64);
-            }
-            "_pthread_mutex_destroy" => {
-                let mutex = self.cpu.reg(0);
-                self.sync_fast_mutex_to_host(mutex);
-                if matches!(self.pthread_mutexes.get(&mutex), Some(state) if state.locked) {
-                    self.cpu.set_reg(0, PTHREAD_EBUSY as u64);
-                } else {
-                    self.pthread_mutexes.remove(&mutex);
-                    if mutex != 0 {
-                        let _ = self.mem.write_bytes(mutex, &0u32.to_le_bytes());
-                    }
-                    self.cpu.set_reg(0, 0);
-                }
             }
             "_calloc" => {
                 // `calloc(nmemb, size)`. Fieldrunners allocates its 8-bit gray
@@ -14570,20 +14980,48 @@ impl Arm64Session {
                 self.cpu.set_reg(0, result);
             }
             _ if name.starts_with("_gl") => {
-                let args: Vec<u64> = (0..8).map(|index| self.cpu.reg(index)).collect();
-                let mut floats = [0f32; 8];
-                for (index, value) in floats.iter_mut().enumerate() {
-                    let vector = self.cpu.vector_reg(index);
-                    *value = f32::from_bits(vector[0] as u32);
+                if gl_caller_trace_on() {
+                    let short = &name[1..];
+                    if matches!(
+                        short,
+                        "glDrawArrays" | "glDrawElements" | "glClear" | "glClearColor"
+                            | "glBindFramebuffer" | "glTexImage2D" | "glCompressedTexImage2D"
+                            | "glBindRenderbuffer"
+                    ) {
+                        let slide = self.image_records.first().map(|r| r.slide).unwrap_or(0x3_0000_0000);
+                        let lr = self.cpu.reg(30).wrapping_sub(slide);
+                        let detail = if short == "glClearColor" {
+                            format!(
+                                "({:.3},{:.3},{:.3},{:.3})",
+                                f32::from_bits(self.cpu.vector_reg(0)[0] as u32),
+                                f32::from_bits(self.cpu.vector_reg(1)[0] as u32),
+                                f32::from_bits(self.cpu.vector_reg(2)[0] as u32),
+                                f32::from_bits(self.cpu.vector_reg(3)[0] as u32),
+                            )
+                        } else if short == "glBindFramebuffer" || short == "glBindRenderbuffer" {
+                            format!("({:#x},{})", self.cpu.reg(0), self.cpu.reg(1))
+                        } else {
+                            String::new()
+                        };
+                        let key = format!("{short}{detail}");
+                        let map = GL_CALLER_MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                        if let Ok(mut m) = map.lock() {
+                            let entry = m.entry(key).or_default();
+                            if !entry.contains(&lr) && entry.len() < 6 {
+                                entry.push(lr);
+                            }
+                        }
+                    }
                 }
-                let stack_args: Vec<u64> = (0..2)
-                    .map(|index| {
-                        read_u64(&self.mem, self.cpu.sp().wrapping_add(index * 8)).unwrap_or(0)
-                    })
-                    .collect();
-                let result =
-                    self.gles
-                        .handle(&name[1..], &args, &floats, &stack_args, &mut self.mem)?;
+                let args: [u64; 8] = std::array::from_fn(|i| self.cpu.reg(i));
+                let floats: [f32; 8] = std::array::from_fn(|i|
+                    f32::from_bits(self.cpu.vector_reg(i)[0] as u32));
+                let mut stack = [0u64; 3];
+                let words: usize = include!(concat!(env!("OUT_DIR"), "/gles_stack.rs"));
+                for (i, word) in stack[..words].iter_mut().enumerate() {
+                    *word = read_u64(&self.mem, self.cpu.sp().wrapping_add(i as u64 * 8)).unwrap_or(0);
+                }
+                let result = self.gles.handle_in_context(&mut self.objc, &name[1..], &args, &floats, &stack, &mut self.mem)?;
                 self.cpu.set_reg(0, result);
             }
             "_getpid" => {
@@ -15911,6 +16349,9 @@ impl Arm64Session {
                     },
                 );
                 self.guest_thread_order.push(pthread_struct);
+                if svc_trace_on() {
+                    log!("[arm64-pthread] create tid={pthread_struct:#x} start={start:#x} arg={arg:#x}");
+                }
                 #[cfg(target_arch = "aarch64")]
                 if let Some(rt) = NATIVE_THREADS.get() {
                     rt.spawn_native_thread(pthread_struct, start, arg)?;
@@ -15958,6 +16399,7 @@ impl Arm64Session {
                     }
                 }
                 if result == 0 {
+                    self.objc.clear_eagl_binding(&self.mem, target);
                     let recycled = self.guest_threads.remove(&target).and_then(|thread| {
                         if thread.stack_recycled {
                             None
@@ -16003,6 +16445,7 @@ impl Arm64Session {
                     thread.status = ThreadStatus::Finished;
                     thread.return_value = value;
                 }
+                self.objc.clear_eagl_binding(&self.mem, current);
                 if current != self.main_thread_id {
                     let lock =
                         NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);
@@ -16365,77 +16808,29 @@ impl Arm64Session {
             | "___vsprintf_chk"
             | "_sprintf"
             | "___sprintf_chk" => {
-                // On Darwin ARM64, variadic arguments (`...`) are passed on
-                // the stack starting at `sp` (8 bytes per slot), matching the
-                // exact layout of `va_list` for `_vsnprintf`.
-                let (destination, size, format_ptr, va_list_ptr) = match name {
-                    "_vsnprintf" => (
-                        self.cpu.reg(0),
-                        self.cpu.reg(1),
-                        self.cpu.reg(2),
-                        self.cpu.reg(3),
-                    ),
-                    "___vsnprintf_chk" => (
-                        self.cpu.reg(0),
-                        self.cpu.reg(1),
-                        self.cpu.reg(4),
-                        self.cpu.reg(5),
-                    ),
-                    "_snprintf" => (
-                        self.cpu.reg(0),
-                        self.cpu.reg(1),
-                        self.cpu.reg(2),
-                        self.cpu.sp(),
-                    ),
-                    "___snprintf_chk" => (
-                        self.cpu.reg(0),
-                        self.cpu.reg(1),
-                        self.cpu.reg(4),
-                        self.cpu.sp(),
-                    ),
-                    "_vsprintf" => (
-                        self.cpu.reg(0),
-                        u64::MAX,
-                        self.cpu.reg(1),
-                        self.cpu.reg(2),
-                    ),
-                    "___vsprintf_chk" => (
-                        self.cpu.reg(0),
-                        self.cpu.reg(2).max(1),
-                        self.cpu.reg(3),
-                        self.cpu.reg(4),
-                    ),
-                    "_sprintf" => (
-                        self.cpu.reg(0),
-                        u64::MAX,
-                        self.cpu.reg(1),
-                        self.cpu.sp(),
-                    ),
-                    _ => (
-                        self.cpu.reg(0),
-                        self.cpu.reg(2).max(1),
-                        self.cpu.reg(3),
-                        self.cpu.sp(),
-                    ),
+                // Darwin ARM64 variadics start at sp. The v forms instead
+                // pass an explicit va_list immediately after the format.
+                let destination = self.cpu.reg(0);
+                let n = self.cpu.reg(1);
+                let (requested, object_size, fmt_reg) = match name {
+                    "_snprintf" | "_vsnprintf" => (Some(n), u64::MAX, 2),
+                    "___snprintf_chk" | "___vsnprintf_chk" => (Some(n), self.cpu.reg(3), 4),
+                    "_sprintf" | "_vsprintf" => (None, u64::MAX, 1),
+                    _ => (None, self.cpu.reg(2), 3),
                 };
-                let format = read_cstr(&self.mem, format_ptr).unwrap_or_default();
-                let formatted = self.format_guest_vsnprintf(&format, va_list_ptr);
-                let written = if size > 0 {
-                    let take = formatted.len().min((size - 1) as usize);
-                    if destination != 0 {
-                        let _ = self.mem.write_bytes(destination, &formatted[..take]);
-                        let _ = self.mem.write_bytes(destination + take as u64, &[0]);
-                    }
-                    formatted.len()
+                let args = if name.trim_start_matches('_').starts_with('v') {
+                    self.cpu.reg(fmt_reg + 1)
                 } else {
-                    formatted.len()
+                    self.cpu.sp()
                 };
-                if env_present("POMEHLE_ARM64_UNKNOWN_TRACE") {
-                    eprintln!(
-                        "[{name}] size={size} format={format:?} -> {:?} ({written})",
-                        String::from_utf8_lossy(&formatted)
-                    );
-                }
+                let written = darwin_format::write_buffer(
+                    &mut self.mem,
+                    destination,
+                    requested,
+                    object_size,
+                    self.cpu.reg(fmt_reg),
+                    args,
+                )?;
                 self.cpu.set_reg(0, written as u64);
             }
             "_strtod" | "_strtof" => {
@@ -16508,19 +16903,27 @@ impl Arm64Session {
             "_fopen" => {
                 let path = read_cstr(&self.mem, self.cpu.reg(0)).unwrap_or_default();
                 let mode = read_cstr(&self.mem, self.cpu.reg(1)).unwrap_or_default();
-                let writable = mode.starts_with('w') || mode.starts_with('a') || mode.contains('+');
+                let truncate = mode.starts_with('w');
+                let append = mode.starts_with('a');
+                let read_plus = mode.starts_with('r') && mode.contains('+');
+                let writable = truncate || append || read_plus;
                 // Character devices like /dev/urandom are infinite and would
                 // block std::fs::read forever. Serve them from a PRNG in fread.
                 let is_urandom = !writable && (path == "/dev/urandom" || path == "/dev/random");
-                let data = if writable || is_urandom {
-                    Vec::new()
-                } else {
-                    std::fs::read(&path).unwrap_or_default()
-                };
-                if !writable && !is_urandom && data.is_empty() && !Path::new(&path).exists() {
+                let exists = !is_urandom && Path::new(&path).exists();
+                if (!writable || read_plus) && !is_urandom && !exists {
                     log!("fopen: {path} mode={mode} -> not found");
                     self.cpu.set_reg(0, 0);
                 } else {
+                    let data = if truncate || is_urandom {
+                        Vec::new()
+                    } else if exists {
+                        std::fs::read(&path).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let pos = if append { data.len() } else { 0 };
+                    let dirty = truncate || (append && !exists);
                     let handle = self.next_file;
                     self.next_file += 0x40;
                     log!(
@@ -16530,9 +16933,12 @@ impl Arm64Session {
                     self.files.insert(
                         handle,
                         GuestFile {
+                            path,
                             data,
-                            pos: 0,
+                            pos,
                             writable,
+                            append,
+                            dirty,
                             is_urandom,
                             eof: false,
                         },
@@ -16587,13 +16993,25 @@ impl Arm64Session {
                     self.cpu.set_reg(0, 0);
                     return Ok(());
                 };
+                if !file.writable {
+                    self.cpu.set_reg(0, 0);
+                    return Ok(());
+                }
                 let bytes = (size as usize).saturating_mul(count as usize);
                 let data = self
                     .mem
                     .read_bytes(ptr, bytes)
                     .ok_or("fwrite could not read guest memory")?;
-                file.data.extend_from_slice(&data);
-                file.pos = file.data.len();
+                if file.append {
+                    file.pos = file.data.len();
+                }
+                let end = file.pos.saturating_add(data.len());
+                if end > file.data.len() {
+                    file.data.resize(end, 0);
+                }
+                file.data[file.pos..end].copy_from_slice(&data);
+                file.pos = end;
+                file.dirty = true;
                 self.cpu.set_reg(0, count);
             }
             "_fseek" => {
@@ -16629,8 +17047,15 @@ impl Arm64Session {
                 );
             }
             "_fclose" => {
-                self.files.remove(&self.cpu.reg(0));
-                self.cpu.set_reg(0, 0);
+                let handle = self.cpu.reg(0);
+                let mut status = 0u64;
+                if let Some(mut file) = self.files.remove(&handle) {
+                    if let Err(err) = file.flush() {
+                        log!("fclose: flush {} failed: {err}", file.path);
+                        status = u64::MAX;
+                    }
+                }
+                self.cpu.set_reg(0, status);
             }
             "_feof" => {
                 let file_ptr = self.cpu.reg(0);
@@ -16685,6 +17110,298 @@ impl Arm64Session {
                         .ok_or("fstat could not write guest memory")?;
                 }
                 self.cpu.set_reg(0, 0);
+            }
+            "_CTFontCreateWithName" => {
+                let name_ptr = self.cpu.reg(0);
+                let mut size = f64::from_bits(self.cpu.vector_reg(0)[0]) as f32;
+                if !size.is_finite() || size <= 0.0 {
+                    size = 12.0;
+                }
+                let font_name = self
+                    .objc
+                    .read_string_object(&self.mem, name_ptr)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| ".AppleSystemUIFont".to_string());
+                // Seed a font stack covering Latin and CJK scripts so glyph
+                // lookup works for mixed strings with one CTFont.
+                let sample = "日本語中文漢字ひらがなカタカナABCabc012";
+                if let Some(plan) = self.plan_for_text_scaled(&font_name, sample, true) {
+                    let handle = self.alloc_heap(16, 16)?;
+                    let font_count = plan.fonts().len();
+                    self.ct_fonts.insert(
+                        handle,
+                        CtFont64 {
+                            size,
+                            plan,
+                            glyph_sources: HashMap::new(),
+                        },
+                    );
+                    log!(
+                        "CTFontCreateWithName({font_name:?}, {size}) -> {handle:#x} ({font_count} host fonts)"
+                    );
+                    self.cpu.set_reg(0, handle);
+                } else {
+                    log!("CTFontCreateWithName({font_name:?}, {size}): no host font available");
+                    self.cpu.set_reg(0, 0);
+                }
+            }
+            "_CTFontGetGlyphsForCharacters" => {
+                let font_ref = self.cpu.reg(0);
+                let chars_ptr = self.cpu.reg(1);
+                let glyphs_ptr = self.cpu.reg(2);
+                let count = self.cpu.reg(3).min(65536) as usize;
+                let mut all_found = true;
+                if let Some(ct) = self.ct_fonts.get_mut(&font_ref) {
+                    let raw = self
+                        .mem
+                        .read_bytes(chars_ptr, count * 2)
+                        .unwrap_or_default();
+                    let mut out = vec![0u8; count * 2];
+                    let mut next_alias = 0xfffeu16;
+                    for i in 0..count {
+                        let u = if i * 2 + 1 < raw.len() {
+                            u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])
+                        } else {
+                            0
+                        };
+                        let c = char::from_u32(u as u32).unwrap_or('\u{fffd}');
+                        let face = ct.plan.font_for_char(c);
+                        let real_gid = face.glyph_id_for_unicode(c).0;
+                        if !face.has_glyph(c) {
+                            all_found = false;
+                        }
+                        let fi = ct
+                            .plan
+                            .fonts()
+                            .iter()
+                            .position(|pf| std::ptr::eq(pf, face))
+                            .unwrap_or(0);
+                        let guest_gid = if fi == 0 {
+                            real_gid
+                        } else {
+                            while ct.glyph_sources.contains_key(&next_alias) || next_alias == 0 {
+                                next_alias = next_alias.wrapping_sub(1).max(1);
+                            }
+                            let id = next_alias;
+                            next_alias = next_alias.wrapping_sub(1).max(1);
+                            id
+                        };
+                        ct.glyph_sources.insert(guest_gid, (fi, real_gid));
+                        out[i * 2..i * 2 + 2].copy_from_slice(&guest_gid.to_le_bytes());
+                    }
+                    if glyphs_ptr != 0 {
+                        let _ = self.mem.write_bytes(glyphs_ptr, &out);
+                    }
+                } else {
+                    all_found = false;
+                }
+                self.cpu.set_reg(0, u64::from(all_found));
+            }
+            "_CTFontGetBoundingRectsForGlyphs" => {
+                let font_ref = self.cpu.reg(0);
+                let glyphs_ptr = self.cpu.reg(2);
+                let rects_ptr = self.cpu.reg(3);
+                let count = self.cpu.reg(4).min(65536) as usize;
+                let mut union_rect: Option<(f64, f64, f64, f64)> = None;
+                if let Some(ct) = self.ct_fonts.get(&font_ref) {
+                    let raw = self
+                        .mem
+                        .read_bytes(glyphs_ptr, count * 2)
+                        .unwrap_or_default();
+                    let mut out = vec![0u8; count * 32];
+                    for i in 0..count {
+                        let gg = if i * 2 + 1 < raw.len() {
+                            u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])
+                        } else {
+                            0
+                        };
+                        let (face, real_gid) = Self::ct_font_face(ct, gg);
+                        // Report the rasterised bitmap's exact offsets from
+                        // the baseline so `target - origin` + draw cancels out
+                        // with pixel-exact agreement between bbox and draw.
+                        let (ox, oy, w, h) = match face.raster_glyph_bitmap(ct.size, real_gid) {
+                            Some((left, bottom_above, bw, bh, _)) => (
+                                left as f64,
+                                bottom_above as f64,
+                                bw as f64,
+                                bh as f64,
+                            ),
+                            None => (0.0, 0.0, 0.0, 0.0),
+                        };
+                        for (k, val) in [ox, oy, w, h].iter().enumerate() {
+                            out[i * 32 + k * 8..i * 32 + (k + 1) * 8]
+                                .copy_from_slice(&val.to_le_bytes());
+                        }
+                        if w != 0.0 || h != 0.0 {
+                            let (x1, y1) = (ox + w, oy + h);
+                            union_rect = Some(match union_rect {
+                                None => (ox, oy, x1, y1),
+                                Some((ux0, uy0, ux1, uy1)) => {
+                                    (ux0.min(ox), uy0.min(oy), ux1.max(x1), uy1.max(y1))
+                                }
+                            });
+                        }
+                    }
+                    if rects_ptr != 0 {
+                        let _ = self.mem.write_bytes(rects_ptr, &out);
+                    }
+                }
+                let (ux0, uy0, ux1, uy1) = union_rect.unwrap_or((0.0, 0.0, 0.0, 0.0));
+                self.cpu.set_vector_reg(0, [ux0.to_bits(), 0]);
+                self.cpu.set_vector_reg(1, [uy0.to_bits(), 0]);
+                self.cpu.set_vector_reg(2, [(ux1 - ux0).to_bits(), 0]);
+                self.cpu.set_vector_reg(3, [(uy1 - uy0).to_bits(), 0]);
+            }
+            "_CTFontGetDescent" => {
+                let font_ref = self.cpu.reg(0);
+                let size = self
+                    .ct_fonts
+                    .get(&font_ref)
+                    .map(|ct| ct.size)
+                    .unwrap_or(12.0) as f64;
+                // Same descent metric as the 32-bit CoreText backend (positive,
+                // tuned to Hiragino rather than taller CJK host metrics).
+                let descent = 0.12 * size;
+                self.cpu.set_vector_reg(0, [descent.to_bits(), 0]);
+            }
+            "_CTFontDrawGlyphs" => {
+                let font_ref = self.cpu.reg(0);
+                let glyphs_ptr = self.cpu.reg(1);
+                let positions_ptr = self.cpu.reg(2);
+                let count = self.cpu.reg(3).min(65536) as usize;
+                let context = self.cpu.reg(4);
+                if let (Some(ct), Some(bitmap)) =
+                    (self.ct_fonts.get(&font_ref), self.bitmap_contexts.get(&context))
+                {
+                    let (width, height, data, bytes_per_row, bytes_per_pixel, ctm, fill_color) = (
+                        bitmap.width,
+                        bitmap.height,
+                        bitmap.data,
+                        bitmap.bytes_per_row,
+                        bitmap.bytes_per_pixel,
+                        bitmap.ctm,
+                        bitmap.fill_color,
+                    );
+                    let [a, b, c, d, tx, ty] = ctm;
+                    let determinant = a * d - b * c;
+                    if width != 0
+                        && height != 0
+                        && determinant.is_finite()
+                        && determinant.abs() >= 1e-12
+                        && positions_ptr != 0
+                    {
+                        let glyph_bytes = self
+                            .mem
+                            .read_bytes(glyphs_ptr, count * 2)
+                            .unwrap_or_default();
+                        let pos_bytes = self
+                            .mem
+                            .read_bytes(positions_ptr, count * 16)
+                            .unwrap_or_default();
+                        let (inv_a, inv_b, inv_c, inv_d) =
+                            (d / determinant, -b / determinant, -c / determinant, a / determinant);
+                        for i in 0..count {
+                            if i * 16 + 16 > pos_bytes.len() {
+                                break;
+                            }
+                            let gg = if i * 2 + 1 < glyph_bytes.len() {
+                                u16::from_le_bytes([glyph_bytes[i * 2], glyph_bytes[i * 2 + 1]])
+                            } else {
+                                0
+                            };
+                            let (face, real_gid) = Self::ct_font_face(ct, gg);
+                            let Some((left, bottom_above, gw, gh, cov)) =
+                                face.raster_glyph_bitmap(ct.size, real_gid)
+                            else {
+                                continue;
+                            };
+                            let px = f64::from_le_bytes(
+                                pos_bytes[i * 16..i * 16 + 8].try_into().unwrap(),
+                            );
+                            let py = f64::from_le_bytes(
+                                pos_bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap(),
+                            );
+                            // Positions are baseline origins in CG user space (y up).
+                            let user_x0 = px + left as f64;
+                            let user_y0 = py + bottom_above as f64;
+                            let user_x1 = user_x0 + gw as f64;
+                            let user_y1 = user_y0 + gh as f64;
+                            let mut min_x = f64::INFINITY;
+                            let mut max_x = f64::NEG_INFINITY;
+                            let mut min_y = f64::INFINITY;
+                            let mut max_y = f64::NEG_INFINITY;
+                            for (ux, uy) in [
+                                (user_x0, user_y0),
+                                (user_x1, user_y0),
+                                (user_x0, user_y1),
+                                (user_x1, user_y1),
+                            ] {
+                                let dx = a * ux + c * uy + tx;
+                                let dy = b * ux + d * uy + ty;
+                                min_x = min_x.min(dx);
+                                max_x = max_x.max(dx);
+                                min_y = min_y.min(dy);
+                                max_y = max_y.max(dy);
+                            }
+                            let x_start = min_x.floor().max(0.0) as usize;
+                            let x_end = max_x.ceil().min(width as f64).max(0.0) as usize;
+                            let y_start = min_y.floor().max(0.0) as usize;
+                            let y_end = max_y.ceil().min(height as f64).max(0.0) as usize;
+                            if x_start >= x_end || y_start >= y_end {
+                                continue;
+                            }
+                            // Touch only the rows this glyph covers so a 1 MB
+                            // atlas isn't copied per character.
+                            for pixel_y in y_start..y_end {
+                                let row = height - 1 - pixel_y;
+                                let row_addr = data + (row * bytes_per_row) as u64;
+                                let Some(mut row_buf) =
+                                    self.mem.read_bytes(row_addr, bytes_per_row)
+                                else {
+                                    continue;
+                                };
+                                for pixel_x in x_start..x_end {
+                                    let device_x = pixel_x as f64 + 0.5 - tx;
+                                    let device_y = pixel_y as f64 + 0.5 - ty;
+                                    let user_x = inv_a * device_x + inv_c * device_y;
+                                    let user_y = inv_b * device_x + inv_d * device_y;
+                                    let gx = (user_x - user_x0).floor() as i32;
+                                    let gy = (user_y1 - user_y).floor() as i32;
+                                    if gx < 0 || gy < 0 || gx >= gw as i32 || gy >= gh as i32 {
+                                        continue;
+                                    }
+                                    let coverage = cov[gy as usize * gw + gx as usize];
+                                    if coverage <= 0.0 {
+                                        continue;
+                                    }
+                                    let alpha = (coverage * fill_color[3]).clamp(0.0, 1.0);
+                                    let offset = pixel_x * bytes_per_pixel;
+                                    if offset + bytes_per_pixel > row_buf.len() {
+                                        continue;
+                                    }
+                                    if bytes_per_pixel == 1 {
+                                        // Alpha-only / gray coverage byte.
+                                        let dst = row_buf[offset] as f32 / 255.0;
+                                        row_buf[offset] =
+                                            ((dst + (1.0 - dst) * alpha) * 255.0).round() as u8;
+                                    } else {
+                                        for ch in 0..3 {
+                                            let dst = row_buf[offset + ch] as f32 / 255.0;
+                                            let src = fill_color[ch].clamp(0.0, 1.0);
+                                            row_buf[offset + ch] =
+                                                ((dst + (src - dst) * alpha) * 255.0).round() as u8;
+                                        }
+                                        let dst_a = row_buf[offset + 3] as f32 / 255.0;
+                                        row_buf[offset + 3] =
+                                            ((dst_a + (1.0 - dst_a) * alpha) * 255.0).round() as u8;
+                                    }
+                                }
+                                let _ = self.mem.write_bytes(row_addr, &row_buf);
+                            }
+                        }
+                    }
+                }
             }
             "_CGBitmapContextCreate" => {
                 let data = self.cpu.reg(0);
@@ -17821,6 +18538,275 @@ impl Arm64Session {
                     self.cpu.set_reg(0, u64::MAX);
                 }
             }
+            "_ExtAudioFileOpenURL" => {
+                // OSStatus ExtAudioFileOpenURL(CFURLRef inURL, ExtAudioFileRef *outExtAudioFile)
+                let url_obj = self.cpu.reg(0);
+                let out_file = self.cpu.reg(1);
+                let raw_path = self
+                    .objc
+                    .url_string(url_obj)
+                    .or_else(|| {
+                        self.objc
+                            .read_string_object(&self.mem, url_obj)
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                let path = raw_path.strip_prefix("file://").unwrap_or(&raw_path);
+                let status = if let Ok(bytes) = std::fs::read(path) {
+                    if let Some((pcm, sample_rate, channels)) = Self::decode_av_audio_bytes(bytes) {
+                        let pcm_len = pcm.len();
+                        let handle = self.next_audio_file_handle;
+                        self.next_audio_file_handle += 0x10;
+                        self.guest_ext_audio_files.insert(
+                            handle,
+                            GuestExtAudioFile {
+                                pcm,
+                                sample_rate,
+                                channels,
+                                pos_frames: 0,
+                                client_sample_rate: sample_rate,
+                                client_channels: channels,
+                                client_bits: 16,
+                                client_is_float: false,
+                            },
+                        );
+                        if out_file != 0 {
+                            let _ = write_u64(&mut self.mem, out_file, handle);
+                        }
+                        log!("[arm64-af] ExtAudioFileOpenURL({path:?}) -> {handle:#x} sr={sample_rate} ch={channels} pcm={pcm_len}");
+                        0u64
+                    } else {
+                        log!("[arm64-af] ExtAudioFileOpenURL({path:?}) decode failed");
+                        if out_file != 0 {
+                            let _ = write_u64(&mut self.mem, out_file, 0);
+                        }
+                        u64::MAX
+                    }
+                } else {
+                    log!("[arm64-af] ExtAudioFileOpenURL({path:?}) open failed");
+                    if out_file != 0 {
+                        let _ = write_u64(&mut self.mem, out_file, 0);
+                    }
+                    u64::MAX
+                };
+                self.cpu.set_reg(0, status);
+            }
+            "_ExtAudioFileDispose" => {
+                let handle = self.cpu.reg(0);
+                self.guest_ext_audio_files.remove(&handle);
+                self.cpu.set_reg(0, 0);
+            }
+            "_ExtAudioFileGetProperty" => {
+                // OSStatus ExtAudioFileGetProperty(ExtAudioFileRef, ExtAudioFilePropertyID,
+                // UInt32 *ioPropertyDataSize, void *outPropertyData)
+                let handle = self.cpu.reg(0);
+                let prop_id = self.cpu.reg(1) as u32;
+                let io_size_ptr = self.cpu.reg(2);
+                let out_ptr = self.cpu.reg(3);
+                if let Some(file) = self.guest_ext_audio_files.get(&handle) {
+                    let status = match &prop_id.to_be_bytes() {
+                        b"ffmt" => {
+                            let bpf = file.channels * 2;
+                            let mut asbd = [0u8; 40];
+                            asbd[0..8].copy_from_slice(&(file.sample_rate as f64).to_le_bytes());
+                            asbd[8..12]
+                                .copy_from_slice(&u32::from_be_bytes(*b"lpcm").to_le_bytes());
+                            asbd[12..16].copy_from_slice(&0x0cu32.to_le_bytes());
+                            asbd[16..20].copy_from_slice(&bpf.to_le_bytes());
+                            asbd[20..24].copy_from_slice(&1u32.to_le_bytes());
+                            asbd[24..28].copy_from_slice(&bpf.to_le_bytes());
+                            asbd[28..32].copy_from_slice(&file.channels.to_le_bytes());
+                            asbd[32..36].copy_from_slice(&16u32.to_le_bytes());
+                            if out_ptr != 0 {
+                                let _ = self.mem.write_bytes(out_ptr, &asbd);
+                            }
+                            if io_size_ptr != 0 {
+                                let _ = self.mem.write_bytes(io_size_ptr, &40u32.to_le_bytes());
+                            }
+                            0u64
+                        }
+                        b"cfmt" => {
+                            let bytes_per_sample = (file.client_bits / 8).max(2);
+                            let bpf = file.client_channels * bytes_per_sample;
+                            let flags: u32 = if file.client_is_float { 0x09 } else { 0x0c };
+                            let mut asbd = [0u8; 40];
+                            asbd[0..8]
+                                .copy_from_slice(&(file.client_sample_rate as f64).to_le_bytes());
+                            asbd[8..12]
+                                .copy_from_slice(&u32::from_be_bytes(*b"lpcm").to_le_bytes());
+                            asbd[12..16].copy_from_slice(&flags.to_le_bytes());
+                            asbd[16..20].copy_from_slice(&bpf.to_le_bytes());
+                            asbd[20..24].copy_from_slice(&1u32.to_le_bytes());
+                            asbd[24..28].copy_from_slice(&bpf.to_le_bytes());
+                            asbd[28..32].copy_from_slice(&file.client_channels.to_le_bytes());
+                            asbd[32..36].copy_from_slice(&file.client_bits.to_le_bytes());
+                            if out_ptr != 0 {
+                                let _ = self.mem.write_bytes(out_ptr, &asbd);
+                            }
+                            if io_size_ptr != 0 {
+                                let _ = self.mem.write_bytes(io_size_ptr, &40u32.to_le_bytes());
+                            }
+                            0u64
+                        }
+                        b"#frm" => {
+                            let src_bpf = (file.channels * 2).max(1) as usize;
+                            let total_frames = (file.pcm.len() / src_bpf) as u64;
+                            if out_ptr != 0 {
+                                let _ = write_u64(&mut self.mem, out_ptr, total_frames);
+                            }
+                            if io_size_ptr != 0 {
+                                let _ = self.mem.write_bytes(io_size_ptr, &8u32.to_le_bytes());
+                            }
+                            0u64
+                        }
+                        _ => u32::from_be_bytes(*b"pty?") as u64,
+                    };
+                    self.cpu.set_reg(0, status);
+                } else {
+                    self.cpu.set_reg(0, u64::MAX);
+                }
+            }
+            "_ExtAudioFileSetProperty" => {
+                // OSStatus ExtAudioFileSetProperty(ExtAudioFileRef, ExtAudioFilePropertyID,
+                // UInt32 inPropertyDataSize, const void *inPropertyData)
+                let handle = self.cpu.reg(0);
+                let prop_id = self.cpu.reg(1) as u32;
+                let size = self.cpu.reg(2) as u32;
+                let in_ptr = self.cpu.reg(3);
+                if let Some(file) = self.guest_ext_audio_files.get_mut(&handle) {
+                    if &prop_id.to_be_bytes() == b"cfmt" && size >= 40 && in_ptr != 0 {
+                        let sr = self
+                            .mem
+                            .read_bytes(in_ptr, 8)
+                            .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+                            .unwrap_or(file.sample_rate as f64);
+                        let flags = self.mem.read_u32(in_ptr + 12).unwrap_or(0x0c);
+                        let ch = self.mem.read_u32(in_ptr + 28).unwrap_or(file.channels);
+                        let bits = self.mem.read_u32(in_ptr + 32).unwrap_or(16);
+                        let is_float = (flags & 0x1) != 0 && bits == 32;
+                        if sr > 0.0 {
+                            file.client_sample_rate = sr.round() as u32;
+                        }
+                        if ch > 0 {
+                            file.client_channels = ch.clamp(1, 2);
+                        }
+                        file.client_is_float = is_float;
+                        file.client_bits = if is_float { 32 } else { 16 };
+                    }
+                    self.cpu.set_reg(0, 0);
+                } else {
+                    self.cpu.set_reg(0, u64::MAX);
+                }
+            }
+            "_ExtAudioFileSeek" => {
+                // OSStatus ExtAudioFileSeek(ExtAudioFileRef, SInt64 inFrameOffset)
+                let handle = self.cpu.reg(0);
+                let frame_offset = (self.cpu.reg(1) as i64).max(0) as usize;
+                if let Some(file) = self.guest_ext_audio_files.get_mut(&handle) {
+                    let src_bpf = (file.channels * 2).max(1) as usize;
+                    let total_frames = file.pcm.len() / src_bpf;
+                    file.pos_frames = frame_offset.min(total_frames);
+                    self.cpu.set_reg(0, 0);
+                } else {
+                    self.cpu.set_reg(0, u64::MAX);
+                }
+            }
+            "_ExtAudioFileRead" => {
+                // OSStatus ExtAudioFileRead(ExtAudioFileRef, UInt32 *ioNumberFrames,
+                // AudioBufferList *ioData)
+                let handle = self.cpu.reg(0);
+                let io_num_frames = self.cpu.reg(1);
+                let io_data = self.cpu.reg(2);
+                if let Some(file) = self.guest_ext_audio_files.get_mut(&handle) {
+                    let req_frames = if io_num_frames != 0 {
+                        self.mem.read_u32(io_num_frames).unwrap_or(0) as usize
+                    } else {
+                        0
+                    };
+                    let (buf_byte_size, buf_ptr) = if io_data != 0 {
+                        let num_bufs = self.mem.read_u32(io_data).unwrap_or(0);
+                        if num_bufs >= 1 {
+                            (
+                                self.mem.read_u32(io_data + 12).unwrap_or(0) as usize,
+                                read_u64(&self.mem, io_data + 16).unwrap_or(0),
+                            )
+                        } else {
+                            (0, 0)
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    let src_ch = file.channels.max(1) as usize;
+                    let src_bpf = src_ch * 2;
+                    let dst_ch = file.client_channels.max(1) as usize;
+                    let dst_bps = (file.client_bits / 8).max(2) as usize;
+                    let dst_bpf = dst_ch * dst_bps;
+                    let total_frames = file.pcm.len() / src_bpf;
+                    let avail_frames = total_frames.saturating_sub(file.pos_frames);
+                    let cap_frames = if buf_byte_size > 0 {
+                        buf_byte_size / dst_bpf
+                    } else {
+                        req_frames
+                    };
+                    let frames_to_read = req_frames.min(cap_frames).min(avail_frames);
+                    let written_bytes = frames_to_read * dst_bpf;
+                    if buf_ptr != 0 && frames_to_read > 0 {
+                        let start_byte = file.pos_frames * src_bpf;
+                        let src_slice = &file.pcm[start_byte..start_byte + frames_to_read * src_bpf];
+                        if dst_ch == src_ch && !file.client_is_float && file.client_bits == 16 {
+                            let _ = self.mem.write_bytes(buf_ptr, src_slice);
+                        } else {
+                            let mut out = Vec::with_capacity(written_bytes);
+                            for frame in src_slice.chunks_exact(src_bpf) {
+                                let s0 = i16::from_le_bytes([frame[0], frame[1]]);
+                                let s1 = if src_ch >= 2 {
+                                    i16::from_le_bytes([frame[2], frame[3]])
+                                } else {
+                                    s0
+                                };
+                                let write_sample = |out: &mut Vec<u8>, s: i16| {
+                                    if file.client_is_float {
+                                        let f = (s as f32) / 32768.0;
+                                        out.extend_from_slice(&f.to_le_bytes());
+                                    } else {
+                                        out.extend_from_slice(&s.to_le_bytes());
+                                    }
+                                };
+                                if dst_ch == 1 {
+                                    let mono = if src_ch >= 2 {
+                                        ((s0 as i32 + s1 as i32) / 2) as i16
+                                    } else {
+                                        s0
+                                    };
+                                    write_sample(&mut out, mono);
+                                } else {
+                                    write_sample(&mut out, s0);
+                                    write_sample(&mut out, s1);
+                                }
+                            }
+                            let _ = self.mem.write_bytes(buf_ptr, &out);
+                        }
+                    }
+                    file.pos_frames += frames_to_read;
+                    if io_num_frames != 0 {
+                        let _ = self
+                            .mem
+                            .write_bytes(io_num_frames, &(frames_to_read as u32).to_le_bytes());
+                    }
+                    if io_data != 0 {
+                        let _ = self
+                            .mem
+                            .write_bytes(io_data + 12, &(written_bytes as u32).to_le_bytes());
+                    }
+                    self.cpu.set_reg(0, 0);
+                } else {
+                    if io_num_frames != 0 {
+                        let _ = self.mem.write_bytes(io_num_frames, &0u32.to_le_bytes());
+                    }
+                    self.cpu.set_reg(0, u64::MAX);
+                }
+            }
             _ if name.starts_with("_Audio") => {
                 if env_present("POMEHLE_ARM64_AUDIO_TRACE") {
                     eprintln!("[audio] {name} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x}", self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(2), self.cpu.reg(3), self.cpu.reg(4), self.cpu.reg(5), self.cpu.reg(6));
@@ -17837,7 +18823,8 @@ impl Arm64Session {
             // fallback below returns zero, which silently turns every vector
             // helper into "angle 0" and keeps turrets from ever lining up.
             "_acos" | "_asin" | "_atan" | "_cos" | "_sin" | "_tan" | "_exp" | "_log" | "_log10"
-            | "_log2" | "_sqrt" | "_cbrt" | "_ceil" | "_floor" | "_trunc" | "_round" | "_fabs" => {
+            | "_log2" | "_sqrt" | "_cbrt" | "_ceil" | "_floor" | "_trunc" | "_round" | "_fabs"
+            | "_logb" | "_rint" | "_nearbyint" => {
                 let value = f64::from_bits(self.cpu.vector_reg(0)[0]);
                 let result = match name {
                     "_acos" => value.acos(),
@@ -17850,12 +18837,14 @@ impl Arm64Session {
                     "_log" => value.ln(),
                     "_log10" => value.log10(),
                     "_log2" => value.log2(),
+                    "_logb" => scalar::logb(value),
                     "_sqrt" => value.sqrt(),
                     "_cbrt" => value.cbrt(),
                     "_ceil" => value.ceil(),
                     "_floor" => value.floor(),
                     "_trunc" => value.trunc(),
                     "_round" => value.round(),
+                    "_rint" | "_nearbyint" => rint(value, name == "_rint"),
                     _ => value.abs(),
                 };
                 self.cpu.set_vector_reg(0, [result.to_bits(), 0]);
@@ -17869,22 +18858,31 @@ impl Arm64Session {
                 self.cpu.set_reg(0, quotient as u64);
                 self.cpu.set_reg(1, (quotient >> 64) as u64);
             }
-            "_atan2" | "_pow" | "_fmod" | "_hypot" | "_fmin" | "_fmax" => {
+            "_atan2" | "_pow" | "_fmod" | "_hypot" | "_fmin" | "_fmax"
+            | "_nextafter" | "_copysign" | "_fdim" | "_remainder" | "_fma" => {
                 let left = f64::from_bits(self.cpu.vector_reg(0)[0]);
                 let right = f64::from_bits(self.cpu.vector_reg(1)[0]);
                 let result = match name {
                     "_atan2" => left.atan2(right),
                     "_pow" => left.powf(right),
                     "_fmod" => left % right,
+                    "_fdim" => scalar::fdim(left, right),
+                    "_remainder" => scalar::remainder(left, right),
+                    "_fma" => {
+                        let addend = f64::from_bits(self.cpu.vector_reg(2)[0]);
+                        left.mul_add(right, addend)
+                    }
                     "_hypot" => left.hypot(right),
                     "_fmin" => left.min(right),
+                    "_nextafter" => libm::nextafter(left, right),
+                    "_copysign" => left.copysign(right),
                     _ => left.max(right),
                 };
                 self.cpu.set_vector_reg(0, [result.to_bits(), 0]);
             }
             "_acosf" | "_asinf" | "_atanf" | "_cosf" | "_sinf" | "_tanf" | "_expf" | "_logf"
             | "_log10f" | "_log2f" | "_sqrtf" | "_cbrtf" | "_ceilf" | "_floorf" | "_truncf"
-            | "_roundf" | "_fabsf" => {
+            | "_roundf" | "_fabsf" | "_logbf" | "_rintf" | "_nearbyintf" => {
                 let value = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
                 let result = match name {
                     "_acosf" => value.acos(),
@@ -17897,28 +18895,43 @@ impl Arm64Session {
                     "_logf" => value.ln(),
                     "_log10f" => value.log10(),
                     "_log2f" => value.log2(),
+                    "_logbf" => scalar::logb(value.into()) as f32,
                     "_sqrtf" => value.sqrt(),
                     "_cbrtf" => value.cbrt(),
                     "_ceilf" => value.ceil(),
                     "_floorf" => value.floor(),
                     "_truncf" => value.trunc(),
                     "_roundf" => value.round(),
+                    "_rintf" | "_nearbyintf" => rintf(value, name == "_rintf"),
                     _ => value.abs(),
                 };
                 self.cpu.set_vector_reg(0, [result.to_bits() as u64, 0]);
             }
-            "_atan2f" | "_powf" | "_fmodf" | "_hypotf" | "_fminf" | "_fmaxf" => {
+            "_atan2f" | "_powf" | "_fmodf" | "_hypotf" | "_fminf" | "_fmaxf"
+            | "_nextafterf" | "_copysignf" | "_fdimf" | "_remainderf" | "_fmaf" => {
                 let left = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
                 let right = f32::from_bits(self.cpu.vector_reg(1)[0] as u32);
                 let result = match name {
                     "_atan2f" => left.atan2(right),
                     "_powf" => left.powf(right),
                     "_fmodf" => left % right,
+                    "_fdimf" => scalar::fdimf(left, right),
+                    "_remainderf" => scalar::remainderf(left, right),
+                    "_fmaf" => {
+                        let addend = f32::from_bits(self.cpu.vector_reg(2)[0] as u32);
+                        left.mul_add(right, addend)
+                    }
                     "_hypotf" => left.hypot(right),
                     "_fminf" => left.min(right),
+                    "_nextafterf" => libm::nextafterf(left, right),
+                    "_copysignf" => left.copysign(right),
                     _ => left.max(right),
                 };
                 self.cpu.set_vector_reg(0, [result.to_bits() as u64, 0]);
+            }
+            "_lrint" | "_llrint" => {
+                let value = f64::from_bits(self.cpu.vector_reg(0)[0]);
+                self.cpu.set_reg(0, rint(value, true) as i64 as u64);
             }
             "_lround" | "_llround" => {
                 let value = f64::from_bits(self.cpu.vector_reg(0)[0]);
@@ -17976,103 +18989,55 @@ impl Arm64Session {
                 };
                 self.cpu.set_vector_reg(0, [result.to_bits() as u64, 0]);
             }
+            "_ilogb" | "_ilogbf" => {
+                let input = self.cpu.vector_reg(0)[0];
+                let exponent = if name == "_ilogb" {
+                    scalar::ilogb(f64::from_bits(input))
+                } else {
+                    scalar::ilogbf(f32::from_bits(input as u32))
+                };
+                self.cpu.set_reg(0, u64::from(exponent as u32));
+            }
             "_ldexp" | "_scalbn" => {
-                let value = f64::from_bits(self.cpu.vector_reg(0)[0]);
-                let exponent = self.cpu.reg(0) as i32;
-                let result = value * (exponent as f64).exp2();
+                let x = f64::from_bits(self.cpu.vector_reg(0)[0]);
+                let result = scalar::ldexp(x, self.cpu.reg(0) as i32);
                 self.cpu.set_vector_reg(0, [result.to_bits(), 0]);
             }
-            "_ldexpf" => {
-                let value = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
-                let exponent = self.cpu.reg(0) as i32;
-                let result = value * (exponent as f32).exp2();
+            "_ldexpf" | "_scalbnf" => {
+                let x = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
+                let result = scalar::ldexpf(x, self.cpu.reg(0) as i32);
                 self.cpu.set_vector_reg(0, [result.to_bits() as u64, 0]);
             }
-            "_logb" => {
-                let value = f64::from_bits(self.cpu.vector_reg(0)[0]);
-                let result = if value == 0.0 {
-                    f64::NEG_INFINITY
-                } else if value.is_infinite() {
-                    f64::INFINITY
-                } else {
-                    value.abs().log2().floor()
-                };
-                self.cpu.set_vector_reg(0, [result.to_bits(), 0]);
-            }
-            "_frexp" => {
-                let value = f64::from_bits(self.cpu.vector_reg(0)[0]);
-                let exp_ptr = self.cpu.reg(0);
-                let (mant, exp): (f64, i32) = if value == 0.0 || !value.is_finite() {
-                    (value, 0)
-                } else {
-                    let bits = value.to_bits();
-                    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
-                    if raw_exp == 0 {
-                        // Subnormal: scale up by 2^54 first.
-                        let scaled = value * (1u64 << 54) as f64;
-                        let sbits = scaled.to_bits();
-                        let sexp = ((sbits >> 52) & 0x7ff) as i32 - 1022 - 54;
-                        let mbits = (sbits & 0x800f_ffff_ffff_ffff) | (1022u64 << 52);
-                        (f64::from_bits(mbits), sexp)
-                    } else {
-                        let e = raw_exp - 1022;
-                        let mbits = (bits & 0x800f_ffff_ffff_ffff) | (1022u64 << 52);
-                        (f64::from_bits(mbits), e)
-                    }
-                };
-                if exp_ptr != 0 {
-                    let _ = self.mem.write_bytes(exp_ptr, &exp.to_le_bytes());
-                }
-                self.cpu.set_vector_reg(0, [mant.to_bits(), 0]);
-            }
-            "_frexpf" => {
-                let value = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
-                let exp_ptr = self.cpu.reg(0);
-                let (mant, exp): (f32, i32) = if value == 0.0 || !value.is_finite() {
-                    (value, 0)
-                } else {
-                    let bits = value.to_bits();
-                    let raw_exp = ((bits >> 23) & 0xff) as i32;
-                    if raw_exp == 0 {
-                        let scaled = value * (1u32 << 25) as f32;
-                        let sbits = scaled.to_bits();
-                        let sexp = ((sbits >> 23) & 0xff) as i32 - 126 - 25;
-                        let mbits = (sbits & 0x807f_ffff) | (126u32 << 23);
-                        (f32::from_bits(mbits), sexp)
-                    } else {
-                        let e = raw_exp - 126;
-                        let mbits = (bits & 0x807f_ffff) | (126u32 << 23);
-                        (f32::from_bits(mbits), e)
-                    }
-                };
-                if exp_ptr != 0 {
-                    let _ = self.mem.write_bytes(exp_ptr, &exp.to_le_bytes());
-                }
-                self.cpu.set_vector_reg(0, [mant.to_bits() as u64, 0]);
-            }
-            "_modf" => {
-                let value = f64::from_bits(self.cpu.vector_reg(0)[0]);
-                let integral = value.trunc();
+            "_frexp" | "_frexpf" | "_modf" | "_modff" | "_remquo" | "_remquof" => {
+                // Floating-point arguments use SIMD registers independently
+                // of x0. frexp and remquo both write a 32-bit int via x0.
                 let pointer = self.cpu.reg(0);
-                if pointer != 0 {
-                    let _ = self
-                        .mem
-                        .write_bytes(pointer, &integral.to_bits().to_le_bytes());
+                macro_rules! split {
+                    ($ty:ty, $op:ident, $($reg:literal),+) => {{
+                        let (part, out) = scalar::$op(
+                            $(<$ty>::from_bits(self.cpu.vector_reg($reg)[0] as _)),+
+                        );
+                        if pointer != 0 {
+                            self.mem
+                                .write_bytes(pointer, &out.to_le_bytes())
+                                .ok_or_else(|| format!("{name}: invalid output {pointer:#x}"))?;
+                        }
+                        u64::from(part.to_bits())
+                    }};
                 }
-                let fraction = value - integral;
-                self.cpu.set_vector_reg(0, [fraction.to_bits(), 0]);
+                let fraction = match name {
+                    "_frexp" => split!(f64, frexp, 0),
+                    "_frexpf" => split!(f32, frexpf, 0),
+                    "_modf" => split!(f64, modf, 0),
+                    "_modff" => split!(f32, modff, 0),
+                    "_remquo" => split!(f64, remquo, 0, 1),
+                    _ => split!(f32, remquof, 0, 1),
+                };
+                self.cpu.set_vector_reg(0, [fraction, 0]);
             }
-            "_modff" => {
+            "_lrintf" | "_llrintf" => {
                 let value = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
-                let integral = value.trunc();
-                let pointer = self.cpu.reg(0);
-                if pointer != 0 {
-                    let _ = self
-                        .mem
-                        .write_bytes(pointer, &integral.to_bits().to_le_bytes());
-                }
-                let fraction = value - integral;
-                self.cpu.set_vector_reg(0, [fraction.to_bits() as u64, 0]);
+                self.cpu.set_reg(0, rintf(value, true) as i64 as u64);
             }
             "_lroundf" | "_llroundf" => {
                 let value = f32::from_bits(self.cpu.vector_reg(0)[0] as u32);
@@ -18228,7 +19193,6 @@ impl Arm64Session {
                     self.cpu.reg(2),
                     self.cpu.reg(3),
                 )?;
-                self.dyld.invalidate_objc_cache(&mut self.mem);
                 self.cpu.set_reg(0, added as u64);
             }
             "_class_replaceMethod" => {
@@ -18239,7 +19203,6 @@ impl Arm64Session {
                     self.cpu.reg(2),
                     self.cpu.reg(3),
                 )?;
-                self.dyld.invalidate_objc_cache(&mut self.mem);
                 self.cpu.set_reg(0, previous);
             }
             "_method_exchangeImplementations" => {
@@ -18248,7 +19211,6 @@ impl Arm64Session {
                     self.cpu.reg(0),
                     self.cpu.reg(1),
                 )?;
-                self.dyld.invalidate_objc_cache(&mut self.mem);
                 self.cpu.set_reg(0, 0);
             }
             "_method_getImplementation" => {
@@ -18261,7 +19223,6 @@ impl Arm64Session {
                 let previous = self
                     .objc
                     .method_set_implementation(&mut self.mem, self.cpu.reg(0), self.cpu.reg(1));
-                self.dyld.invalidate_objc_cache(&mut self.mem);
                 self.cpu.set_reg(0, previous);
             }
             "_method_getName" => {
@@ -18371,61 +19332,197 @@ impl Arm64Session {
                     .unwrap_or(0);
                 self.cpu.set_reg(0, class);
             }
-            // Diagnostics only: the variadic arguments are not rendered, so the
-            // format string is logged verbatim rather than guessed at.
-            "_NSLogv" => {
-                let format = read_cstr(&self.mem, self.cpu.reg(0)).unwrap_or_default();
-                let variable = self.cpu.reg(1);
-                let rendered =
-                    String::from_utf8_lossy(&self.format_guest_vsnprintf(&format, variable))
-                        .into_owned();
-                log!("NSLogv: {rendered}");
-                self.cpu.set_reg(0, 0);
-            }
-            "_vfprintf" => {
-                let format = read_cstr(&self.mem, self.cpu.reg(1)).unwrap_or_default();
-                let variable = self.cpu.reg(2);
-                let rendered =
-                    String::from_utf8_lossy(&self.format_guest_vsnprintf(&format, variable))
-                        .into_owned();
-                log!("vfprintf: {rendered}");
-                self.cpu.set_reg(0, rendered.len() as u64);
-            }
-            "_fflush" => {
-                self.cpu.set_reg(0, 0);
-            }
-            "_NSLog" | "_printf" | "_fprintf" => {
-                // `fprintf` takes the stream first, so its format is in x1.
-                // `_NSLog` takes an `NSString*` in x0; `_printf` / `_fprintf`
-                // take a C string and Darwin ARM64 passes variadic arguments on
-                // the stack at `sp` rather than in `x2..x7`.
-                let format_register = if name == "_fprintf" { 1 } else { 0 };
-                let format = if name == "_NSLog" {
+            "_NSLog" | "_NSLogv" | "_vfprintf" | "_printf" | "_fprintf" => {
+                let ns = matches!(name, "_NSLog" | "_NSLogv");
+                let fmt_reg = usize::from(matches!(name, "_fprintf" | "_vfprintf"));
+                let ptr = self.cpu.reg(fmt_reg);
+                let format = if ns {
                     self.objc
-                        .read_string_object(&self.mem, self.cpu.reg(0))
+                        .read_string_object(&self.mem, ptr)
                         .ok()
                         .flatten()
-                        .or_else(|| read_cstr(&self.mem, self.cpu.reg(0)).ok())
-                        .unwrap_or_default()
+                        .map(String::into_bytes)
+                        .or_else(|| darwin_format::read_format(&self.mem, ptr))
                 } else {
-                    read_cstr(&self.mem, self.cpu.reg(format_register)).unwrap_or_default()
+                    darwin_format::read_format(&self.mem, ptr)
                 };
-                if !format.is_empty() {
-                    let sp = self.cpu.sp();
-                    let rendered = if sp >= 0x10000 {
-                        String::from_utf8_lossy(&self.format_guest_vsnprintf(&format, sp))
-                            .into_owned()
-                    } else {
-                        self.format_guest_printf_regs(&format, format_register + 1)
-                    };
-                    log!("{name}: {rendered}");
+                let Some(format) = format else {
+                    self.cpu.set_reg(0, if ns { 0 } else { u64::MAX });
+                    return Ok(());
+                };
+                let explicit = matches!(name, "_NSLogv" | "_vfprintf");
+                let first = fmt_reg + 1;
+                let args = if explicit { self.cpu.reg(first) } else { self.cpu.sp() };
+                let stack = darwin_format::stack_args(&self.mem, args);
+                // Keep the register fallback for diagnostic calls made without a guest stack.
+                let Some((bytes, count)) = darwin_format::format(
+                    &self.mem,
+                    &format,
+                    |slot| {
+                        if explicit || args >= 0x10000 {
+                            return stack(slot);
+                        }
+                        let index = first + slot;
+                        if index < 8 { self.cpu.reg(index) } else { 0 }
+                    },
+                    1024 * 1024,
+                    ns.then_some(&self.objc),
+                ) else {
+                    self.cpu.set_reg(0, if ns { 0 } else { u64::MAX });
+                    return Ok(());
+                };
+                log!("{name}: {}", String::from_utf8_lossy(&bytes));
+                self.cpu.set_reg(0, if ns { 0 } else { i32::try_from(count).unwrap_or(-1) as u64 });
+            }
+            "_fflush" => {
+                let handle = self.cpu.reg(0);
+                let mut status = 0u64;
+                if handle == 0 {
+                    for file in self.files.values_mut() {
+                        if let Err(err) = file.flush() {
+                            log!("fflush(NULL): flush {} failed: {err}", file.path);
+                            status = u64::MAX;
+                        }
+                    }
+                } else if let Some(file) = self.files.get_mut(&handle) {
+                    if let Err(err) = file.flush() {
+                        log!("fflush: flush {} failed: {err}", file.path);
+                        status = u64::MAX;
+                    }
                 }
-                self.cpu.set_reg(0, 0);
+                self.cpu.set_reg(0, status);
             }
             // Deferred work. This runtime has one guest CPU, so a queue is an
             // opaque handle with no identity: async blocks run on the next
             // run-loop tick, `dispatch_sync` runs its block in place, and
             // `dispatch_once` runs its block the first time only.
+            "_strtok" => {
+                let r = self.c_strtok(self.cpu.reg(0), self.cpu.reg(1), None);
+                self.cpu.set_reg(0, r);
+            }
+            "_strtok_r" => {
+                let r = self.c_strtok(self.cpu.reg(0), self.cpu.reg(1), Some(self.cpu.reg(2)));
+                self.cpu.set_reg(0, r);
+            }
+            "_srand" => {
+                let seed = self.cpu.reg(0) as u32;
+                let state = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d;
+                self.rand_state = if state == 0 { 1 } else { state };
+                self.cpu.set_reg(0, 0);
+            }
+            "_rand" => {
+                self.rand_state = self.rand_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                self.cpu.set_reg(0, (self.rand_state >> 33) & 0x7fff_ffff);
+            }
+            "_puts" => {
+                let text = read_cstr(&self.mem, self.cpu.reg(0)).unwrap_or_default();
+                log!("puts: {text}");
+                self.cpu.set_reg(0, 0);
+            }
+            "_remove" => {
+                let path = read_cstr(&self.mem, self.cpu.reg(0)).unwrap_or_default();
+                let res = if Path::new(&path).is_dir() {
+                    std::fs::remove_dir(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                match res {
+                    Ok(()) => self.cpu.set_reg(0, 0),
+                    Err(error) => {
+                        let errno = Self::guest_errno_from_io(&error);
+                        self.set_guest_errno(errno);
+                        self.cpu.set_reg(0, u64::MAX);
+                    }
+                }
+            }
+            "_exit" => {
+                let code = self.cpu.reg(0) as i32;
+                return Err(format!("arm64 guest called exit({code}) at pc {pc:#x}"));
+            }
+            "___stack_chk_fail" => {
+                let caller = self.guest_image_relative(self.cpu.reg(30));
+                return Err(format!(
+                    "arm64 guest stack smashing detected (stack_chk_fail) at pc {pc:#x} (lr {caller})"
+                ));
+            }
+            "___cxa_atexit" => {
+                self.cpu.set_reg(0, 0);
+            }
+            "_dispatch_retain" => {
+                let obj = self.cpu.reg(0);
+                self.cpu.set_reg(0, obj);
+            }
+            "_dispatch_resume" | "_dispatch_suspend" => {
+                self.cpu.set_reg(0, 0);
+            }
+            "_dispatch_group_create" => {
+                let group = self.alloc_heap(0x40, 16)?;
+                let sem = self.alloc_heap(0x40, 16)?;
+                NATIVE_THREADS.get().ok_or("thread runtime unavailable")?.semaphore_create(sem, 0);
+                self.dispatch_groups.insert(group, (0, sem, Vec::new()));
+                self.cpu.set_reg(0, group);
+            }
+            "_dispatch_group_enter" => {
+                let group = self.cpu.reg(0);
+                if let Some((pending, _, _)) = self.dispatch_groups.get_mut(&group) {
+                    *pending += 1;
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_dispatch_group_leave" => {
+                let group = self.cpu.reg(0);
+                self.dispatch_group_leave_one(group)?;
+                self.cpu.set_reg(0, 0);
+            }
+            "_dispatch_group_wait" => {
+                let group = self.cpu.reg(0);
+                let when = self.cpu.reg(1);
+                let sem = self.dispatch_groups.get(&group).map(|(_, sem, _)| *sem);
+                let has_pending = self.dispatch_groups.get(&group).map(|(p, _, _)| *p > 0).unwrap_or(false);
+                let r = if let (Some(sem), true) = (sem, has_pending) {
+                    self.dispatch_semaphore_wait(sem, when)?
+                } else { 0 };
+                self.cpu.set_reg(0, r);
+            }
+            "_dispatch_group_async" => {
+                let block = self.cpu.reg(1);
+                if block != 0 {
+                    self.invoke_block(block)?;
+                }
+                self.cpu.set_reg(0, 0);
+            }
+            "_dispatch_group_async_f" => {
+                let block = self.cpu.reg(1);
+                let ctx = self.cpu.reg(2);
+                if block != 0 {
+                    self.invoke_block(block)?;
+                }
+                let _ = ctx;
+                self.cpu.set_reg(0, 0);
+            }
+            "_dispatch_group_notify" => {
+                let group = self.cpu.reg(1);
+                let block = self.cpu.reg(2);
+                if block == 0 {
+                    self.cpu.set_reg(0, 0);
+                } else {
+                    let copy = self.copy_block(block)?;
+                    let mut run_now = false;
+                    if let Some((pending, _, notify)) = self.dispatch_groups.get_mut(&group) {
+                        if *pending > 0 {
+                            notify.push(copy);
+                        } else {
+                            run_now = true;
+                        }
+                    } else {
+                        run_now = true;
+                    }
+                    if run_now {
+                        self.invoke_block(block)?;
+                    }
+                    self.cpu.set_reg(0, 0);
+                }
+            }
             "_dispatch_once" => {
                 let predicate = self.cpu.reg(0);
                 let block = self.cpu.reg(1);
@@ -18607,29 +19704,16 @@ impl Arm64Session {
                 self.cpu.set_reg(0, 0);
             }
             "_dispatch_time" => {
-                // dispatch_time(DISPATCH_TIME_NOW, delta): return the delta
-                // so _dispatch_after can schedule a host-side delay.
-                let delta = self.cpu.reg(1);
-                self.cpu.set_reg(0, delta);
+                let now = self.timer_epoch.elapsed().as_nanos() as u64;
+                self.cpu.set_reg(0, dispatch_time(self.cpu.reg(0), self.cpu.reg(1) as i64, now));
             }
             "_dispatch_after" => {
                 let when = self.cpu.reg(0);
                 let block = self.cpu.reg(2);
-                if block != 0 {
-                    let copy = self.copy_block(block)?;
-                    let delay_ns = if when == u64::MAX {
-                        0
-                    } else {
-                        when.min(60_000_000_000)
-                    };
-                    let deadline = std::time::Instant::now()
-                        + std::time::Duration::from_nanos(delay_ns);
-                    self.delayed_blocks.push_back((deadline, copy));
-                    self.trace.push(format!(
-                        "dispatch_after queued block={copy:#x} delay_ns={delay_ns}"
-                    ));
-                    if env_present("POMEHLE_ARM64_DISPATCH_TRACE") {
-                        eprintln!("[dispatch] after queued block={copy:#x} delay_ns={delay_ns}");
+                if block != 0 && when != DISPATCH_TIME_FOREVER {
+                    if let Some(deadline) = self.timer_epoch.checked_add(std::time::Duration::from_nanos(when)) {
+                        let copy = self.copy_block(block)?;
+                        self.delayed_blocks.push_back((deadline, copy));
                     }
                 }
                 self.cpu.set_reg(0, 0);
@@ -18665,187 +19749,41 @@ impl Arm64Session {
                 self.cpu.set_reg(0, handle);
             }
             "_dispatch_release" => {
-                let object = self.cpu.reg(0);
-                if self.dispatch_semaphores.remove(&object).is_some() {
-                    libc_trace!(&name, &format!("released semaphore handle={object:#x}"));
+                if let Some(rt) = NATIVE_THREADS.get() {
+                    rt.semaphore_destroy(self.cpu.reg(0));
                 }
                 self.cpu.set_reg(0, 0);
             }
             "_semaphore_create" => {
-                // kern_return_t semaphore_create(task_t task,
-                //     semaphore_t *semaphore, sync_policy_t policy, int value);
-                // Mach semaphores are exposed through small port-like handles;
-                // the blocking counter itself lives in `mach_semaphores`.
-                let _task = self.cpu.reg(0) as u32;
                 let out = self.cpu.reg(1);
-                let _policy = self.cpu.reg(2) as u32;
-                let value = self.cpu.reg(3) as i32 as i64;
-                if out == 0 {
-                    libc_trace!(&name, "null out pointer -> KERN_INVALID_ARGUMENT");
+                let count = self.cpu.reg(3) as i32;
+                let handle = self.next_mach_semaphore;
+                if out == 0 || count < 0 || self.mem.write_u32(out, handle as u32).is_none() {
                     self.cpu.set_reg(0, 4);
                 } else {
-                    let handle = self.next_mach_semaphore;
-                    self.next_mach_semaphore = handle + 1;
-                    self.mach_semaphores.insert(handle, value);
-                    if let Some(rt) = NATIVE_THREADS.get() {
-                        rt.semaphore_create(handle, value);
-                    }
-                    self.mem
-                        .write_bytes(out, &(handle as u32).to_le_bytes())
-                        .ok_or_else(|| {
-                            format!("arm64 {name}: semaphore out {out:#x} not writable")
-                        })?;
-                    libc_trace!(&name, &format!("value={value} -> handle={handle:#x}"));
+                    NATIVE_THREADS.get().ok_or("thread runtime unavailable")?.semaphore_create(handle, count as i64);
+                    self.next_mach_semaphore += 1;
                     self.cpu.set_reg(0, 0);
                 }
             }
             "_semaphore_destroy" => {
-                // kern_return_t semaphore_destroy(task_t task, semaphore_t
-                // semaphore);
-                let sem = self.cpu.reg(1) & 0xffff_ffff;
-                let ok = self.mach_semaphores.remove(&sem).is_some();
-                libc_trace!(&name, &format!("handle={sem:#x} found={ok}"));
+                let handle = self.cpu.reg(1) as u32 as u64;
+                let ok = NATIVE_THREADS.get().is_some_and(|rt| rt.semaphore_destroy(handle));
                 self.cpu.set_reg(0, if ok { 0 } else { 4 });
             }
-            "_semaphore_signal" => {
-                // kern_return_t semaphore_signal(semaphore_t semaphore);
-                let sem = self.cpu.reg(0) & 0xffff_ffff;
-                if let Some(count) = self.mach_semaphores.get_mut(&sem) {
-                    *count = count.saturating_add(1);
-                    let after = *count;
-                    libc_trace!(&name, &format!("handle={sem:#x} count={after}"));
-                    self.cpu.set_reg(0, 0);
-                } else {
-                    libc_trace!(&name, &format!("unknown handle={sem:#x}"));
-                    self.cpu.set_reg(0, 4);
-                }
-            }
-            "_semaphore_wait" => {
-                // kern_return_t semaphore_wait(semaphore_t semaphore);
-                let sem = self.cpu.reg(0) & 0xffff_ffff;
-                let result = loop {
-                    match self.mach_semaphores.get_mut(&sem) {
-                        None => break 4u64,
-                        Some(count) if *count > 0 => {
-                            *count -= 1;
-                            break 0u64;
-                        }
-                        Some(_) => {
-                            let thread = self.current_thread;
-                            self.trace.push(format!(
-                                "arm64 {name}: thread {thread:#x} blocks on Mach semaphore {sem:#x} at pc {pc:#x}"
-                            ));
-                            if let Err(error) =
-                                self.block_current_thread(ThreadWait::Semaphore(sem))
-                            {
-                                return Err(error);
-                            }
-                        }
-                    }
-                };
-                libc_trace!(&name, &format!("handle={sem:#x} -> {result}"));
-                self.cpu.set_reg(0, result);
-            }
             "_dispatch_semaphore_create" => {
-                // dispatch_semaphore_t dispatch_semaphore_create(long value);
-                // Returning NULL for a negative initial count is the documented
-                // failure. The handle is opaque to the guest; its counter lives
-                // in `dispatch_semaphores`.
-                let value = self.cpu.reg(0) as i64;
-                if value < 0 {
-                    libc_trace!(&name, &format!("value={value} -> NULL"));
-                    self.cpu.set_reg(0, 0);
+                let count = self.cpu.reg(0) as i64;
+                let handle = if count < 0 {
+                    0
                 } else {
-                    let handle = self.alloc_heap(0x40, 16)?;
-                    self.dispatch_semaphores.insert(handle, value);
-                    if let Some(rt) = NATIVE_THREADS.get() {
-                        rt.semaphore_create(handle, value);
-                    }
-                    libc_trace!(&name, &format!("value={value} -> handle={handle:#x}"));
-                    self.cpu.set_reg(0, handle);
-                }
-            }
-            "_dispatch_semaphore_signal" => {
-                // long dispatch_semaphore_signal(dispatch_semaphore_t);
-                let handle = self.cpu.reg(0);
-                let Some(count) = self.dispatch_semaphores.get_mut(&handle) else {
-                    return Err(format!(
-                        "arm64 {name}: unknown dispatch semaphore {handle:#x} at pc {pc:#x}"
-                    ));
+                    let h = self.alloc_heap(0x40, 16)?;
+                    NATIVE_THREADS.get().ok_or("thread runtime unavailable")?.semaphore_create(h, count);
+                    h
                 };
-                *count = count
-                    .checked_add(1)
-                    .ok_or_else(|| format!("arm64 {name}: semaphore {handle:#x} count overflow"))?;
-                let after = *count;
-                libc_trace!(&name, &format!("handle={handle:#x} count={after}"));
-                // No host thread blocks on the semaphore, so no waiter was
-                // woken.
-                self.cpu.set_reg(0, 0);
+                self.cpu.set_reg(0, handle);
             }
             "_dispatch_semaphore_wait" => {
-                // long dispatch_semaphore_wait(dispatch_semaphore_t,
-                //     dispatch_time_t timeout);
-                //
-                // Zero on success, non-zero (KERN_OPERATION_TIMED_OUT) when the
-                // timeout expires. The prototype has one guest CPU: before
-                // declaring an indefinite wait deadlocked, give queued async
-                // blocks and NSThread bodies a chance to run and signal it.
-                let handle = self.cpu.reg(0);
-                let timeout = self.cpu.reg(1);
-                if !self.dispatch_semaphores.contains_key(&handle) {
-                    return Err(format!(
-                        "arm64 {name}: unknown dispatch semaphore {handle:#x} at pc {pc:#x}"
-                    ));
-                }
-                let mut timed_out = timeout != DISPATCH_TIME_FOREVER;
-                loop {
-                    if let Some(count) = self.dispatch_semaphores.get_mut(&handle) {
-                        if *count > 0 {
-                            *count -= 1;
-                            timed_out = false;
-                            break;
-                        }
-                    }
-                    if timeout != DISPATCH_TIME_FOREVER {
-                        timed_out = true;
-                        break;
-                    }
-                    if let Some(block) = self.pending_blocks.pop_front() {
-                        let previous = self.in_deferred_work;
-                        self.in_deferred_work = true;
-                        self.trace.push(format!(
-                            "dispatch_semaphore_wait draining queued block={block:#x}"
-                        ));
-                        let result = self.invoke_block(block);
-                        self.in_deferred_work = previous;
-                        result?;
-                        continue;
-                    }
-                    if self.run_pending_thread()?.is_some() {
-                        continue;
-                    }
-                    // No queued async work or NSThread body can signal this
-                    // semaphore. Park the current guest pthread and let the
-                    // cooperative scheduler run another guest thread (for
-                    // example an Enlighten worker created by pthread_create)
-                    // which may signal the semaphore and wake us again.
-                    let thread = self.current_thread;
-                    self.trace.push(format!(
-                        "arm64 {name}: thread {thread:#x} blocks on semaphore {handle:#x} at pc {pc:#x}"
-                    ));
-                    if let Err(error) = self.block_current_thread(ThreadWait::Semaphore(handle)) {
-                        return Err(error);
-                    }
-                }
-                let result = if timed_out {
-                    DISPATCH_TIMED_OUT as u64
-                } else {
-                    0
-                };
-                libc_trace!(
-                    &name,
-                    &format!("handle={handle:#x} timeout={timeout:#x} -> {result:#x}"),
-                );
+                let result = self.dispatch_semaphore_wait(self.cpu.reg(0), self.cpu.reg(1))?;
                 self.cpu.set_reg(0, result);
             }
             _ if name.starts_with("_$s")
@@ -19580,13 +20518,13 @@ impl Arm64Session {
                     };
                     if count <= 20 {
                         let caller = self.guest_image_relative(self.cpu.reg(30));
-                        eprintln!(
+                        log!(
                             "[unknown-svc] {name} at {pc:#x} lr={:#x} ({caller}) args={:x?} (n={count})",
                             self.cpu.reg(30),
                             (0..6).map(|i| self.cpu.reg(i)).collect::<Vec<_>>()
                         );
                     } else if count == 21 {
-                        eprintln!("[unknown-svc] {name} further occurrences suppressed");
+                        log!("[unknown-svc] {name} further occurrences suppressed");
                     }
                 }
                 if name == "___cxa_allocate_exception"
@@ -19673,48 +20611,6 @@ impl Arm64Session {
             }
         }
         Ok(())
-    }
-
-    /// Native `CGRect`/`CGFloat` returns for the narrow set of UIKit getters
-    /// EAGL setup needs. Real UIKit returns these in d0-d3; the host-side
-    /// model has one fixed screen size, so a table is enough here.
-    /// Apple's ARM64 ABI passes variadic arguments on the stack, not in the
-    /// unused integer argument registers. `objc_msgSend` reaches us with the
-    /// caller's SP intact, so the first variadic slot is `[sp]`.
-    fn variadic_arguments(&self, args: &[u64]) -> Vec<u64> {
-        let Some(format_ptr) = args.first().copied() else {
-            return args.to_vec();
-        };
-        // Localized format strings (e.g. from `-[NSBundle localizedStringForKey:]`)
-        // are HLE `NSString` objects stored in `self.objc`, not raw CFConstantStrings
-        // in guest memory. Always check `self.objc.read_string_object` first so
-        // `format_argument_count` reads the actual format specifiers instead of `""`.
-        let format = self
-            .objc
-            .read_string_object(&self.mem, format_ptr)
-            .ok()
-            .flatten()
-            .or_else(|| read_cstr_or_string(&self.mem, format_ptr))
-            .unwrap_or_default();
-        if env_present("POMEHLE_ARM64_FORMAT_TRACE") {
-            let stack: Vec<u64> = (0..4)
-                .map(|index| {
-                    read_u64(&self.mem, self.cpu.sp().wrapping_add(index * 8)).unwrap_or(0)
-                })
-                .collect();
-            let vectors: Vec<u64> = (0..4)
-                .map(|index| self.guest_call_vectors[index][0])
-                .collect();
-            eprintln!("[format-args] {format:?} regs={args:?} stack={stack:?} vectors={vectors:?}");
-        }
-        let count = format_argument_count(&format);
-        let mut result = vec![format_ptr];
-        for index in 0..count {
-            result.push(
-                read_u64(&self.mem, self.cpu.sp().wrapping_add((index * 8) as u64)).unwrap_or(0),
-            );
-        }
-        result
     }
 
     /// On Darwin ARM64, nil-terminated variadic ObjC methods such as
@@ -19966,294 +20862,6 @@ impl Arm64Session {
     /// argument registers (x0..x7), which is enough for the logging used by
     /// XDSDK and Unity. Stack-passed trailing arguments are rare in those
     /// diagnostics and render as zero.
-    fn format_guest_printf_regs(&self, format: &str, first_arg_register: usize) -> String {
-        let bytes = format.as_bytes();
-        let mut output = String::new();
-        let mut index = 0usize;
-        let mut arg_index = first_arg_register;
-        while index < bytes.len() {
-            if bytes[index] != b'%' {
-                output.push(bytes[index] as char);
-                index += 1;
-                continue;
-            }
-            let directive_start = index;
-            index += 1;
-            if index >= bytes.len() {
-                output.push('%');
-                break;
-            }
-            if bytes[index] == b'%' {
-                output.push('%');
-                index += 1;
-                continue;
-            }
-            while index < bytes.len() && b"-+ 0#".contains(&bytes[index]) {
-                index += 1;
-            }
-            if index < bytes.len() && bytes[index] == b'*' {
-                arg_index += 1;
-                index += 1;
-            } else {
-                while index < bytes.len() && bytes[index].is_ascii_digit() {
-                    index += 1;
-                }
-            }
-            if index < bytes.len() && bytes[index] == b'.' {
-                index += 1;
-                if index < bytes.len() && bytes[index] == b'*' {
-                    arg_index += 1;
-                    index += 1;
-                } else {
-                    while index < bytes.len() && bytes[index].is_ascii_digit() {
-                        index += 1;
-                    }
-                }
-            }
-            let mut width64 = false;
-            while index < bytes.len() && b"hlztjqL".contains(&bytes[index]) {
-                if matches!(bytes[index], b'l' | b'z' | b't' | b'j' | b'q' | b'L') {
-                    width64 = true;
-                }
-                index += 1;
-            }
-            if index >= bytes.len() {
-                output.push_str(&String::from_utf8_lossy(&bytes[directive_start..]));
-                break;
-            }
-            let conversion = bytes[index] as char;
-            index += 1;
-            let raw = if arg_index < 8 {
-                self.cpu.reg(arg_index)
-            } else {
-                0
-            };
-            arg_index += 1;
-            let rendered = match conversion {
-                's' => {
-                    if raw == 0 {
-                        "(null)".to_string()
-                    } else {
-                        read_cstr(&self.mem, raw).unwrap_or_default()
-                    }
-                }
-                '@' => {
-                    if raw == 0 {
-                        "(null)".to_string()
-                    } else {
-                        self.objc
-                            .read_string_object(&self.mem, raw)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| format!("<{raw:#x}>"))
-                    }
-                }
-                'c' => char::from_u32((raw & 0xff) as u32)
-                    .unwrap_or('\0')
-                    .to_string(),
-                'd' | 'i' => {
-                    let value = if width64 {
-                        raw as i64
-                    } else {
-                        (raw as u32 as i32) as i64
-                    };
-                    value.to_string()
-                }
-                'u' => {
-                    if width64 {
-                        raw.to_string()
-                    } else {
-                        (raw as u32).to_string()
-                    }
-                }
-                'x' | 'X' => {
-                    let value = if width64 { raw } else { raw as u32 as u64 };
-                    if conversion == 'X' {
-                        format!("{value:X}")
-                    } else {
-                        format!("{value:x}")
-                    }
-                }
-                'o' => {
-                    let value = if width64 { raw } else { raw as u32 as u64 };
-                    format!("{value:o}")
-                }
-                'p' => format!("0x{raw:x}"),
-                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => format!("{}", f64::from_bits(raw)),
-                other => format!("%{other}"),
-            };
-            output.push_str(&rendered);
-        }
-        output
-    }
-
-    fn format_guest_vsnprintf(&self, format: &str, va_list_ptr: u64) -> Vec<u8> {
-        fn slot(mem: &crate::mem64::Mem64, address: u64) -> u64 {
-            mem.read_bytes(address, 8)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map(u64::from_le_bytes)
-                .unwrap_or(0)
-        }
-        fn pad(text: String, spec: &str, numeric: bool) -> String {
-            let flags_end = spec
-                .find(|ch: char| ch.is_ascii_digit() || ch == '.')
-                .unwrap_or(spec.len());
-            let flags = &spec[..flags_end];
-            let rest = &spec[flags_end..];
-            let width_text = rest.split('.').next().unwrap_or("");
-            let precision = rest.split_once('.').and_then(|(_, p)| {
-                p.trim_end_matches(|ch: char| !ch.is_ascii_digit())
-                    .parse::<usize>()
-                    .ok()
-            });
-            let mut body = text;
-            if let Some(precision) = precision {
-                if !numeric && body.len() > precision {
-                    body.truncate(precision);
-                }
-            }
-            let width = width_text.parse::<usize>().unwrap_or(0);
-            if body.len() >= width {
-                return body;
-            }
-            let count = width - body.len();
-            if flags.contains('-') {
-                body.push_str(&" ".repeat(count));
-                body
-            } else if flags.contains('0') && numeric && precision.is_none() {
-                let sign = if body.starts_with('-') || body.starts_with('+') {
-                    1
-                } else {
-                    0
-                };
-                format!("{}{}{}", &body[..sign], "0".repeat(count), &body[sign..])
-            } else {
-                format!("{}{}", " ".repeat(count), body)
-            }
-        }
-        let bytes = format.as_bytes();
-        let mut output = Vec::new();
-        let mut index = 0usize;
-        let mut ap = va_list_ptr;
-        while index < bytes.len() {
-            if bytes[index] != b'%' {
-                output.push(bytes[index]);
-                index += 1;
-                continue;
-            }
-            let directive_start = index;
-            index += 1;
-            if index >= bytes.len() {
-                output.push(b'%');
-                break;
-            }
-            if bytes[index] == b'%' {
-                output.push(b'%');
-                index += 1;
-                continue;
-            }
-            while index < bytes.len() && b"-+ 0#".contains(&bytes[index]) {
-                index += 1;
-            }
-            if index < bytes.len() && bytes[index] == b'*' {
-                let _ = slot(&self.mem, ap);
-                ap = ap.saturating_add(8);
-                index += 1;
-            } else {
-                while index < bytes.len() && bytes[index].is_ascii_digit() {
-                    index += 1;
-                }
-            }
-            if index < bytes.len() && bytes[index] == b'.' {
-                index += 1;
-                if index < bytes.len() && bytes[index] == b'*' {
-                    let _ = slot(&self.mem, ap);
-                    ap = ap.saturating_add(8);
-                    index += 1;
-                } else {
-                    while index < bytes.len() && bytes[index].is_ascii_digit() {
-                        index += 1;
-                    }
-                }
-            }
-            let mut width64 = false;
-            let mut length_start = index;
-            while index < bytes.len() && b"hlztjqL".contains(&bytes[index]) {
-                if matches!(bytes[index], b'l' | b'z' | b't' | b'j' | b'q' | b'L') {
-                    width64 = true;
-                }
-                index += 1;
-            }
-            let _ = length_start;
-            length_start = index;
-            if index >= bytes.len() {
-                output.extend_from_slice(&bytes[directive_start..]);
-                break;
-            }
-            let conversion = bytes[index] as char;
-            index += 1;
-            let spec = String::from_utf8_lossy(&bytes[directive_start..index]).into_owned();
-            if matches!(conversion, 'h' | 'l' | 'z' | 't' | 'j' | 'q' | 'L') {
-                output.extend_from_slice(&bytes[directive_start..index]);
-                continue;
-            }
-            let raw = slot(&self.mem, ap);
-            ap = ap.saturating_add(8);
-            let rendered = match conversion {
-                's' => {
-                    if raw == 0 {
-                        "(null)".to_string()
-                    } else {
-                        read_cstr(&self.mem, raw).unwrap_or_default()
-                    }
-                }
-                'c' => char::from_u32((raw & 0xff) as u32)
-                    .unwrap_or('\0')
-                    .to_string(),
-                'd' | 'i' => {
-                    let value = if width64 {
-                        raw as i64
-                    } else {
-                        (raw as u32 as i32) as i64
-                    };
-                    if value < 0 {
-                        format!("-{}", value.unsigned_abs())
-                    } else if spec[1..].contains('+') {
-                        format!("+{value}")
-                    } else {
-                        value.to_string()
-                    }
-                }
-                'u' => {
-                    let value = if width64 { raw } else { raw as u32 as u64 };
-                    value.to_string()
-                }
-                'x' | 'X' => {
-                    let value = if width64 { raw } else { raw as u32 as u64 };
-                    if conversion == 'X' {
-                        format!("{value:X}")
-                    } else {
-                        format!("{value:x}")
-                    }
-                }
-                'o' => {
-                    let value = if width64 { raw } else { raw as u32 as u64 };
-                    format!("{value:o}")
-                }
-                'p' => format!("0x{raw:x}"),
-                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => format!("{}", f64::from_bits(raw)),
-                other => format!("%{other}"),
-            };
-            let numeric = matches!(
-                conversion,
-                'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'p' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G'
-            );
-            let padded = pad(rendered, &spec, numeric);
-            output.extend_from_slice(padded.as_bytes());
-        }
-        output
-    }
-
     fn guest_backtrace(&self) -> Vec<String> {
         let mut result = Vec::new();
         let mut fp = self.cpu.reg(29);
@@ -21341,21 +21949,64 @@ impl Arm64Session {
     }
 
     fn ui_application_main(&mut self) -> Result<u64, String> {
+        let trace_startup = startup_trace_enabled();
         let app = self.shared_application()?;
+        if trace_startup {
+            log!("[arm64-startup] shared_application -> {app:#x}");
+        }
         let delegate_class_name = self.cpu.reg(3);
+        if trace_startup {
+            log!(
+                "[arm64-startup] delegate_class_name ptr={delegate_class_name:#x} main_nib={} regs_x0..2={:#x},{:#x},{:#x}",
+                self.main_nib.is_some(),
+                self.cpu.reg(0),
+                self.cpu.reg(1),
+                self.cpu.reg(2)
+            );
+        }
+        // UIApplicationMain loads NSMainNibFile even when delegateClassName is
+        // provided: apps can pass their AppDelegate class yet still declare
+        // window and view outlets in the main nib and expect them wired up.
+        if self.main_nib.is_some() {
+            match self.launch_from_nib(app) {
+                Ok(result) => return Ok(result),
+                Err(err) if delegate_class_name != 0 => {
+                    if trace_startup {
+                        log!(
+                            "[arm64-startup] main nib launch unavailable ({err}); using delegate class"
+                        );
+                    }
+                    self.trace.push(format!(
+                        "Main nib launch unavailable ({err}); falling back to delegate class"
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
         let delegate = if delegate_class_name != 0 {
             let name = self.read_cfstring(delegate_class_name)?;
             let class = self
                 .objc
                 .class_address(&name)
                 .ok_or_else(|| format!("Delegate class {name} not found in image"))?;
+            if trace_startup {
+                log!("[arm64-startup] delegate class {name} at {class:#x}; calling alloc/init");
+            }
             let delegate = self.objc.alloc_for_class(&mut self.mem, class)?;
+            let delegate = self.cxx_construct_instance(delegate)?;
             let init = self.objc.intern_selector(&mut self.mem, "init")?;
             let delegate = self.send(delegate, init, &[])?;
+            if trace_startup {
+                log!("[arm64-startup] delegate init returned {delegate:#x}");
+            }
             self.trace
                 .push(format!("UIApplicationMain delegate class {name}"));
             delegate
         } else if self.main_nib.is_some() {
+            if trace_startup {
+                log!("[arm64-startup] launching from main nib");
+            }
             return self.launch_from_nib(app);
         } else {
             return Err(
@@ -21365,8 +22016,17 @@ impl Arm64Session {
             );
         };
 
+        if trace_startup {
+            log!("[arm64-startup] before call_delegate_launch");
+        }
         self.call_delegate_launch(delegate, app)?;
+        if trace_startup {
+            log!("[arm64-startup] call_delegate_launch done; before call_delegate_active");
+        }
         self.call_delegate_active(delegate, app)?;
+        if trace_startup {
+            log!("[arm64-startup] call_delegate_active done");
+        }
         self.app = Some(app);
         self.delegate = Some(delegate);
         self.stop_after_ui_main = true;
@@ -21439,6 +22099,59 @@ impl Arm64Session {
                 }
             }
         }
+        // A NIBArchive stores a view controller's root view under the `UIView`
+        // key on the controller rather than an outlet connection. Wire those
+        // views and any encoded subview hierarchy before launch callbacks so
+        // guests see a complete hierarchy (and RootViewController.view).
+        let mut controller_view_objs: Vec<u64> = Vec::new();
+        {
+            let mut controller_pairs: Vec<(u32, u32)> = Vec::new();
+            let mut subview_pairs: Vec<(u32, u32)> = Vec::new();
+            if let Some(nib) = self.main_nib.as_ref() {
+                for index in 0..nib.object_count() as u32 {
+                    if let Some(view_index) = nib.view_controller_view(index) {
+                        controller_pairs.push((index, view_index));
+                    }
+                    for child_index in nib.subview_array_refs(index) {
+                        subview_pairs.push((index, child_index));
+                    }
+                }
+            }
+            let set_view_sel = self.objc.intern_selector(&mut self.mem, "setView:")?;
+            let add_subview_sel = self.objc.intern_selector(&mut self.mem, "addSubview:")?;
+            for (vc_index, view_index) in controller_pairs {
+                let (Ok(vc_obj), Ok(view_obj)) = (
+                    self.nib_instantiated_cached(&mut instantiated, vc_index),
+                    self.nib_instantiated_cached(&mut instantiated, view_index),
+                ) else {
+                    continue;
+                };
+                if self
+                    .objc
+                    .responds_to_selector(&self.mem, vc_obj, "setView:")?
+                {
+                    self.send(vc_obj, set_view_sel, &[view_obj])?;
+                }
+                if !controller_view_objs.contains(&vc_obj) {
+                    controller_view_objs.push(vc_obj);
+                }
+            }
+            for (parent_index, child_index) in subview_pairs {
+                let (Ok(parent_obj), Ok(child_obj)) = (
+                    self.nib_instantiated_cached(&mut instantiated, parent_index),
+                    self.nib_instantiated_cached(&mut instantiated, child_index),
+                ) else {
+                    continue;
+                };
+                if self
+                    .objc
+                    .responds_to_selector(&self.mem, parent_obj, "addSubview:")?
+                {
+                    self.send(parent_obj, add_subview_sel, &[child_obj])?;
+                }
+            }
+        }
+
         self.trace.push(format!(
             "Main nib delegate={delegate_class} objects={}",
             instantiated.len()
@@ -21452,6 +22165,12 @@ impl Arm64Session {
             self.send(app, set_delegate, &[delegate])?;
         }
 
+        if startup_trace_enabled() {
+            log!(
+                "[arm64-startup] launch_from_nib delegate={delegate_class} objects={} window={window:?}",
+                instantiated.len()
+            );
+        }
         self.call_delegate_launch(delegate, app)?;
         self.call_delegate_active(delegate, app)?;
         if let Some(window) = window {
@@ -21470,6 +22189,36 @@ impl Arm64Session {
                 self.send(window, selector, &[])?;
             }
         }
+        // UIKit performs the initial layout pass when the window becomes
+        // visible. Views such as EAGL views allocate their framebuffer and
+        // create backing C++ subsystems from `layoutSubviews`, which must run
+        // before CADisplayLink callbacks drive `-update:`.
+        let layout_sel = self.objc.intern_selector(&mut self.mem, "layoutSubviews")?;
+        let view_sel = self.objc.intern_selector(&mut self.mem, "view")?;
+        let mut layout_targets: Vec<u64> = Vec::new();
+        for vc in &controller_view_objs {
+            let v = self.send(*vc, view_sel, &[]).unwrap_or(0);
+            if v != 0 && !layout_targets.contains(&v) {
+                layout_targets.push(v);
+            }
+        }
+        if let Some(window) = window {
+            if self
+                .objc
+                .responds_to_selector(&self.mem, window, "layoutSubviews")?
+            {
+                layout_targets.push(window);
+            }
+        }
+        for target in layout_targets {
+            if self
+                .objc
+                .responds_to_selector(&self.mem, target, "layoutSubviews")?
+            {
+                let res = self.send(target, layout_sel, &[]);
+                log!("[arm64-ui] initial layoutSubviews target={target:#x} -> {res:?}");
+            }
+        }
         self.app = Some(app);
         self.delegate = Some(delegate);
         self.stop_after_ui_main = true;
@@ -21486,6 +22235,9 @@ impl Arm64Session {
                 .objc
                 .intern_selector(&mut self.mem, "application:didFinishLaunchingWithOptions:")?;
             let launched = self.send(delegate, selector, &[app, 0])?;
+            if startup_trace_enabled() {
+                log!("[arm64-startup] didFinishLaunchingWithOptions: -> {launched:#x}");
+            }
             self.trace.push(format!(
                 "delegate didFinishLaunchingWithOptions -> {launched}"
             ));
@@ -21498,7 +22250,10 @@ impl Arm64Session {
             let selector = self
                 .objc
                 .intern_selector(&mut self.mem, "applicationDidFinishLaunching:")?;
-            self.send(delegate, selector, &[app])?;
+            let launched = self.send(delegate, selector, &[app])?;
+            if startup_trace_enabled() {
+                log!("[arm64-startup] applicationDidFinishLaunching: -> {launched:#x}");
+            }
             self.trace
                 .push("delegate applicationDidFinishLaunching: returned".into());
             return Ok(());
@@ -21520,7 +22275,10 @@ impl Arm64Session {
             let selector = self
                 .objc
                 .intern_selector(&mut self.mem, "applicationDidBecomeActive:")?;
-            self.send(delegate, selector, &[app])?;
+            let active_ret = self.send(delegate, selector, &[app])?;
+            if startup_trace_enabled() {
+                log!("[arm64-startup] applicationDidBecomeActive: -> {active_ret:#x}");
+            }
             self.trace
                 .push("delegate applicationDidBecomeActive: returned".into());
         }
@@ -21540,6 +22298,19 @@ impl Arm64Session {
         Ok(())
     }
 
+    fn nib_instantiated_cached(
+        &mut self,
+        instantiated: &mut HashMap<u32, u64>,
+        index: u32,
+    ) -> Result<u64, String> {
+        if let Some(&object) = instantiated.get(&index) {
+            return Ok(object);
+        }
+        let object = self.instantiate_nib_object(index)?;
+        instantiated.insert(index, object);
+        Ok(object)
+    }
+
     fn instantiate_nib_object(&mut self, index: u32) -> Result<u64, String> {
         let class_name = {
             let nib = self.main_nib.as_ref().ok_or("No main nib loaded")?;
@@ -21553,6 +22324,7 @@ impl Arm64Session {
             .class_address(&class_name)
             .ok_or_else(|| format!("Nib class {class_name} is not registered"))?;
         let object = self.objc.alloc_for_class(&mut self.mem, class)?;
+        let object = self.cxx_construct_instance(object)?;
         // UIKit unarchives nib objects through initWithCoder:. Apps such as
         // Fieldrunners create their EAGL context and framebuffer there, so
         // calling plain init silently skips all GL setup.
@@ -21811,639 +22583,108 @@ fn compute_commoncrypto_digest(symbol: &str, data: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+// A native guest and its HLE call share the thread's live FPCR. Unlike
+// round(), both operations obey its rounding direction. Only rint raises
+// the inexact flag. Keep f32 in the single-precision register throughout.
+macro_rules! current_rounding {
+    ($name:ident, $ty:ty, $reg:literal) => {
+        fn $name(value: $ty, inexact: bool) -> $ty {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let result: $ty;
+                // SAFETY: scalar FP instructions only. Do not mark as pure:
+                // they depend on FPCR and may update FPSR.
+                unsafe {
+                    if inexact {
+                        std::arch::asm!(concat!("frintx {0:", $reg, "}, {0:", $reg, "}"),
+                            inout(vreg) value => result, options(nomem, nostack, preserves_flags));
+                    } else {
+                        std::arch::asm!(concat!("frinti {0:", $reg, "}, {0:", $reg, "}"),
+                            inout(vreg) value => result, options(nomem, nostack, preserves_flags));
+                    }
+                }
+                result
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = inexact;
+                value.round_ties_even()
+            }
+        }
+    };
+}
+
+current_rounding!(rint, f64, "d");
+current_rounding!(rintf, f32, "s");
+
 fn is_known_arm64_hle_symbol(name: &str) -> bool {
-    if name.starts_with("_Audio") {
-        return true;
+    const IMPLEMENTED: &[&str] = include!(concat!(env!("OUT_DIR"), "/arm64_hle.rs"));
+    crate::arm64_native::fast_op_for_symbol(name) != 0
+        || crate::dyld64::leaf_stub_offset(name, true).is_some()
+        || IMPLEMENTED.binary_search(&name).is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn symbol_index_follows_runtime_handlers() {
+    for name in [
+        "_ilogb",
+        "_ilogbf",
+        "_fdim",
+        "_fdimf",
+        "_remainder",
+        "_remainderf",
+        "_remquo",
+        "_remquof",
+        "_fma",
+        "_fmaf",
+        "_logbf",
+        "_scalbnf",
+        "_rint",
+        "_rintf",
+        "_nearbyint",
+        "_nearbyintf",
+        "_lrint",
+        "_lrintf",
+        "_llrint",
+        "_llrintf",
+        "_nextafter",
+        "_nextafterf",
+        "_copysign",
+        "_copysignf",
+        "_CFArrayGetCount",
+        "_CFDataGetLength",
+        "_MTLCreateSystemDefaultDevice",
+        "_alBufferData",
+        "_alGetProcAddress",
+        "_ExtAudioFileOpenURL",
+        "_ExtAudioFileGetProperty",
+        "_ExtAudioFileSetProperty",
+        "_ExtAudioFileSeek",
+        "_ExtAudioFileRead",
+        "_ExtAudioFileDispose",
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        "_glBlendEquationOES",
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        "_glBlendEquationSeparateOES",
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        "_glBlendFuncSeparateOES",
+        "_glDiscardFramebufferEXT",
+        "_glVertexPointer",
+        "_sqlite3_open_v2",
+        "_pthread_getspecific",
+        "_CTFontCreateWithName",
+        "_CTFontGetGlyphsForCharacters",
+        "_CTFontGetBoundingRectsForGlyphs",
+        "_CTFontGetDescent",
+        "_CTFontDrawGlyphs",
+        "_dispatch_semaphore_signal",
+    ] {
+        assert!(is_known_arm64_hle_symbol(name), "{name}");
     }
-    matches!(
-        name,
-        "_Audio"
-            | "_AudioFileClose"
-            | "_AudioFileGetProperty"
-            | "_AudioFileGetPropertyInfo"
-            | "_AudioFileOpenURL"
-            | "_AudioFileReadBytes"
-            | "_AudioFileReadPackets"
-            | "_AudioQueueAddPropertyListener"
-            | "_AudioQueueAllocateBuffer"
-            | "_AudioQueueDispose"
-            | "_AudioQueueEnqueueBuffer"
-            | "_AudioQueueFreeBuffer"
-            | "_AudioQueueGetProperty"
-            | "_AudioQueueNewOutput"
-            | "_AudioQueuePause"
-            | "_AudioQueuePrime"
-            | "_AudioQueueSetParameter"
-            | "_AudioQueueSetProperty"
-            | "_AudioQueueStart"
-            | "_AudioQueueStop"
-            | "_CFURLCreateFromFileSystemRepresentation"
-            | "_CFURLCreateWithFileSystemPath"
-            | "_alBufferData"
-            | "_alBufferDataStatic"
-            | "_alDeleteBuffers"
-            | "_alDeleteSources"
-            | "_alDistanceModel"
-            | "_alGenBuffers"
-            | "_alGenSources"
-            | "_alGetError"
-            | "_alGetSourcei"
-            | "_alListener3f"
-            | "_alListenerf"
-            | "_alListenerfv"
-            | "_alSource3f"
-            | "_alSourcePause"
-            | "_alSourcePlay"
-            | "_alSourceQueueBuffers"
-            | "_alSourceRewind"
-            | "_alSourceStop"
-            | "_alSourceUnqueueBuffers"
-            | "_alSourcef"
-            | "_alSourcefv"
-            | "_alSourcei"
-            | "_alcCloseDevice"
-            | "_alcCreateContext"
-            | "_alcDestroyContext"
-            | "_alcGetProcAddress"
-            | "_alcMakeContextCurrent"
-            | "_alcOpenDevice"
-            | "_alcProcessContext"
-            | "_alcSuspendContext"
-            | "_CFAbsoluteTimeGetCurrent"
-            | "_CFRunLoopGetMain"
-            | "_CFRunLoopGetCurrent"
-            | "_CFRunLoopTimerCreate"
-            | "_CFRunLoopAddTimer"
-            | "_CFRunLoopRemoveTimer"
-            | "_CFRunLoopTimerSetNextFireDate"
-            | "_CFRunLoopTimerGetNextFireDate"
-            | "_CFRunLoopTimerGetInterval"
-            | "_CFRunLoopTimerInvalidate"
-            | "_CFRunLoopTimerIsValid"
-            | "_class_addMethod"
-            | "_class_getClassMethod"
-            | "_class_getInstanceMethod"
-            | "_class_getInstanceSize"
-            | "_class_getMethodImplementation"
-            | "_class_getName"
-            | "_class_getSuperclass"
-            | "_class_isMetaClass"
-            | "_class_replaceMethod"
-            | "_method_exchangeImplementations"
-            | "_method_getImplementation"
-            | "_method_getName"
-            | "_method_getTypeEncoding"
-            | "_method_setImplementation"
-            | "_object_getClass"
-            | "_object_getClassName"
-            | "_sel_getName"
-            | "_sel_getUid"
-            | "_sel_isEqual"
-            | "_sel_registerName"
-            | "_CFBinaryHeapAddValue"
-            | "_CFBinaryHeapCreate"
-            | "_CFBinaryHeapGetCount"
-            | "_CFBinaryHeapGetMinimum"
-            | "_CFBinaryHeapRemoveAllValues"
-            | "_CFBinaryHeapRemoveMinimum"
-            | "_CFBinaryHeapRemoveMinimumValue"
-            | "_CFRelease"
-            | "_CFRetain"
-            | "_CGAffineTransformIsIdentity"
-            | "_CGBitmapContextCreate"
-            | "_CGBitmapContextCreateImage"
-            | "_CGColorSpaceCreateDeviceGray"
-            | "_CGColorSpaceCreateDeviceRGB"
-            | "_CGColorSpaceRelease"
-            | "_CGContextClearRect"
-            | "_CGContextConcatCTM"
-            | "_CGImageCreateWithImageInRect"
-            | "_CGContextDrawImage"
-            | "_CGContextRelease"
-            | "_CGContextRestoreGState"
-            | "_CGContextRotateCTM"
-            | "_CGContextSaveGState"
-            | "_CGContextScaleCTM"
-            | "_CGContextSetFillColorWithColor"
-            | "_CGContextSetGrayFillColor"
-            | "_CGContextSetGrayStrokeColor"
-            | "_CGContextSetRGBFillColor"
-            | "_CGContextSetTextMatrix"
-            | "_CGContextSetTextPosition"
-            | "_CGContextTranslateCTM"
-            | "_CGDataProviderCopyData"
-            | "_CGImageGetAlphaInfo"
-            | "_CGImageGetColorSpace"
-            | "_CGImageGetDataProvider"
-            | "_CGImageGetHeight"
-            | "_CGImageGetWidth"
-            | "_NSClassFromString"
-            | "_NSGetUncaughtExceptionHandler"
-            | "_NSLog"
-            | "_NSLogv"
-            | "_sqlite3_bind_blob"
-            | "_sqlite3_bind_double"
-            | "_sqlite3_bind_int"
-            | "_sqlite3_bind_int64"
-            | "_sqlite3_bind_null"
-            | "_sqlite3_bind_parameter_count"
-            | "_sqlite3_bind_parameter_index"
-            | "_sqlite3_bind_text"
-            | "_sqlite3_busy_handler"
-            | "_sqlite3_busy_timeout"
-            | "_sqlite3_changes"
-            | "_sqlite3_clear_bindings"
-            | "_sqlite3_close"
-            | "_sqlite3_column_blob"
-            | "_sqlite3_column_bytes"
-            | "_sqlite3_column_count"
-            | "_sqlite3_column_double"
-            | "_sqlite3_column_int"
-            | "_sqlite3_column_int64"
-            | "_sqlite3_column_name"
-            | "_sqlite3_column_text"
-            | "_sqlite3_column_type"
-            | "_sqlite3_commit_hook"
-            | "_sqlite3_create_collation_v2"
-            | "_sqlite3_create_function"
-            | "_sqlite3_create_function_v2"
-            | "_sqlite3_data_count"
-            | "_sqlite3_db_filename"
-            | "_sqlite3_db_readonly"
-            | "_sqlite3_errcode"
-            | "_sqlite3_errmsg"
-            | "_sqlite3_exec"
-            | "_sqlite3_expanded_sql"
-            | "_sqlite3_finalize"
-            | "_sqlite3_free"
-            | "_sqlite3_interrupt"
-            | "_sqlite3_last_insert_rowid"
-            | "_sqlite3_libversion"
-            | "_sqlite3_malloc"
-            | "_sqlite3_malloc64"
-            | "_sqlite3_mprintf"
-            | "_sqlite3_next_stmt"
-            | "_sqlite3_open"
-            | "_sqlite3_open_v2"
-            | "_sqlite3_prepare"
-            | "_sqlite3_prepare_v2"
-            | "_sqlite3_reset"
-            | "_sqlite3_result_blob"
-            | "_sqlite3_result_double"
-            | "_sqlite3_result_int64"
-            | "_sqlite3_result_null"
-            | "_sqlite3_result_text"
-            | "_sqlite3_rollback_hook"
-            | "_sqlite3_sleep"
-            | "_sqlite3_sql"
-            | "_sqlite3_step"
-            | "_sqlite3_threadsafe"
-            | "_sqlite3_total_changes"
-            | "_sqlite3_trace"
-            | "_sqlite3_trace_v2"
-            | "_sqlite3_update_hook"
-            | "_sqlite3_user_data"
-            | "_sqlite3_value_blob"
-            | "_sqlite3_value_bytes"
-            | "_sqlite3_value_double"
-            | "_sqlite3_value_int64"
-            | "_sqlite3_value_text"
-            | "_sqlite3_value_type"
-            | "_dispatch_time"
-            | "_dispatch_after"
-            | "__Block_copy"
-            | "__Block_release"
-            | "_Block_copy"
-            | "_Block_release"
-            | "_swift_getObjCClassMetadata"
-            | "_swift_unownedRetainStrong"
-            | "_swift_unownedRetain"
-            | "_swift_unownedRelease"
-            | "_swift_weakInit"
-            | "_swift_weakAssign"
-            | "_swift_initStaticObject"
-            | "_swift_arrayDestroy"
-            | "_swift_getTypeByMangledNameInContext"
-            | "_swift_getGenericMetadata"
-            | "_swift_getWitnessTable"
-            | "_swift_dynamicCast"
-            | "_NSHomeDirectory"
-            | "_NSSearchPathForDirectoriesInDomains"
-            | "_NSTemporaryDirectory"
-            | "_NSSetUncaughtExceptionHandler"
-            | "_NSSelectorFromString"
-            | "_NSStringFromClass"
-            | "_NSStringFromSelector"
-            | "_SecItemAdd"
-            | "_SecItemCopyMatching"
-            | "_SecItemDelete"
-            | "_SecItemUpdate"
-            | "_UIApplicationMain"
-            | "_UIGraphicsBeginImageContext"
-            | "_UIGraphicsBeginImageContextWithOptions"
-            | "_UIGraphicsEndImageContext"
-            | "_UIGraphicsGetCurrentContext"
-            | "_UIGraphicsGetImageFromCurrentImageContext"
-            | "_UIGraphicsPopContext"
-            | "_UIGraphicsPushContext"
-            | "__Block_object_assign"
-            | "__Block_object_dispose"
-            | "__dyld_get_image_header"
-            | "__dyld_get_image_name"
-            | "__dyld_get_image_vmaddr_slide"
-            | "__dyld_image_count"
-            | "__dyld_register_func_for_add_image"
-            | "__dyld_register_func_for_remove_image"
-            | "__ZdlPv"
-            | "__ZdaPv"
-            | "__ZdlPvm"
-            | "__ZdaPvm"
-            | "__Znam"
-            | "__Znwm"
-            | "__ZNSt3__112__next_primeEm"
-            | "__ZNSt13runtime_errorC1EPKc"
-            | "__ZNSt13runtime_errorC2EPKc"
-            | "__ZNSt13runtime_errorC1ERKS_"
-            | "__ZNSt13runtime_errorC2ERKS_"
-            | "__ZNSt13runtime_errorD1Ev"
-            | "__ZNSt13runtime_errorD2Ev"
-            | "__ZNKSt13runtime_error4whatEv"
-            | "__ZNSt3__112system_errorC1ENS_10error_codeEPKc"
-            | "__ZNSt3__112system_errorC2ENS_10error_codeEPKc"
-            | "__ZNSt3__112system_errorC1ERKS_"
-            | "__ZNSt3__112system_errorC2ERKS_"
-            | "__ZNSt3__112system_errorD1Ev"
-            | "__ZNSt3__112system_errorD2Ev"
-            | "__ZNKSt3__112system_error4whatEv"
-            | "__ZNSt3__116generic_categoryEv"
-            | "__tlv_bootstrap"
-            | "__ZNSt3__119__thread_local_dataEv"
-            | CPP_BASIC_STRING_INIT_CHAR_LEN
-            | CPP_BASIC_STRING_COPY_CTOR
-            | CPP_BASIC_STRING_DTOR
-            | CPP_BASIC_STRING_DTOR_D2
-            | "___dynamic_cast"
-            | CPP_CXA_GUARD_ACQUIRE
-            | CPP_CXA_GUARD_RELEASE
-            | CPP_CXA_GUARD_ABORT
-            | CPP_CXA_ALLOCATE_EXCEPTION
-            | CPP_CXA_THROW
-            | CPP_CXA_BEGIN_CATCH
-            | CPP_CXA_END_CATCH
-            | CPP_CXA_FREE_EXCEPTION
-            | CPP_CXA_RETHROW
-            | CPP_UNWIND_RESUME
-            | "_abort"
-            | "__NSGetExecutablePath"
-            | "_access"
-            | "_opendir"
-            | "_readdir"
-            | "_rewinddir"
-            | "_closedir"
-            | "_mkdir"
-            | "_rmdir"
-            | "_unlink"
-            | "_rename"
-            | "_statvfs"
-            | "_getcwd"
-            | "_realpath$DARWIN_EXTSN"
-            | "_realpath"
-            | "_readlink"
-            | "_removexattr"
-            | "_dup"
-            | CPP_BASIC_STRING_COPY_ASSIGN
-            | "_close"
-            | "_lseek"
-            | "_open"
-            | "_read"
-            | "_write"
-            | CPP_BASIC_STRING_RESERVE
-            | CPP_BASIC_STRING_INIT_CHAR
-            | CPP_BASIC_STRING_ASSIGN_CHAR_LEN
-            | CPP_BASIC_STRING_ASSIGN_CHAR
-            | CPP_BASIC_STRING_INSERT_CHAR_PTR
-            | CPP_BASIC_STRING_ERASE
-            | CPP_BASIC_STRING_REPLACE_RANGE_CHAR_LEN
-            | CPP_BASIC_STRING_APPEND_CHAR_LEN
-            | CPP_BASIC_STRING_APPEND_COUNT_CHAR
-            | CPP_BASIC_STRING_ASSIGN_CHAR_PTR
-            | "___assert_rtn"
-            | "___chkstk_darwin"
-            | "___memcpy_chk"
-            | "___memmove_chk"
-            | "___memset_chk"
-            | "_acos"
-            | "_acosf"
-            | "_asin"
-            | "_asinf"
-            | "_atan"
-            | "_atan2"
-            | "_atan2f"
-            | "_atanf"
-            | "_atoi"
-            | "_bzero"
-            | "_calloc"
-            | "_cbrt"
-            | "_cbrtf"
-            | "_ceil"
-            | "_ceilf"
-            | "_cos"
-            | "_cosf"
-            | "_dispatch_async"
-            | "_dispatch_barrier_async"
-            | "_dispatch_get_current_queue"
-            | "_dispatch_get_global_queue"
-            | "_dispatch_get_main_queue"
-            | "_dispatch_once"
-            | "_dispatch_queue_create"
-            | "_dispatch_release"
-            | "_semaphore_create"
-            | "_semaphore_destroy"
-            | "_semaphore_signal"
-            | "_semaphore_wait"
-            | "_dispatch_semaphore_create"
-            | "_dispatch_semaphore_signal"
-            | "_dispatch_semaphore_wait"
-            | "_dispatch_sync"
-            | "_CC_MD5"
-            | "_CC_SHA1"
-            | "_CC_SHA224"
-            | "_CC_SHA256"
-            | "_CC_SHA384"
-            | "_CC_SHA512"
-            | "_exp"
-            | "_exp2"
-            | "_expf"
-            | "_fabs"
-            | "_fabsf"
-            | "_fclose"
-            | "_feof"
-            | "_ferror"
-            | "_floor"
-            | "_floorf"
-            | "_fmax"
-            | "_fmaxf"
-            | "_fmin"
-            | "_fminf"
-            | "_fmod"
-            | "_fmodf"
-            | "___sincos_stret"
-            | "___sincosf_stret"
-            | "___exp10"
-            | "___exp10f"
-            | "_exp2f"
-            | "_ldexp"
-            | "_ldexpf"
-            | "_logb"
-            | "_modf"
-            | "_modff"
-            | "_scalbn"
-            | "_fopen"
-            | "_fprintf"
-            | "_fread"
-            | "_free"
-            | "_fseek"
-            | "_fstat"
-            | "_ftell"
-            | "_fileno"
-            | "_fwrite"
-            | "_getpagesize"
-            | "_getpid"
-            | "_getpwuid"
-            | "_getpwnam"
-            | "_gl"
-            | "_mmap"
-            | "_munmap"
-            | "_OSAtomicAdd64Barrier"
-            | "_OSAtomicAdd32Barrier"
-            | "_OSAtomicIncrement32Barrier"
-            | "_OSAtomicDecrement32Barrier"
-            | "_OSAtomicCompareAndSwap64Barrier"
-            | "_OSAtomicCompareAndSwap64"
-            | "_OSAtomicCompareAndSwap32Barrier"
-            | "_OSAtomicCompareAndSwap32"
-            | "_hypot"
-            | "_hypotf"
-            | "_llround"
-            | "_crc32"
-            | "_adler32"
-            | "_inflateInit_"
-            | "_inflateInit2_"
-            | "_inflate"
-            | "_inflateReset"
-            | "_inflateEnd"
-            | "_deflateInit_"
-            | "_deflateInit2_"
-            | "_deflate"
-            | "_deflateEnd"
-            | "_uncompress"
-            | "_compress"
-            | "_compress2"
-            | "_zlibVersion"
-            | "_mach_absolute_time"
-            | "_mach_timebase_info"
-            | "_task_threads"
-            | "_thread_info"
-            | "_task_info"
-            | "_llroundf"
-            | "_log"
-            | "_log10"
-            | "_log10f"
-            | "_log2"
-            | "_log2f"
-            | "_logf"
-            | "_lround"
-            | "_lroundf"
-            | "_malloc"
-            | "_malloc_size"
-            | "_realloc"
-            | "_memchr"
-            | "_memcmp"
-            | "_memcpy"
-            | "_memmove"
-            | "_memset"
-            | "_memset_pattern16"
-            | "_memset_pattern4"
-            | "_memset_pattern8"
-            | "_objc_alloc"
-            | "_objc_alloc_init"
-            | "_objc_autorelease"
-            | "_objc_autoreleasePoolPop"
-            | "_objc_autoreleasePoolPush"
-            | "_objc_autoreleaseReturnValue"
-            | "_objc_unsafeClaimAutoreleasedReturnValue"
-            | "_objc_copyStruct"
-            | "_objc_copyWeak"
-            | "_objc_destroyWeak"
-            | "_objc_getClass"
-            | "_objc_getProperty"
-            | "_objc_initWeak"
-            | "_objc_loadWeakRetained"
-            | "_objc_lookUpClass"
-            | "_objc_msgSend"
-            | "_objc_msgSendSuper2"
-            | "_objc_release"
-            | "_objc_retain"
-            | "_objc_retainAutorelease"
-            | "_objc_retainAutoreleaseReturnValue"
-            | "_objc_retainAutoreleasedReturnValue"
-            | "_objc_retainBlock"
-            | "_Block_copy"
-            | "_Block_release"
-            | "_objc_setProperty"
-            | "_objc_setProperty_atomic"
-            | "_objc_setProperty_atomic_copy"
-            | "_objc_setProperty_nonatomic"
-            | "_objc_setProperty_nonatomic_copy"
-            | "_objc_storeStrong"
-            | "_objc_storeWeak"
-            | "_objc_sync_enter"
-            | "_objc_sync_exit"
-            | "_posix_memalign"
-            | "_pow"
-            | "_powf"
-            | "_printf"
-            | "_pthread_mutex_destroy"
-            | "_pthread_mutex_init"
-            | "_pthread_cond_init"
-            | "_pthread_cond_destroy"
-            | "_pthread_cond_signal"
-            | "_pthread_cond_broadcast"
-            | "_pthread_cond_wait"
-            | "_pthread_cond_timedwait_relative_np"
-            | "_pthread_mutex_lock"
-            | "_pthread_mutex_trylock"
-            | "_pthread_mutex_unlock"
-            | "_pthread_mutexattr_destroy"
-            | "_pthread_mutexattr_init"
-            | "_pthread_mutexattr_settype"
-            | "_round"
-            | "_roundf"
-            | "_sin"
-            | "_sinf"
-            | "_sqrt"
-            | "_sqrtf"
-            | "_strchr"
-            | "_strcmp"
-            | "_strlcpy"
-            | "_strrchr"
-            | "_bsearch"
-            | "_qsort"
-            | "___tolower"
-            | "___toupper"
-            | "_stat"
-            | "_lstat"
-            | "_time"
-            | "_gmtime"
-            | "_gmtime_r"
-            | "_localtime"
-            | "_localtime_r"
-            | "_mktime"
-            | "_timegm"
-            | "_difftime"
-            | "_gettimeofday"
-            | "_usleep"
-            | "_nanosleep"
-            | "_OSMemoryBarrier"
-            | "_clock_gettime_nsec_np"
-            | "_clock_getres"
-            | "_setenv"
-            | "_sched_get_priority_min"
-            | "_sched_get_priority_max"
-            | CPP_BASIC_STRING_SUBSTR_COPY_CTOR
-            | CPP_BASIC_STRING_RFIND_CHAR
-            | CPP_BASIC_STRING_FIND_CHAR
-            | CPP_BASIC_STRING_COMPARE_SUBSTR_CHAR_LEN
-            | CPP_BASIC_STRING_COMPARE_CHAR_PTR
-            | CPP_BASIC_STRING_PUSH_BACK
-            | CPP_BASIC_STRING_GROW_BY
-            | CPP_BASIC_STRING_RESIZE_CHAR
-            | "_strcpy"
-            | "___strcpy_chk"
-            | "_stpcpy"
-            | "___stpcpy_chk"
-            | "_strncpy"
-            | "___strncpy_chk"
-            | "_stpncpy"
-            | "___stpncpy_chk"
-            | "_strcat"
-            | "___strcat_chk"
-            | "_strncat"
-            | "___strncat_chk"
-            | CPP_BASIC_STRING_APPEND_CHAR_PTR
-            | "_strncmp"
-            | "_strncasecmp"
-            | "_strdup"
-            | "_strstr"
-            | "_strtol"
-            | "_strtoul"
-            | "_arc4random_buf"
-            | "__ZNSt3__15mutex4lockEv"
-            | "__ZNSt3__15mutex6unlockEv"
-            | "__ZNSt3__16chrono12steady_clock3nowEv"
-            | "__ZNSt3__16chrono12system_clock3nowEv"
-            | "__ZNSt3__118condition_variable10notify_oneEv"
-            | "__ZNSt3__118condition_variable10notify_allEv"
-            | "__ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_5ratioILl1ELl1000000000EEEEEEE"
-            | "_strlen"
-            | "_vfprintf"
-            | "_fflush"
-            | "_vsnprintf"
-            | "___vsnprintf_chk"
-            | "_snprintf"
-            | "___snprintf_chk"
-            | "_vsprintf"
-            | "___vsprintf_chk"
-            | "_sprintf"
-            | "___sprintf_chk"
-            | "_strtod"
-            | "_strtof"
-            | "_frexp"
-            | "_frexpf"
-            | "_pthread_self"
-            | "_pthread_main_np"
-            | "_pthread_create"
-            | "_pthread_get_stackaddr_np"
-            | "_pthread_get_stacksize_np"
-            | "_pthread_setcancelstate"
-            | "_mach_thread_self"
-            | "_mach_port_deallocate"
-            | "_thread_suspend"
-            | "_thread_resume"
-            | "_thread_get_state"
-            | "_getenv"
-            | "_clock"
-            | "_signal"
-            | "_pthread_join"
-            | "_pthread_detach"
-            | "_pthread_exit"
-            | "_pthread_attr_init"
-            | "_pthread_attr_destroy"
-            | "_pthread_attr_setschedpolicy"
-            | "_pthread_attr_setschedparam"
-            | "_pthread_attr_setdetachstate"
-            | "_pthread_attr_setstacksize"
-            | "_pthread_attr_setinheritsched"
-            | "_pthread_attr_setscope"
-            | "_pthread_attr_set_qos_class_np"
-            | "_pthread_getschedparam"
-            | "_pthread_setschedparam"
-            | "_pthread_getname_np"
-            | "_pthread_setname_np"
-            | "_sched_yield"
-            | "___error"
-            | "_pthread_key_create"
-            | "_pthread_key_delete"
-            | "_pthread_getspecific"
-            | "_pthread_setspecific"
-            | "_sysconf"
-            | "_sysctl"
-            | "_sysctlbyname"
-            | "_tan"
-            | "_tanf"
-            | "_trunc"
-            | "_truncf"
-    )
+    for name in ["_AudioUnavailable", "_glMissing", "_sqlite3_unknown"] {
+        assert!(!is_known_arm64_hle_symbol(name));
+    }
 }
 
 #[cfg(unix)]
@@ -22654,6 +22895,9 @@ mod tests {
             writable: false,
             is_urandom: false,
             eof: false,
+            path: String::new(),
+            append: false,
+            dirty: false,
         };
         assert_eq!(file.read_into(&mut mem, ptr, 3).unwrap(), 3);
         assert!(!file.eof);
@@ -22977,10 +23221,33 @@ mod tests {
                 "guest test did not exercise {symbol} through the HLE path"
             );
         }
-        assert!(
-            trace.contains("dispatch_semaphore_wait draining queued block="),
-            "indefinite wait should have drained the queued async block"
-        );
+        let block = session
+            .trace
+            .iter()
+            .find_map(|line| line.strip_prefix("dispatch_semaphore_wait draining queued block="))
+            .expect("indefinite wait should have drained the queued async block");
+        let invocation = format!("block invoked block={block} ");
+        assert!(session
+            .trace
+            .iter()
+            .any(|line| { line.starts_with(&invocation) && line.ends_with("deferred=true") }));
+        assert!(!session.in_deferred_work);
+
+        // Fail before entering guest code and check restoration both on the
+        // main loop and when a callback is already running.
+        let block = session.alloc_heap(32, 8).unwrap();
+        write_u64(&mut session.mem, block + 16, session.entry_point).unwrap();
+        let failure = "deferred callback failed".to_string();
+        session.native_failure.set(failure.clone()).unwrap();
+        for previous in [false, true] {
+            session.in_deferred_work = previous;
+            session.pending_blocks.push_back(block);
+            assert_eq!(session.run_pending_blocks().unwrap_err(), failure);
+            assert_eq!(session.in_deferred_work, previous);
+            session.pending_block_calls.push_back((block, vec![1]));
+            assert_eq!(session.run_pending_blocks().unwrap_err(), failure);
+            assert_eq!(session.in_deferred_work, previous);
+        }
     }
 
     /// `abort()` must stop the guest with the actual call site rather than
@@ -22999,7 +23266,7 @@ mod tests {
             .run_main()
             .expect_err("guest abort() must halt execution");
         assert!(
-            error.contains("called abort()"),
+            error.contains("called abort() at pc 0x") && error.contains("(lr "),
             "unexpected abort error: {error}"
         );
     }
@@ -26042,6 +26309,31 @@ mod game_tests {
             "_CC_SHA512",
         ] {
             assert!(is_known_arm64_hle_symbol(sym), "{sym} must be registered");
+        }
+    }
+
+    #[test]
+    fn ct_font_w6_bold_request() {
+        for bold_name in [
+            "HiraKakuProN-W6",
+            "HiraginoSans-W7",
+            "HelveticaNeue-Bold",
+            "PingFangSC-Semibold",
+            "Arial-Heavy",
+        ] {
+            let (_, style) = Arm64Session::font_request_for_name(bold_name);
+            assert!(
+                style.weight >= crate::host_fonts::FontStyle::BOLD.weight,
+                "{bold_name} should resolve with bold weight, got {style:?}"
+            );
+        }
+        for regular_name in ["HiraKakuProN-W3", "Helvetica", "ArialMT"] {
+            let (_, style) = Arm64Session::font_request_for_name(regular_name);
+            assert_eq!(
+                style.weight,
+                crate::host_fonts::FontStyle::REGULAR.weight,
+                "{regular_name} should resolve with regular weight, got {style:?}"
+            );
         }
     }
 }

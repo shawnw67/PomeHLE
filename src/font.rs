@@ -212,6 +212,33 @@ impl Font {
         self.font.v_metrics(self.scale(font_size))
     }
 
+    /// Rasterise one glyph by numeric glyph ID with its pen baseline origin at
+    /// `(0, 0)`. Returns `(left, bottom_above_baseline, width, height, pixels)`
+    /// where `pixels` holds coverage values row-major starting from the top
+    /// row of the glyph, and `bottom_above_baseline` is the y-up offset of the
+    /// bitmap's bottom edge relative to the baseline.
+    pub fn raster_glyph_bitmap(
+        &self,
+        font_size: f32,
+        glyph_id: u16,
+    ) -> Option<(i32, i32, usize, usize, Vec<f32>)> {
+        let g = self
+            .glyph(GlyphId(glyph_id))
+            .scaled(self.scale(font_size))
+            .positioned(Point { x: 0.0, y: 0.0 });
+        let bb = g.pixel_bounding_box()?;
+        let width = bb.width() as usize;
+        let height = bb.height() as usize;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let mut pixels = vec![0.0f32; width * height];
+        self.rasterize(&g, |x, y, coverage| {
+            pixels[y as usize * width + x as usize] = coverage;
+        });
+        Some((bb.min.x, -bb.max.y, width, height, pixels))
+    }
+
     /// Build a font from a font file the *host* matched for us (see
     /// [crate::host_fonts]). `bytes` must be `'static` (they are leaked once
     /// per file), `index` selects the face inside a `.ttc`/`.otc`
@@ -1591,4 +1618,33 @@ mod utf16_glyph_tests {
         );
         assert!(map_utf16_glyphs(&mut [], |_| unreachable!()));
     }
+}
+#[test]
+fn raster_glyph_bitmap_baseline_and_orientation() {
+    let tags = vec!["en".to_string()];
+    let Some((font, _)) = crate::host_fonts::primary_font(
+        crate::host_fonts::GenericFamily::Sans,
+        crate::host_fonts::FontStyle::REGULAR,
+        &tags,
+    ) else {
+        return;
+    };
+    let size = 36.0;
+    let gid = font.glyph_id_for_unicode('T').0;
+    let (left, bottom_above, w, h, pixels) = font.raster_glyph_bitmap(size, gid).expect("raster");
+    assert!(w > 0 && h > 0);
+    assert!(pixels.iter().any(|&c| c > 0.5));
+    // Top row of 'T' (crossbar) is denser than rows through the stem, proving
+    // row 0 is the top of the glyph.
+    let top_mass: f32 = pixels[..w].iter().sum();
+    let mid_mass: f32 = pixels[(h / 2) * w..(h / 2 + 1) * w].iter().sum();
+    assert!(
+        top_mass > mid_mass * 1.5,
+        "top {top_mass} vs mid {mid_mass}"
+    );
+    // MHP2G-style placement: pos = target - rect.origin, draw at pos + bitmap offset.
+    let target = (120.0, 240.0);
+    let pos = (target.0 - left as f64, target.1 - bottom_above as f64);
+    let placed = (pos.0 + left as f64, pos.1 + bottom_above as f64);
+    assert!((placed.0 - target.0).abs() < 1e-9 && (placed.1 - target.1).abs() < 1e-9);
 }

@@ -102,16 +102,6 @@ def main():
                                            ('uf', maps[0], maps[1])]}
     (output/'unique-declarations.json').write_text(
         json.dumps(unique, ensure_ascii=False, indent=2)+'\n')
-    lines = ['# Three-way inventory (generated)', '',
-             'This is a coverage queue, not a correctness verdict. Export candidates may',
-             'be relocated, stubbed, unregistered, or cfg-disabled. Inspect call chains.', '',
-             f'UF `{uf}`; Hyper `{hyper}`; base `{base}`.', '',
-             '| Path | Origin/difference | Hyper-only declaration candidates | Review |',
-             '| -- | -- | -- | -- |']
-    for row in rows:
-        symbols = ', '.join(row['candidate_hyper_exports']) or '—'
-        lines.append(f"| `{row['path']}` | {row['category']} | {symbols} | pending |")
-    (output/'INVENTORY.md').write_text('\n'.join(lines)+'\n')
     # Keep complete non-merge history for provenance, not just recent subjects.
     for name, ref in [('uf', uf), ('hyper', hyper)]:
         (output/f'{name}-history.txt').write_bytes(git(

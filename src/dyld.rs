@@ -45,6 +45,165 @@ mod symbol_visibility_tests {
         }
     }
 
+    /// Run this test alone, in a fresh release test process for each cold sample.
+    /// Workloads preserve repeated imports. File parsing and query construction are untimed.
+    #[test]
+    #[ignore = "host export lookup timing; set POMEHLE_ARM32_SAMPLE to include real imports"]
+    fn bench_host_exports() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Function,
+            Constant,
+            Class,
+            Relocation,
+        }
+        use Kind::*;
+        fn probe(queries: &[(Kind, String)]) -> usize {
+            let mut hits = 0;
+            for (kind, name) in queries {
+                let name = black_box(name.as_str());
+                let found = match kind {
+                    Class => black_box(host_class(name)).is_some(),
+                    Function => black_box(host_function(name)).is_some(),
+                    Constant => black_box(host_constant(name)).is_some(),
+                    Relocation => {
+                        black_box(host_function(name)).is_some()
+                            || black_box(host_constant(name)).is_some()
+                    }
+                };
+                hits += usize::from(found);
+            }
+            hits
+        }
+
+        let mut sets = Vec::new();
+        if let Some(path) = std::env::var_os("POMEHLE_ARM32_SAMPLE") {
+            let data = std::fs::read(path).unwrap();
+            let image = MachO::load_from_bytes(&data, &mut Mem::new(), "sample".into(), 0).unwrap();
+            let mut imports = Vec::new();
+            for (_, name) in image.external_relocations {
+                if let Some(class) = name
+                    .strip_prefix("_OBJC_CLASS_$_")
+                    .or_else(|| name.strip_prefix("_OBJC_METACLASS_$_"))
+                {
+                    imports.push((Class, class.to_owned()));
+                } else if name != "___CFConstantStringClassReference" {
+                    imports.push((Relocation, name));
+                }
+            }
+            for section in image.sections {
+                let kind = match section.type_ {
+                    SectionType::SymbolStubs => Function,
+                    SectionType::NonLazySymbolPointers => Relocation,
+                    _ => continue,
+                };
+                if let Some(info) = section.dyld_indirect_symbol_info {
+                    imports.extend(
+                        info.indirect_undef_symbols
+                            .into_iter()
+                            .flatten()
+                            .map(|s| (kind, s)),
+                    );
+                }
+            }
+            assert!(!imports.is_empty());
+            sets.push(("imports", imports));
+        }
+        let mut catalog = Vec::new();
+        for d in DYLIB_LIST {
+            catalog.extend(
+                d.function_exports
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .map(|(s, _)| (Function, (*s).to_owned())),
+            );
+            catalog.extend(
+                d.constant_exports
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .map(|(s, _)| (Constant, (*s).to_owned())),
+            );
+            catalog.extend(
+                d.class_exports
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .map(|(s, _)| (Class, (*s).to_owned())),
+            );
+        }
+        sets.push(("catalog", catalog));
+        sets.push((
+            "missing",
+            (0..256)
+                .map(|i| (Relocation, format!("_missing_host_export_{i}")))
+                .collect(),
+        ));
+
+        for (index, (case, queries)) in sets.iter().enumerate() {
+            let start = Instant::now();
+            let hits = probe(queries);
+            let first = start.elapsed().as_nanos();
+            match *case {
+                "catalog" => assert_eq!(hits, queries.len()),
+                "missing" => assert_eq!(hits, 0),
+                _ => {}
+            }
+            let mut timings = [0u128; 5];
+            const REPS: usize = 8;
+            for timing in &mut timings {
+                let start = Instant::now();
+                for _ in 0..REPS {
+                    assert_eq!(probe(queries), hits);
+                }
+                *timing = start.elapsed().as_nanos();
+            }
+            timings.sort_unstable();
+            println!("HOST_EXPORTS case={case} requests={} hits={hits} cold_process={} first_batch_ns={first} reps={REPS} median_ns_per_request={:.2} sorted_batch_ns={timings:?}",
+                queries.len(), index==0, timings[2] as f64 / (REPS*queries.len()) as f64);
+        }
+    }
+
+    #[test]
+    fn host_exports_preserve_namespace_and_order() {
+        for lib in DYLIB_LIST {
+            for &(name, _) in lib.function_exports.iter().copied().flatten() {
+                assert_eq!(host_function(name).unwrap().0, name);
+            }
+            for &(name, _) in lib.constant_exports.iter().copied().flatten() {
+                assert_eq!(host_constant(name).unwrap().0, name);
+            }
+            for &(name, _) in lib.class_exports.iter().copied().flatten() {
+                assert_eq!(host_class(name).unwrap().0, name);
+            }
+        }
+        // Duplicate names in and across tables and libraries use the first entry.
+        let duplicate = index_exports(|_| &[&[("x", 1), ("x", 2)], &[("x", 3)]]);
+        assert_eq!(duplicate["x"], (0, 0, 0));
+        assert!(host_function("_pthread_getspecific").is_some());
+        assert!(host_class("_pthread_getspecific").is_none());
+        assert!(host_constant("_pthread_getspecific").is_none());
+        assert!(host_function("_pthread_getspecific\0").is_none());
+    }
+
+    #[test]
+    fn guest_export_overrides_cached_host_trampoline() {
+        let mut dyld = Dyld::new();
+        let mut mem = Mem::new();
+        let symbol = "_pthread_getspecific";
+        let first = dyld.create_proc_address_no_inval(&mut mem, symbol).unwrap();
+        let second = dyld.create_proc_address_no_inval(&mut mem, symbol).unwrap();
+        assert_eq!(first.addr_with_thumb_bit(), second.addr_with_thumb_bit());
+        assert_eq!(dyld.linked_host_functions.len(), 1);
+        dyld.add_guest_export(symbol, 0x2221);
+        let target = dyld.create_proc_address_no_inval(&mut mem, symbol).unwrap();
+        assert_eq!(target.addr_with_thumb_bit(), 0x2221);
+    }
+
     #[test]
     fn private_names_cannot_capture_nonlazy_or_external_relocations() {
         let mut memory = Mem::new();
@@ -366,35 +525,44 @@ pub enum HostConstant {
 /// See also [FunctionExports], [ClassExports].
 pub type ConstantExports = &'static [(&'static str, HostConstant)];
 
-/// Search the list of [HostDylib]s for a class/constant/function by its symbol.
-///
-/// Example usage: `search_host_dylibs(|dylib| dylib.function_exports, "_foo")`
-pub fn search_host_dylibs<T, F>(get_exports: F, symbol: &str) -> Option<&'static (&'static str, T)>
-where
-    F: Fn(&HostDylib) -> &'static [&'static [(&'static str, T)]],
-{
-    // TODO: In general, we should rarely if ever need to search the full set
-    //       of dylibs for a symbol. Now that we know which symbols belong to
-    //       which libraries, we should at least only search libraries that are
-    //       referenced by the app and currently "loaded". We probably should
-    //       also implement the Mach-O two-level symbol namespacing eventually.
-    DYLIB_LIST
+// The export tables are immutable. Keep only their positions in the shared
+// index: ClassTemplate and HostFunction include trait objects without Sync.
+// Scope each index to one namespace and preserve the original first match.
+type ExportIndex = HashMap<&'static str, (usize, usize, usize)>;
+
+fn index_exports<T: 'static>(
+    tables: impl Fn(&HostDylib) -> &'static [&'static [(&'static str, T)]],
+) -> ExportIndex {
+    let count = DYLIB_LIST
         .iter()
-        .copied()
-        .map(get_exports)
-        .find_map(|lists| search_lists(lists, symbol))
+        .flat_map(|lib| tables(lib))
+        .map(|t| t.len())
+        .sum();
+    let mut index = ExportIndex::with_capacity(count);
+    for (lib, dylib) in DYLIB_LIST.iter().enumerate() {
+        for (table, entries) in tables(dylib).iter().enumerate() {
+            for (item, &(name, _)) in entries.iter().enumerate() {
+                index.entry(name).or_insert((lib, table, item));
+            }
+        }
+    }
+    index
 }
 
-/// Helper for working with [ClassExports]/[ConstantExports]/[FunctionExports].
-fn search_lists<T>(
-    lists: &'static [&'static [(&'static str, T)]],
-    symbol: &str,
-) -> Option<&'static (&'static str, T)> {
-    lists
-        .iter()
-        .flat_map(|&n| n)
-        .find(|&(sym, _)| *sym == symbol)
+macro_rules! host_lookup {
+    ($name:ident, $field:ident, $ty:ty) => {
+        pub(crate) fn $name(symbol: &str) -> Option<&'static (&'static str, $ty)> {
+            static INDEX: std::sync::LazyLock<ExportIndex> =
+                std::sync::LazyLock::new(|| index_exports(|lib| lib.$field));
+            let &(lib, table, item) = INDEX.get(symbol)?;
+            Some(&DYLIB_LIST[lib].$field[table][item])
+        }
+    };
 }
+
+host_lookup!(host_function, function_exports, HostFunction);
+host_lookup!(host_constant, constant_exports, HostConstant);
+host_lookup!(host_class, class_exports, crate::objc::ClassTemplate);
 
 fn encode_a32_svc(imm: u32) -> u32 {
     assert!(imm & 0xff000000 == 0);
@@ -616,7 +784,7 @@ impl Dyld {
                 ","
             };
             let symbol = symbol.as_ref().unwrap();
-            if let Some(&(_, _)) = search_host_dylibs(|dylib| dylib.function_exports, symbol) {
+            if host_function(symbol).is_some() {
                 writeln!(
                     file,
                     "        {{ \"symbol\": \"{symbol}\", \"linked_to\": \"host\"}}{comma}"
@@ -776,24 +944,15 @@ impl Dyld {
             {
                 // Often used for C++ RTTI
                 Ptr::from_bits(external_addr)
-            } else if let Some((symbol, _)) =
-                search_host_dylibs(|dylib| dylib.function_exports, name)
-            {
-                // We want the same symbol name to always point to the same
-                // function.
-                let trampoline_ptr = self
-                    .create_proc_address_no_inval(mem, symbol)
-                    .unwrap()
-                    .to_ptr();
+            } else if let Ok(address) = self.host_trampoline(mem, name) {
+                let trampoline_ptr = address.to_ptr();
                 log_dbg!(
                     "Linked external relocation to host function {} at {:?}",
-                    symbol,
+                    name,
                     trampoline_ptr
                 );
                 trampoline_ptr
-            } else if let Some((_, template)) =
-                search_host_dylibs(|dylib| dylib.constant_exports, name)
-            {
+            } else if let Some((_, template)) = host_constant(name) {
                 // Constants may also be embedded directly in __const (e.g.
                 // global block isa pointers), outside __nl_symbol_ptr.
                 self.constants_to_link_later
@@ -856,15 +1015,8 @@ impl Dyld {
                 }
             }
 
-            if let Some((symbol, _)) = search_host_dylibs(|dylib| dylib.function_exports, symbol) {
-                // We want the same symbol name to always point to the same
-                // function. It could point to a specific stub entry, but it's
-                // easier to just create a new function and point all the stub
-                // entries to it.
-                let trampoline_ptr = self
-                    .create_proc_address_no_inval(mem, symbol)
-                    .unwrap()
-                    .to_ptr();
+            if let Ok(address) = self.host_trampoline(mem, symbol) {
+                let trampoline_ptr = address.to_ptr();
                 mem.write(ptr_ptr, trampoline_ptr);
                 log_dbg!(
                     "Linked non-lazy host function {} at {:?}",
@@ -874,8 +1026,7 @@ impl Dyld {
                 log_dbg!("{:?}", self.non_lazy_host_functions);
                 continue;
             }
-            if let Some((_, template)) = search_host_dylibs(|dylib| dylib.constant_exports, symbol)
-            {
+            if let Some((_, template)) = host_constant(symbol) {
                 // Delay linking of constant until we have a `&mut Environment`,
                 // that makes it much easier to build NSString objects etc.
                 if !self
@@ -1063,7 +1214,7 @@ impl Dyld {
             return None;
         }
 
-        if let Some(&(symbol, f)) = search_host_dylibs(|dylib| dylib.function_exports, symbol) {
+        if let Some(&(symbol, f)) = host_function(symbol) {
             // Allocate an SVC ID for this host function
             let idx: u32 = self.linked_host_functions.len().try_into().unwrap();
             let mut svc = idx + Self::SVC_LINKED_FUNCTIONS_BASE;
@@ -1123,8 +1274,7 @@ impl Dyld {
 
     /// Creates a guest function that will call a host function with the name
     /// `symbol`. This can be used to implement "get proc address" functions.
-    /// Note that no attempt is made to deduplicate or deallocate these, so
-    /// excessive use would create a memory leak.
+    /// Each linked host function has one cached trampoline for this guest.
     ///
     /// The name must be the mangled symbol name. Returns [Err] if there's no
     /// such function.
@@ -1151,10 +1301,14 @@ impl Dyld {
         if let Some(&address) = self.guest_cxxabi_exports.get(symbol) {
             return Ok(GuestFunction::from_addr_with_thumb_bit(address));
         }
-        let &(symbol, f) = search_host_dylibs(|dylib| dylib.function_exports, symbol).ok_or(())?;
+        self.host_trampoline(mem, symbol)
+    }
+
+    fn host_trampoline(&mut self, mem: &mut Mem, symbol: &str) -> Result<GuestFunction, ()> {
         if let Some(&cached_fn) = self.non_lazy_host_functions.get(symbol) {
             return Ok(cached_fn);
         }
+        let &(symbol, f) = host_function(symbol).ok_or(())?;
         let function_ptr = self.create_guest_function(mem, symbol, f);
         self.non_lazy_host_functions.insert(symbol, function_ptr);
         Ok(function_ptr)

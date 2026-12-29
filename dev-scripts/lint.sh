@@ -1,5 +1,9 @@
 #!/bin/sh
 
+python3 -B dev-scripts/test_repo_checks.py || exit 1
+python3 -B dev-scripts/test_repo_knowledge.py || exit 1
+python3 dev-scripts/repo_checks.py || exit 1
+
 echo 'Checking for long comment lines…'
 # Single-line comments are easy to find and they are the norm in this project,
 # so only those are checked for.

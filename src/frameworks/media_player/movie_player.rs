@@ -71,6 +71,12 @@ pub struct State {
     /// delay such notifications until the app next returns to the run loop,
     /// which seems to be late enough.
     pending_notifications: VecDeque<(&'static str, id, Instant)>,
+    /// `MPMovieFinishReason` for pending `PlaybackDidFinish` notifications,
+    /// keyed by the `MPMoviePlayerController` instance. iOS delivers the reason
+    /// in the notification's `userInfo` (`MPMovieFinishReasonPlaybackEnded = 0`,
+    /// `PlaybackError = 1`, `UserExited = 2`); apps such as BioShock read it and
+    /// refuse to advance their movie state machine when it is missing.
+    pending_finish_reasons: HashMap<id, NSInteger>,
     /// The `MPMoviePlayerController` of each `MPMoviePlayerViewController`
     /// (which uses `UIViewController`'s host object).
     view_controller_players: HashMap<id, id>,
@@ -439,6 +445,15 @@ pub const CLASSES: ClassExports = objc_classes! {
         .as_secs_f64()
 }
 
+- (NSTimeInterval)duration {
+    State::get(env)
+        .playback
+        .as_ref()
+        .filter(|playback| playback.player == this)
+        .map(|playback| playback.decoder.duration().as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 - (MPMoviePlaybackState)playbackState {
     if State::get(env).active_player == Some(this) { 1 } else { MPMoviePlaybackStateStopped }
 }
@@ -494,7 +509,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             // again below, without leaking the extra retain.
             if State::get(env).playback.as_ref().is_some_and(|p| p.player == this) {
                 let playback = State::get(env).playback.take().unwrap();
-                finish_playback(env, playback, /* notify: */ false);
+                finish_playback(env, playback, /* notify: */ false, /* reason: */ 0);
             }
             env.framework_state.media_player.movie_player.active_player = None;
             release(env, this);
@@ -506,6 +521,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Movie player is retained by the runtime until it is stopped
     retain(env, this);
     env.framework_state.media_player.movie_player.active_player = Some(this);
+
+    // A queued PlaybackDidFinish belongs to the previous playback session.
+    // Cancel it before starting a new session on this player so the app never
+    // receives a stale UserExited/finish callback while the new movie is playing.
+    State::get(env).pending_notifications.retain(|(name, object, _)| {
+        !(*name == MPMoviePlayerPlaybackDidFinishNotification && *object == this)
+    });
+    State::get(env).pending_finish_reasons.remove(&this);
 
     if start_playback(env, this) {
         return;
@@ -523,6 +546,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
     State::get(env).pending_notifications.push_back(notif);
+    State::get(env).pending_finish_reasons.insert(this, 0);
 }
 
 - (())pause {
@@ -536,7 +560,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         .has_started = true;
     if State::get(env).playback.as_ref().is_some_and(|p| p.player == this) {
         let playback = State::get(env).playback.take().unwrap();
-        finish_playback(env, playback, /* notify: */ true);
+        finish_playback(env, playback, /* notify: */ true, /* reason: */ 2);
     }
     // Some applications (like NOVA2) may send 2 `stop` messages for each
     // 1 `play` message for the player. In that case, we want to release
@@ -556,7 +580,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())touchesEnded:(id)_touches withEvent:(id)_event {
     log!("Movie skipped by tapping");
     if let Some(playback) = State::get(env).playback.take() {
-        finish_playback(env, playback, /* notify: */ true);
+        finish_playback(env, playback, /* notify: */ true, /* reason: */ 2);
     }
 }
 
@@ -927,14 +951,14 @@ fn update_playback(env: &mut Environment) {
                 Err(error) => log!("Couldn't rewind movie: {error}"),
             }
         }
-        finish_playback(env, playback, /* notify: */ true);
+        finish_playback(env, playback, /* notify: */ true, /* reason: */ 0);
     } else {
         State::get(env).playback = Some(playback);
     }
 }
 
 /// Stop showing and playing the movie, and tell the app if `notify` is set.
-fn finish_playback(env: &mut Environment, playback: Playback, notify: bool) {
+fn finish_playback(env: &mut Environment, playback: Playback, notify: bool, reason: NSInteger) {
     log!("Movie playback finished");
     let view = if playback.embedded {
         playback.video_view
@@ -971,6 +995,13 @@ fn finish_playback(env: &mut Environment, playback: Playback, notify: bool) {
                 playback.player,
                 Instant::now(),
             ));
+            State::get(env)
+                .pending_finish_reasons
+                .insert(playback.player, reason);
+        } else {
+            State::get(env)
+                .pending_finish_reasons
+                .remove(&playback.player);
         }
     }
 }
@@ -995,8 +1026,20 @@ pub(super) fn handle_players(env: &mut Environment) {
     for (name_str, object) in notifs_to_run {
         let name = ns_string::get_static_str(env, name_str);
         let center: id = msg_class![env; NSNotificationCenter defaultCenter];
-        // TODO: should there be some user info attached?
-        let _: () = msg![env; center postNotificationName:name object:object];
+        if name_str == MPMoviePlayerPlaybackDidFinishNotification {
+            let reason: NSInteger = State::get(env)
+                .pending_finish_reasons
+                .remove(&object)
+                .unwrap_or(0);
+            let key =
+                ns_string::get_static_str(env, MPMoviePlayerPlaybackDidFinishReasonUserInfoKey);
+            let value: id = msg_class![env; NSNumber numberWithInt:(reason as i32)];
+            let user_info: id = msg_class![env; NSDictionary dictionaryWithObject:value forKey:key];
+            let _: () =
+                msg![env; center postNotificationName:name object:object userInfo:user_info];
+        } else {
+            let _: () = msg![env; center postNotificationName:name object:object userInfo:nil];
+        }
 
         // `MPMoviePlayerViewController` automatically starts playing its
         // `moviePlayer` when ready if `shouldAutoplay` is still enabled, even

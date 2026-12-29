@@ -14,7 +14,6 @@ use crate::objc::{
     todo_objc_setter, ClassExports, NSZonePtr,
 };
 
-#[derive(Default)]
 struct UIImageViewHostObject {
     superclass: super::UIViewHostObject,
     /// `UIImage*`
@@ -27,6 +26,22 @@ struct UIImageViewHostObject {
     animating: bool,
 }
 impl_HostObject_with_superclass!(UIImageViewHostObject);
+impl Default for UIImageViewHostObject {
+    fn default() -> Self {
+        UIImageViewHostObject {
+            // On iOS, UIImageView defaults to userInteractionEnabled = NO so
+            // decorative image views don't intercept touches meant for views
+            // underneath.
+            superclass: super::UIViewHostObject::with_user_interaction_enabled(false),
+            image: nil,
+            highlighted_image: nil,
+            highlighted: false,
+            animation_duration: 0.0,
+            animation_repeat_count: 0,
+            animating: false,
+        }
+    }
+}
 
 fn update_image_contents(env: &mut crate::Environment, this: id) {
     let host = env.objc.borrow::<UIImageViewHostObject>(this);
@@ -176,3 +191,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+#[cfg(test)]
+#[test]
+fn ui_image_view_defaults_to_non_interactive() {
+    let image_view = UIImageViewHostObject::default();
+    assert!(!image_view.superclass.user_interaction_enabled);
+}

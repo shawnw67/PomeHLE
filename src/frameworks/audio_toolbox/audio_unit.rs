@@ -1345,17 +1345,16 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
         && stream_format.format_flags & kAudioFormatFlagIsBigEndian == 0;
     let planar_stereo = planar_stereo_float || planar_stereo_int;
     // Some apps (FIFA 14's EAAudioCore) hand a stereo 16-bit stream to a
-    // format converter without setting kAudioFormatFlagIsNonInterleaved, but
-    // with a frame size of one 16-bit sample rather than one interleaved
-    // stereo frame. An interleaved stereo frame would need 4 bytes, so the
-    // stream is unambiguous: two non-interleaved 16-bit planes. Their render
-    // callback confirms it, filling one mono 16-bit buffer per channel.
-    let planar_int16 = !planar_stereo
-        && stream_format.format_id == kAudioFormatLinearPCM
-        && stream_format.bits_per_channel == 16
-        && stream_format.channels_per_frame == 2
-        && stream_format.bytes_per_frame == 2
-        && stream_format.format_flags & kAudioFormatFlagIsFloat == 0;
+    // format converter on the input scope without setting
+    // kAudioFormatFlagIsNonInterleaved, but with a frame size of one 16-bit
+    // sample rather than one interleaved stereo frame. Restrict this to units
+    // with an explicit input stream format: apps that only configure the
+    // output scope (Resident Evil 4 and Mercenaries VS's CT_SndAdapter30)
+    // still write interleaved 4-byte stereo frames into mBuffers[0] and copy
+    // them into mBuffers[1], so shrinking each buffer to 2 bytes/frame causes
+    // a heap buffer overflow in the render callback.
+    let planar_int16 =
+        !planar_stereo && is_planar_int16_format(input_stream_format, &stream_format);
     let planar_stereo = planar_stereo || planar_int16;
     let sample_rate = if planar_stereo_float {
         stream_format.sample_rate
@@ -1880,6 +1879,51 @@ fn interleave_int32_stereo(left: &[u8], right: &[u8]) -> Vec<u8> {
         output.extend_from_slice(&(r as i16).to_le_bytes());
     }
     output
+}
+
+fn is_planar_int16_format(
+    input_stream_format: Option<AudioStreamBasicDescription>,
+    stream_format: &AudioStreamBasicDescription,
+) -> bool {
+    input_stream_format.is_some()
+        && stream_format.format_id == kAudioFormatLinearPCM
+        && stream_format.bits_per_channel == 16
+        && stream_format.channels_per_frame == 2
+        && stream_format.bytes_per_frame == 2
+        && stream_format.format_flags & kAudioFormatFlagIsFloat == 0
+}
+
+#[cfg(test)]
+#[test]
+fn planar_int16_requires_input_stream_format() {
+    let fifa14_input = AudioStreamBasicDescription {
+        sample_rate: 44100.0,
+        format_id: kAudioFormatLinearPCM,
+        format_flags: kAudioFormatFlagIsSignedInteger,
+        bytes_per_packet: 2,
+        frames_per_packet: 1,
+        bytes_per_frame: 2,
+        channels_per_frame: 2,
+        bits_per_channel: 16,
+        _reserved: 0,
+    };
+    assert!(is_planar_int16_format(Some(fifa14_input), &fifa14_input));
+
+    // Resident Evil 4 / Mercenaries VS only configure kAudioUnitScope_Output
+    // (input_stream_format is None) and write interleaved 4-byte stereo frames
+    // into mBuffers[0] before copying into mBuffers[1].
+    let capcom_output_only = AudioStreamBasicDescription {
+        sample_rate: 44100.0,
+        format_id: kAudioFormatLinearPCM,
+        format_flags: 0x0c2c,
+        bytes_per_packet: 2,
+        frames_per_packet: 1,
+        bytes_per_frame: 2,
+        channels_per_frame: 2,
+        bits_per_channel: 16,
+        _reserved: 0,
+    };
+    assert!(!is_planar_int16_format(None, &capcom_output_only));
 }
 
 #[cfg(test)]

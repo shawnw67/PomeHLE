@@ -195,8 +195,8 @@ fn ExtAudioFileGetProperty(
         let guest_audio_file = State::get(&mut env.framework_state).extended_audio_files
             [&in_ext_audio_file]
             .guest_audio_file;
-        let audio_file = &env.framework_state.audio_toolbox.audio_file.audio_files
-            [&guest_audio_file];
+        let audio_file =
+            &env.framework_state.audio_toolbox.audio_file.audio_files[&guest_audio_file];
         let frames = if format.format_id == kAudioFormatAppleIMA4 {
             if format.channels_per_frame == 0 {
                 return kExtAudioFileError_InvalidDataFormat;
@@ -347,7 +347,11 @@ fn ExtAudioFileSetProperty(
         && client_audio_desc.bytes_per_frame == audio_desc.channels_per_frame * 2
         && client_audio_desc.sample_rate == audio_desc.sample_rate
     {
-        match other_host_object.as_real().map(|f| f.decode_aac_to_pcm()).unwrap_or(Err(())) {
+        match other_host_object
+            .as_real()
+            .map(|f| f.decode_aac_to_pcm())
+            .unwrap_or(Err(()))
+        {
             Ok(pcm) => pcm,
             Err(()) => return kExtAudioFileError_InvalidDataFormat,
         }
@@ -460,7 +464,9 @@ fn ExtAudioFileRead(
     }
     env.mem.write(
         io_number_frames,
-        number_of_bytes_read.checked_div(bytes_per_frame).unwrap_or(0),
+        number_of_bytes_read
+            .checked_div(bytes_per_frame)
+            .unwrap_or(0),
     );
     audio_buffer_list.buffers[0].data_byte_size = number_of_bytes_read;
 
@@ -606,7 +612,9 @@ fn ExtAudioFileTell(
         .client_data_format
         .unwrap_or(format)
         .bytes_per_frame;
-    if bytes_per_frame == 0 { return paramErr; }
+    if bytes_per_frame == 0 {
+        return paramErr;
+    }
     let offset = host_object.current_bytes_read / i64::from(bytes_per_frame);
     env.mem.write(out_frame_offset, offset);
     0 // success

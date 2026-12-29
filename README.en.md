@@ -28,9 +28,9 @@ See the [release notes](https://github.com/shawnw67/PomeHLE/releases) for versio
 
 PomeHLE runs a game's ARM code and implements the iOS APIs it needs. It does not boot a complete iOS installation.
 
-Only **32-bit ARM (armv6 / armv7) apps** are supported. Upstream compatibility focuses on the iPhone OS 2–4 era; this fork adds support for selected iOS 5 / 6-era games. That does not mean all apps targeting those OS versions will work.
+PomeHLE supports **32-bit ARM (armv6 / armv7) and 64-bit ARM (ARM64) iOS apps**. On Android, PomeHLE selects the emulation architecture based on the app’s executable. Game compatibility depends on the iOS APIs and graphics features each game requires.
 
-Choosing an iPhone 5s, iPhone 6, or another device profile changes the reported device information, screen dimensions, and rendering configuration. **It does not enable arm64 emulation or upgrade the emulated OS to that device's iOS version.** Widescreen layouts and high-resolution assets depend on the specific IPA version and the game's implementation.
+Choosing an iPhone 5s, iPhone 6, or another device profile changes the reported device information, screen dimensions, and rendering configuration. It does not automatically change the emulated iOS version. Widescreen layouts and high-resolution assets depend on the specific IPA version and the game's implementation.
 
 | Games receiving particular attention | Work in this fork |
 | --- | --- |

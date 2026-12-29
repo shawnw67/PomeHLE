@@ -37,7 +37,9 @@ use crate::frameworks::core_animation::ca_media_timing_function::{
 use crate::frameworks::core_animation::ca_transaction;
 use crate::frameworks::core_animation::CACurrentMediaTime;
 use crate::frameworks::core_foundation::time::CFTimeInterval;
-use crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform;
+use crate::frameworks::core_graphics::cg_affine_transform::{
+    CGAffineTransform, CGAffineTransformIdentity,
+};
 use crate::frameworks::core_graphics::cg_color::CGColorRef;
 use crate::frameworks::core_graphics::cg_context::{CGContextClearRect, CGContextRef};
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
@@ -89,6 +91,9 @@ pub struct State {
     pub(super) views: Vec<id>,
     pub ui_window: ui_window::State,
     pub animation_block_count: usize,
+    /// Fast-path flag set whenever any `UIView` needs layout so per-frame
+    /// composition can skip tree walks when the hierarchy is clean.
+    pub(super) has_pending_layout: bool,
 }
 
 pub struct UIViewHostObject {
@@ -108,8 +113,20 @@ pub struct UIViewHostObject {
     multiple_touch_enabled: bool,
     autoresizing_mask: NSUInteger,
     autoresizes_subviews: bool,
+    /// Whether `layoutSubviews` should run on the next layout pass or
+    /// `layoutIfNeeded` call.
+    needs_layout: bool,
 }
 impl HostObject for UIViewHostObject {}
+impl UIViewHostObject {
+    pub(super) fn with_user_interaction_enabled(enabled: bool) -> Self {
+        UIViewHostObject {
+            user_interaction_enabled: enabled,
+            ..Default::default()
+        }
+    }
+}
+
 impl Default for UIViewHostObject {
     fn default() -> UIViewHostObject {
         // The Default trait is implemented so subclasses will get the same
@@ -126,6 +143,7 @@ impl Default for UIViewHostObject {
             multiple_touch_enabled: false,
             autoresizing_mask: 0,
             autoresizes_subviews: true,
+            needs_layout: true,
         }
     }
 }
@@ -239,8 +257,44 @@ fn init_common(env: &mut Environment, this: id) -> id {
     env.objc.borrow_mut::<UIViewHostObject>(this).layer = layer;
 
     env.framework_state.uikit.ui_view.views.push(this);
+    env.framework_state.uikit.ui_view.has_pending_layout = true;
 
     this
+}
+
+pub(crate) fn mark_needs_layout(env: &mut Environment, view: id) {
+    if view == nil {
+        return;
+    }
+    env.objc.borrow_mut::<UIViewHostObject>(view).needs_layout = true;
+    env.framework_state.uikit.ui_view.has_pending_layout = true;
+}
+
+pub(crate) fn layout_tree_if_needed(env: &mut Environment, view: id) {
+    if view == nil {
+        return;
+    }
+    () = msg![env; view layoutIfNeeded];
+    let subviews = env.objc.borrow::<UIViewHostObject>(view).subviews.clone();
+    for subview in subviews {
+        layout_tree_if_needed(env, subview);
+    }
+}
+
+/// Flushes pending `UIView` layout passes for all visible windows before
+/// CoreAnimation composites a frame.
+pub(crate) fn layout_visible_windows_if_needed(env: &mut Environment) {
+    if !env.framework_state.uikit.ui_view.has_pending_layout {
+        return;
+    }
+    env.framework_state.uikit.ui_view.has_pending_layout = false;
+    let windows = env.framework_state.uikit.ui_view.ui_window.windows.clone();
+    for window in windows {
+        let is_hidden: bool = msg![env; window isHidden];
+        if !is_hidden {
+            layout_tree_if_needed(env, window);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -525,8 +579,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     let multi_touch_enabled: bool = msg![env; coder decodeBoolForKey:key_ns_string];
 
     let key = get_static_str(env, "UIUserInteractionDisabled");
-    if msg![env; coder decodeBoolForKey:key] {
-        env.objc.borrow_mut::<UIViewHostObject>(this).user_interaction_enabled = false;
+    if msg![env; coder containsValueForKey:key] {
+        let disabled: bool = msg![env; coder decodeBoolForKey:key];
+        env.objc.borrow_mut::<UIViewHostObject>(this).user_interaction_enabled = !disabled;
     }
     let key = get_static_str(env, "UIAutoresizingMask");
     let mask: NSInteger = msg![env; coder decodeIntegerForKey:key];
@@ -746,6 +801,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         this_obj.subviews.push(view);
         let this_layer = this_obj.layer;
         () = msg![env; this_layer addSublayer:subview_layer];
+        mark_needs_layout(env, this);
+        mark_needs_layout(env, view);
     }
 }
 
@@ -777,6 +834,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     assert!(index >= 0);
     () = msg![env; this_layer insertSublayer:subview_layer atIndex:(index as u32)];
+    mark_needs_layout(env, this);
+    mark_needs_layout(env, view);
 }
 
 - (())insertSubview:(id)view aboveSubview:(id)sibling {
@@ -809,6 +868,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     subviews.insert(idx, view);
 
     () = msg![env; this_layer insertSublayer:subview_layer below:sibling_layer];
+    mark_needs_layout(env, this);
+    mark_needs_layout(env, view);
 }
 
 - (())bringSubviewToFront:(id)subview {
@@ -895,6 +956,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         multiple_touch_enabled: _,
         autoresizing_mask: _,
         autoresizes_subviews: _,
+        needs_layout: _,
     } = std::mem::take(env.objc.borrow_mut(this));
 
     for recognizer in gesture_recognizers {
@@ -1008,6 +1070,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     let before: CGRect = msg![env; layer bounds];
     () = msg![env; layer setBounds:bounds];
     let after: CGRect = msg![env; layer bounds];
+    if before.size != after.size {
+        mark_needs_layout(env, this);
+    }
     resize_children(env, this, before, after);
 }
 - (CGPoint)center {
@@ -1038,6 +1103,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     () = msg![env; layer setFrame:frame];
     let after: CGRect = msg![env; layer bounds];
+    if before.size != after.size {
+        mark_needs_layout(env, this);
+    }
     resize_children(env, this, before, after);
 }
 - (CGAffineTransform)transform {
@@ -1216,7 +1284,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UIViewHostObject>(this).autoresizes_subviews
 }
 - (())setNeedsLayout {
-    // Layout happens when needed anyway.
+    mark_needs_layout(env, this);
+}
+- (())layoutIfNeeded {
+    if env.objc.borrow::<UIViewHostObject>(this).needs_layout {
+        env.objc.borrow_mut::<UIViewHostObject>(this).needs_layout = false;
+        () = msg![env; this layoutSubviews];
+    }
 }
 - (id)tintColor {
     nil
@@ -1230,7 +1304,23 @@ pub const CLASSES: ClassExports = objc_classes! {
     size
 }
 - (())sizeToFit {
-    log!("TODO: [(UIView *){:?} sizeToFit]", this);
+    let bounds: CGRect = msg![env; this bounds];
+    let size: CGSize = msg![env; this sizeThatFits:(bounds.size)];
+    let transform: CGAffineTransform = msg![env; this transform];
+    if transform == CGAffineTransformIdentity {
+        let mut frame: CGRect = msg![env; this frame];
+        frame.size = size;
+        () = msg![env; this setFrame:frame];
+    } else {
+        let new_bounds = CGRect {
+            origin: bounds.origin,
+            size,
+        };
+        () = msg![env; this setBounds:new_bounds];
+    }
+    if size != bounds.size {
+        () = msg![env; this setNeedsDisplay];
+    }
 }
 
 // The scale is the layer's: for a CAEAGLLayer, it determines the size of the
@@ -1359,5 +1449,13 @@ mod tests {
         assert!(!allows_hit_test(true, 1.0, true));
         assert!(!allows_hit_test(false, 0.0, true));
         assert!(!allows_hit_test(false, 1.0, false));
+    }
+
+    #[test]
+    fn new_views_start_needing_layout() {
+        let host = super::UIViewHostObject::default();
+        assert!(host.needs_layout);
+        let state = super::State::default();
+        assert!(!state.has_pending_layout);
     }
 }

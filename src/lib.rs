@@ -32,6 +32,7 @@ mod android_jni;
 #[cfg(target_os = "android")]
 mod android_launcher;
 mod android_media;
+mod android_text_input;
 mod arch;
 mod arm64_metal;
 mod arm64_metal_common;
@@ -431,21 +432,6 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     );
     echo!();
 
-    #[cfg(any(target_os = "macos", target_os = "android"))]
-    if arm64_session::Arm64Session::experimental_enabled() && bundle_has_arm64(&bundle_path) {
-        return arm64_window::run(&bundle_path, &mut options);
-    }
-
-    if required_device_capabilities.contains(&"opengles-2")
-        || required_device_capabilities.contains(&"opengles-3")
-    {
-        echo!("Warning: app requires OpenGL ES 2.0+ support. Only OpenGL ES 1.1 is currently supported.");
-    }
-
-    if just_info {
-        return Ok(());
-    }
-
     // Apply options from files
     fn apply_options<F: std::io::Read, P: std::fmt::Display>(
         file: F,
@@ -497,6 +483,21 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     for option_arg in option_args {
         let parse_result = options.parse_argument(&option_arg);
         assert!(parse_result == Ok(true));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    if arm64_session::Arm64Session::experimental_enabled() && bundle_has_arm64(&bundle_path) {
+        return arm64_window::run(&bundle_path, &mut options);
+    }
+
+    if required_device_capabilities.contains(&"opengles-2")
+        || required_device_capabilities.contains(&"opengles-3")
+    {
+        echo!("Warning: app requires OpenGL ES 2.0+ support. Only OpenGL ES 1.1 is currently supported.");
+    }
+
+    if just_info {
+        return Ok(());
     }
 
     let plist_versions = ios_version::AppPlistVersions {

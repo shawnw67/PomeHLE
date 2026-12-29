@@ -11,6 +11,8 @@
 typedef void *dispatch_semaphore_t;
 typedef uint64_t dispatch_time_t;
 
+extern uint64_t mach_absolute_time(void);
+extern dispatch_time_t dispatch_time(dispatch_time_t base, int64_t delta);
 extern dispatch_semaphore_t dispatch_semaphore_create(long value);
 extern long dispatch_semaphore_signal(dispatch_semaphore_t dsema);
 extern long dispatch_semaphore_wait(dispatch_semaphore_t dsema,
@@ -70,5 +72,9 @@ int main(void) {
     if (dispatch_semaphore_wait(async_s, DISPATCH_TIME_FOREVER) != 0) return 42;
     if (dispatch_semaphore_wait(async_s, DISPATCH_TIME_NOW) == 0) return 43;
 
+    // A finite wait must not expire at the first 16 ms work-queue poll.
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 35000000);
+    if (dispatch_semaphore_wait(async_s, deadline) == 0) return 44;
+    if (mach_absolute_time() < deadline) return 45;
     return 0;
 }

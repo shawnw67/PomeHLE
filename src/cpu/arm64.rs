@@ -120,12 +120,6 @@ impl Cpu64 {
     pub fn set_fpsr(&mut self, fpsr: u32) {
         self.fpsr = fpsr;
     }
-
-    pub fn invalidate_cache_range(&mut self, start: u64, size: u64) {
-        if start != 0 && size != 0 {
-            crate::arm64_native::flush_icache(start as *const u8, size as usize);
-        }
-    }
 }
 
 pub fn last_memory_fault() -> Option<(u64, &'static str)> {

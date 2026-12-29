@@ -8,7 +8,7 @@
 //! Implemented using the C++ library dynarmic, which is a dynamic recompiler.
 //!
 //! iPhone OS apps used either ARMv6 or ARMv7-A, which are both 32-bit ISAs.
-//! For the moment, only ARMv6 has been tested.
+//! ARM and Thumb instruction probes are in the tests below.
 
 use crate::abi::GuestFunction;
 use crate::mem::{ConstPtr, GuestUSize, Mem, MutPtr, Ptr, SafeRead, SafeWrite};
@@ -143,38 +143,46 @@ fn PomeHLE_cpu_write_impl<T: SafeWrite>(mem: *mut PomeHLE_Mem, addr: VAddr, valu
     res.is_err()
 }
 
-// Export functions for use by C++
-#[no_mangle]
-extern "C" fn PomeHLE_cpu_read_u8(mem: *mut PomeHLE_Mem, addr: VAddr, error: *mut bool) -> u8 {
-    PomeHLE_cpu_read_impl(mem, addr, error)
+// Keep each Dynarmic callback monomorphic, including the atomic width.
+macro_rules! memory_callbacks {
+    ($($ty:ty, $atomic:ident, $read:ident, $write:ident, $strex:ident;)+) => {$(
+        #[no_mangle]
+        extern "C" fn $read(mem: *mut PomeHLE_Mem, addr: VAddr, error: *mut bool) -> $ty {
+            PomeHLE_cpu_read_impl(mem, addr, error)
+        }
+        #[no_mangle]
+        extern "C" fn $write(mem: *mut PomeHLE_Mem, addr: VAddr, value: $ty) -> bool {
+            PomeHLE_cpu_write_impl(mem, addr, value)
+        }
+        #[no_mangle]
+        unsafe extern "C" fn $strex(
+            mem: *mut PomeHLE_Mem,
+            addr: VAddr,
+            value: $ty,
+            expected: $ty,
+            error: *mut bool,
+        ) -> bool {
+            use std::sync::atomic::{$atomic, Ordering::Relaxed};
+            // SAFETY: the JIT supplies its live Mem and an out-parameter for
+            // the duration of this callback. Only address faults halt the CPU.
+            let ptr = unsafe { &*mem.cast::<Mem>() }.checked_atomic_ptr::<$atomic>(addr);
+            unsafe { error.write(ptr.is_none()) };
+            ptr.is_some_and(|p| {
+                // Dynarmic checks the reservation and emits guest barriers.
+                // The aligned CAS also checks for intervening ordinary stores.
+                unsafe { &*p }
+                    .compare_exchange(expected, value, Relaxed, Relaxed)
+                    .is_ok()
+            })
+        }
+    )+};
 }
-#[no_mangle]
-extern "C" fn PomeHLE_cpu_read_u16(mem: *mut PomeHLE_Mem, addr: VAddr, error: *mut bool) -> u16 {
-    PomeHLE_cpu_read_impl(mem, addr, error)
-}
-#[no_mangle]
-extern "C" fn PomeHLE_cpu_read_u32(mem: *mut PomeHLE_Mem, addr: VAddr, error: *mut bool) -> u32 {
-    PomeHLE_cpu_read_impl(mem, addr, error)
-}
-#[no_mangle]
-extern "C" fn PomeHLE_cpu_read_u64(mem: *mut PomeHLE_Mem, addr: VAddr, error: *mut bool) -> u64 {
-    PomeHLE_cpu_read_impl(mem, addr, error)
-}
-#[no_mangle]
-extern "C" fn PomeHLE_cpu_write_u8(mem: *mut PomeHLE_Mem, addr: VAddr, value: u8) -> bool {
-    PomeHLE_cpu_write_impl(mem, addr, value)
-}
-#[no_mangle]
-extern "C" fn PomeHLE_cpu_write_u16(mem: *mut PomeHLE_Mem, addr: VAddr, value: u16) -> bool {
-    PomeHLE_cpu_write_impl(mem, addr, value)
-}
-#[no_mangle]
-extern "C" fn PomeHLE_cpu_write_u32(mem: *mut PomeHLE_Mem, addr: VAddr, value: u32) -> bool {
-    PomeHLE_cpu_write_impl(mem, addr, value)
-}
-#[no_mangle]
-extern "C" fn PomeHLE_cpu_write_u64(mem: *mut PomeHLE_Mem, addr: VAddr, value: u64) -> bool {
-    PomeHLE_cpu_write_impl(mem, addr, value)
+
+memory_callbacks! {
+    u8,  AtomicU8,  PomeHLE_cpu_read_u8,  PomeHLE_cpu_write_u8,  PomeHLE_cpu_strex_u8;
+    u16, AtomicU16, PomeHLE_cpu_read_u16, PomeHLE_cpu_write_u16, PomeHLE_cpu_strex_u16;
+    u32, AtomicU32, PomeHLE_cpu_read_u32, PomeHLE_cpu_write_u32, PomeHLE_cpu_strex_u32;
+    u64, AtomicU64, PomeHLE_cpu_read_u64, PomeHLE_cpu_write_u64, PomeHLE_cpu_strex_u64;
 }
 
 pub struct Cpu {
@@ -236,8 +244,13 @@ impl Cpu {
     /// is provided, direct memory access is enabled, and the CPU instance
     /// becomes bound to that [Mem] instance (subsequent calls must use the same
     /// one).
+    #[cfg(test)]
     pub fn new(direct_memory_access: Option<&mut Mem>) -> Cpu {
-        Self::new_for_parallel_use(direct_memory_access, 0, false)
+        Self::new_with_fastmem(direct_memory_access, false)
+    }
+
+    pub fn new_with_fastmem(direct_memory_access: Option<&mut Mem>, fastmem: bool) -> Cpu {
+        Self::new_for_parallel_use(direct_memory_access, 0, fastmem)
     }
 
     /// Like [Self::new], for one of several CPUs that run at the same time.
@@ -507,6 +520,129 @@ mod tests {
             ctx.regs[Cpu::PC],
             code_ptr.to_bits() + (insns.len() as u32 + 1) * 4
         );
+    }
+
+    #[test]
+    fn fidelity_arm32_address_checks() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(4096);
+        let data = mem.alloc_and_write(42_u64);
+        let raw = std::ptr::from_mut(&mut mem).cast();
+        for (addr, fault) in [
+            (0, true),
+            (data.to_bits() + 1, true),
+            (u32::MAX, true),
+            (data.to_bits(), false),
+        ] {
+            let mut error = !fault;
+            // SAFETY: live Mem and writable out-parameter, as for a JIT callback.
+            let stored = unsafe { PomeHLE_cpu_strex_u64(raw, addr, 7, 0, &mut error) };
+            assert_eq!((stored, error), (false, fault));
+        }
+        assert_eq!(mem.read(data), 42);
+    }
+
+    // Apple clang -cc1as -triple {armv6,armv7,thumbv7}-apple-ios -show-encoding.
+    // LDREX{B,H,D} r2[,r3], [r0] ; STREX{B,H,D} r1, r4[,r5], [r0].
+    // Thumb-2 words below are packed in little-endian halfword order.
+    #[derive(Debug, Clone, Copy)]
+    enum Interference {
+        None,
+        ExternalWrite,
+        ContextSwitch,
+        Clear,
+    }
+
+    fn exclusive_case(
+        name: &str,
+        bits: u32,
+        load: u32,
+        store: u32,
+        thumb: bool,
+        event: Interference,
+    ) {
+        // All probes share the process-wide monitor's slot 7.
+        static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SLOT.lock().unwrap();
+        const BEFORE: u64 = 0x8877_6655_4433_2211;
+        const AFTER: u64 = 0xfedc_ba98_7654_3210;
+        let mask = u64::MAX >> (64 - bits);
+        for direct in [false, true] {
+            let mut mem = Mem::new();
+            let data = mem.alloc_and_write(BEFORE);
+            assert_eq!(data.to_bits() & 7, 0);
+            let code = mem.alloc(16).cast::<u32>();
+            mem.write(code, load);
+            let mut next = code + 1;
+            if matches!(event, Interference::Clear) {
+                mem.write(next, 0xf57f_f01f); // CLREX
+                next = next + 1;
+            }
+            mem.write(next, store);
+            mem.write(next + 1, if thumb { 0xbf00_df51 } else { 0xef00_0051 }); // SVC #81
+            let mut cpu = Cpu::new_for_parallel_use(direct.then_some(&mut mem), 7, false);
+            cpu.set_cpsr(Cpu::CPSR_USER_MODE | if thumb { Cpu::CPSR_THUMB } else { 0 });
+            let regs = cpu.regs_mut();
+            regs[Cpu::PC] = code.to_bits();
+            regs[0] = data.to_bits();
+            regs[1] = u32::MAX;
+            regs[4] = AFTER as u32;
+            regs[5] = (AFTER >> 32) as u32;
+
+            assert_eq!(cpu.run_or_step(&mut mem, None), CpuState::Normal);
+            let loaded = u64::from(cpu.regs()[2]) | (u64::from(cpu.regs()[3]) << 32);
+            assert_eq!(loaded & mask, BEFORE & mask);
+            let (status, expected) = match event {
+                Interference::None => (0, (BEFORE & !mask) | (AFTER & mask)),
+                Interference::ExternalWrite => {
+                    mem.write(data, BEFORE ^ 1);
+                    (1, BEFORE ^ 1)
+                }
+                Interference::ContextSwitch => {
+                    let mut other = CpuContext::default();
+                    cpu.swap_context(&mut other);
+                    cpu.swap_context(&mut other);
+                    (1, BEFORE)
+                }
+                Interference::Clear => (1, BEFORE),
+            };
+            let mut ticks = 128;
+            let halt = cpu.run_or_step(&mut mem, Some(&mut ticks));
+            let result = mem.read(data);
+            println!(
+                "TRACE_ARM32 case={name} direct={direct} bits={bits} thumb={thumb} \
+                 event={event:?} load={loaded:016x} status={} result={result:016x} halt={halt:?}",
+                cpu.regs()[1]
+            );
+            assert_eq!(halt, CpuState::Svc(81));
+            assert_eq!((cpu.regs()[1], result), (status, expected));
+        }
+    }
+
+    macro_rules! exclusive_probes {
+        ($($name:ident: $bits:literal, $load:literal, $store:literal, $thumb:literal, $event:ident;)*) => {$(
+            #[test]
+            #[ignore = "run isolated against legacy backends that can abort on STREX"]
+            fn $name() {
+                exclusive_case(stringify!($name), $bits, $load, $store, $thumb, Interference::$event);
+            }
+        )*
+        #[test]
+        fn test_arm_exclusive_access() {
+            $($name();)*
+        }
+        };
+    }
+
+    exclusive_probes! {
+        fidelity_arm32_v6_word:    32, 0xe1902f9f, 0xe1801f94, false, None;
+        fidelity_arm32_v6_changed: 32, 0xe1902f9f, 0xe1801f94, false, ExternalWrite;
+        fidelity_arm32_v6_switch:  32, 0xe1902f9f, 0xe1801f94, false, ContextSwitch;
+        fidelity_arm32_v7_clear:   32, 0xe1902f9f, 0xe1801f94, false, Clear;
+        fidelity_arm32_v7_byte:     8, 0xe1d02f9f, 0xe1c01f94, false, None;
+        fidelity_arm32_v7_half:    16, 0xe1f02f9f, 0xe1e01f94, false, None;
+        fidelity_arm32_v7_double:  64, 0xe1b02f9f, 0xe1a01f94, false, None;
+        fidelity_arm32_v7_thumb:    8, 0x2f4fe8d0, 0x4f41e8c0, true, None;
     }
 
     #[test]

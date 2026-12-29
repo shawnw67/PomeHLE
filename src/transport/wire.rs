@@ -114,6 +114,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn version_one_data_frame_matches_wire_bytes() {
+        // A round trip alone misses matching encoder and decoder changes.
+        let frame = encode(DATA, 0x0102030405060708, &[0xa5, 0xff]);
+        assert_eq!(
+            frame,
+            b"UFTP\x00\x01\x05\x00\x00\x00\x00\x02\x01\x02\x03\x04\x05\x06\x07\x08\xa5\xff"
+        );
+    }
+
+    #[test]
     fn fragmented_and_coalesced_binary_frames_preserve_boundaries() {
         let frames = [
             encode(DATA, 0, &[]),

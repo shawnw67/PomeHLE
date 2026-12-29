@@ -2136,6 +2136,22 @@ mod tests {
     }
 
     #[test]
+    fn mixed_han_majority_and_ordered_guest_fallbacks() {
+        let guest = ["en-US", "ja-JP", "zh-TW", "zh-CN"].map(str::to_owned);
+        assert_eq!(detect_language("国国國", &guest), ["zh-Hans"]);
+        assert_eq!(detect_language("國國国", &guest), ["zh-Hant"]);
+        assert_eq!(
+            detect_language("國国", &guest),
+            ["ja", "zh-Hant", "zh-Hans"]
+        );
+        assert_eq!(detect_language("中", &["zh-HK".into()]), ["zh-Hant"]);
+        assert_eq!(detect_language("中", &[]), ["zh-Hans"]);
+        assert_eq!(detect_language("中", &guest[..1]), ["zh-Hans"]);
+        assert_eq!(detect_language("这国ｶ", &guest[2..]), ["ja"]);
+        assert!(detect_language("", &guest).is_empty());
+    }
+
+    #[test]
     fn ambiguous_han_text_uses_the_guest_language_not_the_text() {
         assert_eq!(detect_language("中", &["ja".to_string()]), vec!["ja"]);
         assert_eq!(

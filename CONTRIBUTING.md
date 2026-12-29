@@ -1,5 +1,7 @@
 # Contributing to PomeHLE
 
+*On-demand human contributor reference; not auto-loaded into agent context. For agents, executable checks (`dev-scripts/repo_checks.py`, `dev-scripts/test_repo_checks.py`) replace rule prose.*
+
 Please also read the [code of conduct](CODE_OF_CONDUCT.md).
 
 PomeHLE is an unofficial fork of [touchHLE](https://github.com/touchHLE/touchHLE) focused on Android. **Please report problems with PomeHLE here, not to touchHLE, and never submit code from this fork to touchHLE.** It doesn't accept AI-generated code, and this fork contains some.
@@ -30,7 +32,7 @@ Try to avoid bundling unrelated changes in one commit. We prefer smaller commits
 
 ## Code contributions
 
-The developer documentation can be found in [the `dev-docs` directory](dev-docs/) and throughout the codebase. At a minimum, you'll probably want to read [the building guide](dev-docs/building.md) and [the coding style guide](dev-docs/code-style.md).
+Developer docs live in [the `dev-docs` directory](dev-docs/) and throughout the codebase (for example [the building guide](dev-docs/building.md) and [the coding style guide](dev-docs/code-style.md)).
 
 Before opening a pull request:
 

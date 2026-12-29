@@ -119,15 +119,9 @@ target/release/PomeHLE --multiplayer host --name=MultiNIC --allow-network-access
 
 ## 协议和实现定位
 
-| 文件 | 作用 |
-| --- | --- |
-| [src/lan/discovery.rs](src/lan/discovery.rs) | `Discovery::advertise` / `browse`、有界队列、后台 UDP worker、公告解析、去重与过期表 |
-| [src/lan/cli.rs](src/lan/cli.rs) | `run_cli`、命令解析、Transport 事件轮询、名单人数更新、按房间 / 地址连接 |
-| [src/lan/mod.rs](src/lan/mod.rs) | `ipv4_endpoint`，无网络 I/O 的手动地址解析 |
-| [src/bin.rs](src/bin.rs) | 仅桌面命令行的独立入口分流，未增加游戏内代码路径 |
-| [src/transport/mod.rs](src/transport/mod.rs) | 原有 Transport；共享 `PROTOCOL_VERSION=1` |
+发现协议见 [discovery.rs](src/lan/discovery.rs)，命令行入口见 [cli.rs](src/lan/cli.rs)。
 
-发现报文为大端：`UFLD`(4)、发现版本 u16=1、类型 u8（1 公告 / 2 离开）、flags u8=0、发布序号 u64、RoomId(16)、传输协议版本 u16、TCP port u16、人数 u8、容量 u8、compatibility tag(16)、名称字节数 u8、UTF-8 名称。固定部分 55 字节，报文最大 151 字节。
+发现报文的编码与解析见 [src/lan/discovery.rs](src/lan/discovery.rs) 中的 `packet` / `parse`；固定线协议字节布局由 golden-byte 测试 `discovery_announcement_matches_wire_bytes` 锁定，不再在此重复字节表。
 
 当前 tag 与第三阶段控制台一致：`UF-TRANSPORT-V1!`。浏览器过滤不同 tag 的公告，显示不同 transport 版本但不允许加入。它不是已实现的 MHP2G 版本 / group 匹配条件，也不是原版 GameKit 协议。
 

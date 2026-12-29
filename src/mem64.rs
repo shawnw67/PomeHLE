@@ -52,6 +52,10 @@ type Page = Box<[u8; PAGE_SIZE]>;
 /// a hash map. The radix lookup avoids hashing on every guest load/store, which
 /// dominated profiles in games that touch large arrays every frame.
 pub struct Mem64 {
+    // Native guest mappings use the same fixed addresses in every session.
+    // Cargo may otherwise unmap a different test's live guest while it runs.
+    #[cfg(test)]
+    _exclusive: Option<std::sync::MutexGuard<'static, ()>>,
     l1: Box<[Option<Box<[Option<Box<[Option<Page>; 256]>>; 256]>>; 256]>,
     high: HashMap<u64, Page>,
     highest_page: Option<u64>,
@@ -60,14 +64,18 @@ pub struct Mem64 {
     /// virtual address space via `mmap` so AArch64 guest code can execute
     /// natively on host CPU cores.
     native: bool,
-    native_regions: Vec<(u64, usize)>,
+    // Sorted, disjoint and non-adjacent, including after a partial map failure.
+    native_regions: Vec<std::ops::Range<u64>>,
 }
 
 impl Drop for Mem64 {
     fn drop(&mut self) {
-        for &(base, len) in &self.native_regions {
+        for region in &self.native_regions {
             unsafe {
-                libc::munmap(base as *mut libc::c_void, len);
+                libc::munmap(
+                    region.start as *mut libc::c_void,
+                    (region.end - region.start) as usize,
+                );
             }
         }
     }
@@ -80,6 +88,8 @@ impl Mem64 {
             high: HashMap::new(),
             highest_page: None,
             page_count: 0,
+            #[cfg(test)]
+            _exclusive: None,
             native: false,
             native_regions: Vec::new(),
         }
@@ -93,6 +103,11 @@ impl Mem64 {
             high: HashMap::new(),
             highest_page: None,
             page_count: 0,
+            #[cfg(test)]
+            _exclusive: {
+                static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                Some(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+            },
             native: true,
             native_regions: Vec::new(),
         }
@@ -102,7 +117,7 @@ impl Mem64 {
         self.native
     }
 
-    fn native_contains(&self, addr: u64, len: usize) -> bool {
+    pub(crate) fn native_contains(&self, addr: u64, len: usize) -> bool {
         if len == 0 {
             return true;
         }
@@ -121,55 +136,41 @@ impl Mem64 {
         {
             return true;
         }
-        let mut cursor = addr;
-        while cursor < end {
-            if let Some(&(_, rlen)) = self
-                .native_regions
-                .iter()
-                .find(|&&(base, rlen)| cursor >= base && cursor < base + rlen as u64)
-            {
-                let region_end = self
-                    .native_regions
-                    .iter()
-                    .filter(|&&(base, len)| cursor >= base && cursor < base + len as u64)
-                    .map(|&(base, len)| base + len as u64)
-                    .max()
-                    .unwrap_or(cursor + rlen as u64);
-                cursor = region_end;
-            } else {
-                return false;
-            }
-        }
-        true
+        self.native_region_end(addr)
+            .is_some_and(|limit| end <= limit)
+    }
+
+    fn native_region_end(&self, addr: u64) -> Option<u64> {
+        let i = self.native_regions.partition_point(|r| r.end <= addr);
+        self.native_regions
+            .get(i)
+            .filter(|r| r.start <= addr)
+            .map(|r| r.end)
     }
 
     fn native_map_range(&mut self, base: u64, size: u64) -> Result<(), Mem64Error> {
         let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
         let aligned_base = base & !(host_page - 1);
         let end = base.checked_add(size).ok_or(Mem64Error::Overlap(base))?;
-        let aligned_end = (end + host_page - 1) & !(host_page - 1);
+        let aligned_end = end
+            .checked_add(host_page - 1)
+            .ok_or(Mem64Error::Overlap(base))?
+            & !(host_page - 1);
         // Only mmap host-page spans that are not already covered by an existing
         // native region so MAP_FIXED never zeroes previously written data on a
         // shared 16 KiB host page.
         let mut cursor = aligned_base;
         while cursor < aligned_end {
-            if let Some(cover_end) = self
-                .native_regions
-                .iter()
-                .filter(|&&(rb, rl)| cursor >= rb && cursor < rb + rl as u64)
-                .map(|&(rb, rl)| rb + rl as u64)
-                .max()
-            {
-                cursor = cover_end;
-                continue;
-            }
-            let next_existing = self
-                .native_regions
-                .iter()
-                .filter(|&&(rb, _)| rb > cursor && rb < aligned_end)
-                .map(|&(rb, _)| rb)
-                .min()
-                .unwrap_or(aligned_end);
+            let ranges = &mut self.native_regions;
+            let i = ranges.partition_point(|r| r.end <= cursor);
+            let next_existing = match ranges.get(i) {
+                Some(r) if r.start <= cursor => {
+                    cursor = r.end;
+                    continue;
+                }
+                Some(r) => r.start.min(aligned_end),
+                None => aligned_end,
+            };
             let span_len = (next_existing - cursor) as usize;
             let ptr = unsafe {
                 libc::mmap(
@@ -184,28 +185,19 @@ impl Mem64 {
             if ptr == libc::MAP_FAILED || ptr as u64 != cursor {
                 return Err(Mem64Error::Overlap(cursor));
             }
-            self.native_regions.push((cursor, span_len));
+            // Only the two neighbours can touch this newly mapped gap.
+            let mut span = cursor..next_existing;
+            if i < ranges.len() && ranges[i].start == span.end {
+                span.end = ranges.remove(i).end;
+            }
+            if i > 0 && ranges[i - 1].end == cursor {
+                ranges[i - 1].end = span.end;
+            } else {
+                ranges.insert(i, span);
+            }
             self.page_count += span_len / PAGE_SIZE;
             cursor = next_existing;
         }
-        // Keep `native_regions` sorted and coalesced so `native_contains`
-        // stays O(1) (~10 intervals instead of thousands of heap chunks).
-        self.native_regions.sort_unstable_by_key(|&(b, _)| b);
-        let mut write_idx = 0usize;
-        for read_idx in 0..self.native_regions.len() {
-            let (b, l) = self.native_regions[read_idx];
-            if write_idx > 0 {
-                let (pb, pl) = self.native_regions[write_idx - 1];
-                if pb + pl as u64 >= b {
-                    let new_end = (pb + pl as u64).max(b + l as u64);
-                    self.native_regions[write_idx - 1].1 = (new_end - pb) as usize;
-                    continue;
-                }
-            }
-            self.native_regions[write_idx] = (b, l);
-            write_idx += 1;
-        }
-        self.native_regions.truncate(write_idx);
         let last_page = (aligned_end - 1) & !PAGE_MASK;
         self.highest_page = Some(self.highest_page.map_or(last_page, |h| h.max(last_page)));
         Ok(())
@@ -418,11 +410,7 @@ impl Mem64 {
                 let rem = (stack_probe.saturating_add(0x80_0000) - addr).min(4096) as usize;
                 return Some(unsafe { std::slice::from_raw_parts(addr as *const u8, rem) });
             }
-            let &(base, len) = self
-                .native_regions
-                .iter()
-                .find(|&&(b, l)| addr >= b && addr < b + l as u64)?;
-            let rem = (base + len as u64 - addr) as usize;
+            let rem = (self.native_region_end(addr)? - addr) as usize;
             return Some(unsafe { std::slice::from_raw_parts(addr as *const u8, rem) });
         }
         let page_base = addr & !PAGE_MASK;
@@ -730,6 +718,44 @@ mod tests {
             mem.map_zeroed_range(0x8000_0001, 1),
             Err(Mem64Error::Overlap(0x8000_0000))
         );
+    }
+
+    #[test]
+    fn native_regions_merge_only_mapped_neighbours() {
+        let mut mem = Mem64::new_native();
+        let base = 0x5_4000_0000u64;
+        let block = 0x10000;
+        let mut live = [false; 9];
+        for i in [6, 1, 3, 8, 2, 0, 7, 4, 5, 1] {
+            let addr = base + i as u64 * block;
+            mem.map_zeroed_range(addr, block).unwrap();
+            live[i] = true;
+            assert_eq!(
+                mem.mapped_pages(),
+                live.iter().filter(|&&b| b).count() * block as usize / PAGE_SIZE
+            );
+            for (j, &mapped) in live.iter().enumerate() {
+                let start = base + j as u64 * block;
+                assert_eq!(mem.native_contains(start, block as usize), mapped);
+                assert_eq!(
+                    mem.native_contains(start + block - 1, 2),
+                    mapped && live.get(j + 1) == Some(&true)
+                );
+            }
+            mem.write_u8(addr, i as u8 + 1).unwrap();
+        }
+        mem.map_zeroed_range(base + 3, 9 * block - 3).unwrap();
+        assert_eq!(mem.native_regions.len(), 1);
+        for i in 0..9 {
+            assert_eq!(mem.read_u8(base + i * block), Some(i as u8 + 1));
+        }
+        assert_eq!(
+            mem.page_tail(base + block).unwrap().len(),
+            8 * block as usize
+        );
+        assert!(!mem.native_contains(base - 1, 2));
+        assert!(!mem.native_contains(u64::MAX, 2));
+        assert!(mem.map_zeroed_range(u64::MAX - 1, 1).is_err());
     }
 
     #[test]

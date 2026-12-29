@@ -88,6 +88,9 @@ struct AudioQueueHostObject {
     buffer_queue: VecDeque<AudioQueueBufferRef>,
     /// Optional packet descriptions passed to `AudioQueueEnqueueBuffer`.
     enqueued_packet_descs: HashMap<AudioQueueBufferRef, Vec<AudioStreamPacketDescription>>,
+    /// Per-buffer `(trim_start_frames, trim_end_frames)` passed to
+    /// `AudioQueueEnqueueBufferWithParameters`.
+    enqueued_trims: HashMap<AudioQueueBufferRef, (u32, u32)>,
     is_running: AudioQueueIsRunning,
     al_source: Option<ALuint>,
     al_unused_buffers: Vec<ALuint>,
@@ -284,6 +287,7 @@ pub fn AudioQueueNewOutput(
         buffers: Vec::new(),
         buffer_queue: VecDeque::new(),
         enqueued_packet_descs: HashMap::new(),
+        enqueued_trims: HashMap::new(),
         is_running: AudioQueueIsRunning::Stopped,
         al_source: None,
         al_unused_buffers: Vec::new(),
@@ -475,14 +479,93 @@ fn AudioQueueEnqueueBufferWithParameters(
     in_start_time: ConstPtr<AudioTimeStamp>,
     out_actual_start_time: MutPtr<AudioTimeStamp>,
 ) -> OSStatus {
-    // TODO
-    assert_eq!(in_trim_frames_at_start, 0);
-    assert_eq!(in_trim_frames_at_end, 0);
-    assert_eq!(in_num_param_values, 0);
-    assert!(in_param_values.is_null());
-    assert!(in_start_time.is_null());
-    assert!(out_actual_start_time.is_null());
+    return_if_null!(in_aq);
+    {
+        let Some(host_object) = State::get(&mut env.framework_state)
+            .audio_queues
+            .get(&in_aq)
+        else {
+            return kAudioQueueErr_InvalidBuffer;
+        };
+        if !host_object.buffers.contains(&in_buffer) {
+            return kAudioQueueErr_InvalidBuffer;
+        }
+    }
+
+    if in_num_param_values > 0 && !in_param_values.is_null() {
+        log_dbg!(
+            "AudioQueueEnqueueBufferWithParameters: {} parameter values ignored",
+            in_num_param_values
+        );
+    }
+    if !in_start_time.is_null() {
+        log_dbg!("AudioQueueEnqueueBufferWithParameters: scheduled start time ignored");
+    }
+
+    if !out_actual_start_time.is_null() {
+        let host_time = crate::libc::mach::time::mach_absolute_time(env);
+        env.mem.write(
+            out_actual_start_time,
+            AudioTimeStamp {
+                sample_time: 0.0,
+                host_time,
+                rate_scalar: 0.0,
+                world_clock_type: 0,
+                SMPTE_time: crate::frameworks::core_audio_types::SMPTETime {
+                    subframes: 0,
+                    subframe_divisor: 0,
+                    counter: 0,
+                    type_: 0,
+                    flags: 0,
+                    hours: 0,
+                    minutes: 0,
+                    seconds: 0,
+                    frames: 0,
+                },
+                flags: 2, // host time valid
+                _reserved: 0,
+            },
+        );
+    }
+
+    {
+        let host_object = State::get(&mut env.framework_state)
+            .audio_queues
+            .get_mut(&in_aq)
+            .unwrap();
+        if in_trim_frames_at_start != 0 || in_trim_frames_at_end != 0 {
+            host_object
+                .enqueued_trims
+                .insert(in_buffer, (in_trim_frames_at_start, in_trim_frames_at_end));
+        } else {
+            host_object.enqueued_trims.remove(&in_buffer);
+        }
+    }
+
     AudioQueueEnqueueBuffer(env, in_aq, in_buffer, in_num_packet_descs, in_packet_descs)
+}
+
+/// Compute the `(start, end)` byte range kept after trimming `trim_start_frames`
+/// from the front and `trim_end_frames` from the back of decoded PCM bytes.
+/// Returns an empty range `(len, len)` only when all frames are trimmed away.
+fn trim_pcm_range(
+    len: usize,
+    bytes_per_frame: usize,
+    trim_start_frames: u32,
+    trim_end_frames: u32,
+) -> (usize, usize) {
+    if bytes_per_frame == 0 || len == 0 {
+        return (0, 0);
+    }
+    let start = (trim_start_frames as usize)
+        .saturating_mul(bytes_per_frame)
+        .min(len);
+    let remaining = len - start;
+    let end_trim = (trim_end_frames as usize)
+        .saturating_mul(bytes_per_frame)
+        .min(remaining);
+    let end = len - end_trim;
+    (start, end)
 }
 
 pub fn AudioQueueEnqueueBuffer(
@@ -1274,7 +1357,11 @@ fn prime_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) -> Result<(), 
             None
         };
 
-        let (al_format, al_frequency, data) = match decoded_aac.or(decoded_mp3) {
+        let (trim_start, trim_end) = host_object
+            .enqueued_trims
+            .remove(&next_buffer_ref)
+            .unwrap_or((0, 0));
+        let (al_format, al_frequency, mut data) = match decoded_aac.or(decoded_mp3) {
             Some(decoded) => decoded,
             // A queue we already know carries MPEG audio sometimes gets a
             // buffer with no complete frame in it. Play a moment of silence
@@ -1290,6 +1377,22 @@ fn prime_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) -> Result<(), 
                 next_buffer.audio_data_byte_size,
             ),
         };
+        let bytes_per_frame = match al_format {
+            al::AL_FORMAT_MONO8 => 1,
+            al::AL_FORMAT_STEREO8 | al::AL_FORMAT_MONO16 => 2,
+            al::AL_FORMAT_STEREO16 => 4,
+            _ => unreachable!("unexpected decoded OpenAL format"),
+        };
+        if trim_start != 0 || trim_end != 0 {
+            let (s, e) = trim_pcm_range(data.len(), bytes_per_frame, trim_start, trim_end);
+            data.truncate(e);
+            if s > 0 {
+                data.drain(..s.min(data.len()));
+            }
+            if data.is_empty() {
+                data = vec![0u8; bytes_per_frame * 64];
+            }
+        }
         unsafe {
             context.BufferData(
                 next_al_buffer,
@@ -1301,12 +1404,6 @@ fn prime_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) -> Result<(), 
         };
         unsafe { context.SourceQueueBuffers(al_source, 1, &next_al_buffer) };
         assert!(unsafe { context.GetError() } == 0);
-        let bytes_per_frame = match al_format {
-            al::AL_FORMAT_MONO8 => 1,
-            al::AL_FORMAT_STEREO8 | al::AL_FORMAT_MONO16 => 2,
-            al::AL_FORMAT_STEREO16 => 4,
-            _ => unreachable!("unexpected decoded OpenAL format"),
-        };
         let scale = host_object.format.sample_rate / f64::from(al_frequency);
         host_object
             .playback
@@ -1726,6 +1823,7 @@ fn AudioQueueReset(env: &mut Environment, in_aq: AudioQueueRef) -> OSStatus {
         .unwrap();
     host_object.buffer_queue.clear();
     host_object.enqueued_packet_descs.clear();
+    host_object.enqueued_trims.clear();
     host_object.playback.reset();
     host_object.timeline_generation = host_object.timeline_generation.wrapping_add(1);
     if let Some(ref mut offline) = host_object.offline_render {
@@ -2026,6 +2124,7 @@ fn AudioQueueOfflineRender(
                 break;
             };
             let descs = host_object.enqueued_packet_descs.remove(&buf_ref);
+            host_object.enqueued_trims.remove(&buf_ref);
             (
                 buf_ref,
                 descs,
@@ -2438,3 +2537,19 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(AudioQueueFreeBuffer(_, _)),
     export_c_func!(AudioQueueDispose(_, _)),
 ];
+
+#[cfg(test)]
+mod trim_tests {
+    use super::trim_pcm_range;
+
+    #[test]
+    fn trim_pcm_range_keeps_expected_frames() {
+        // 10 stereo 16-bit frames = 40 bytes; keep frames 2..8 (12 bytes -> 24..)
+        assert_eq!(trim_pcm_range(40, 4, 2, 2), (8, 32));
+        assert_eq!(trim_pcm_range(40, 4, 0, 448), (0, 0)); // oversized trim empties buffer
+        assert_eq!(trim_pcm_range(40, 4, 0, 3), (0, 28));
+        assert_eq!(trim_pcm_range(40, 4, 50, 5), (40, 40)); // all trimmed -> empty
+        assert_eq!(trim_pcm_range(40, 4, 8, 4), (32, 32)); // exactly consumes tail
+        assert_eq!(trim_pcm_range(40, 0, 2, 2), (0, 0)); // no frame width guard
+    }
+}

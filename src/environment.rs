@@ -148,6 +148,7 @@ pub struct Environment {
     pub cpu: NullableBox<cpu::Cpu>,
     /// See [crate::parallel_jit].
     jit_pool: Option<crate::parallel_jit::Pool>,
+    fast_tls_base: u32,
     pub current_thread: ThreadId,
     pub threads: Vec<Thread>,
     pub libc_state: NullableBox<libc::State>,
@@ -543,7 +544,9 @@ impl Environment {
             // of a scene-graph list node after the node has been freed
             // during traversal, relying on the freed memory keeping its
             // old contents like it does on iOS.
-            log!("Applying game-specific hack for Anthill: zeroing memory on alloc instead of free.");
+            log!(
+                "Applying game-specific hack for Anthill: zeroing memory on alloc instead of free."
+            );
         }
         if is_dead_rising {
             // Without this hack, the game crashes when loading the first
@@ -720,18 +723,33 @@ impl Environment {
 
         let mut dyld = dyld::Dyld::new();
         dyld.do_initial_linking(&bins, &mut mem, &mut objc);
+        let fast_tls_base =
+            crate::parallel_jit::init_fast_tls_and_guest_routines(&mut mem, &mut dyld);
 
-        let cpu = cpu::Cpu::new(match options.direct_memory_access {
-            true => Some(&mut mem),
-            false => None,
-        });
+        let use_fastmem = cfg!(unix)
+            && options.direct_memory_access
+            && std::env::var_os("MHP2G_NO_FASTMEM").as_deref() != Some(std::ffi::OsStr::new("1"));
+        if use_fastmem {
+            mem.protect_null_segment();
+        }
+        let mut cpu = cpu::Cpu::new_with_fastmem(
+            match options.direct_memory_access {
+                true => Some(&mut mem),
+                false => None,
+            },
+            use_fastmem,
+        );
+        cpu.set_thread_id(crate::parallel_jit::fast_tls_addr_for_thread(
+            fast_tls_base,
+            0,
+        ));
         let jit_pool = options
             .parallel_guest
             .filter(|_| options.direct_memory_access)
             .map(|count| {
                 crate::parallel_jit::Pool::new(
                     &mut mem,
-                    &mut dyld,
+                    fast_tls_base,
                     count,
                     options.ignore_gl_errors,
                     options.fastmem,
@@ -905,6 +923,7 @@ impl Environment {
             dyld: NullableBox::new(dyld),
             cpu: NullableBox::new(cpu),
             jit_pool,
+            fast_tls_base,
             current_thread: 0,
             threads: vec![main_thread],
             libc_state: Default::default(),
@@ -1006,10 +1025,19 @@ impl Environment {
         let mut dyld = dyld::Dyld::new();
         dyld.do_initial_linking_with_no_bins(&mut mem, &mut objc);
 
-        let cpu = cpu::Cpu::new(match options.direct_memory_access {
-            true => Some(&mut mem),
-            false => None,
-        });
+        let use_fastmem = cfg!(unix)
+            && options.direct_memory_access
+            && std::env::var_os("MHP2G_NO_FASTMEM").as_deref() != Some(std::ffi::OsStr::new("1"));
+        if use_fastmem {
+            mem.protect_null_segment();
+        }
+        let cpu = cpu::Cpu::new_with_fastmem(
+            match options.direct_memory_access {
+                true => Some(&mut mem),
+                false => None,
+            },
+            use_fastmem,
+        );
 
         let main_thread = Thread {
             state: ThreadState::Running,
@@ -1034,6 +1062,7 @@ impl Environment {
             dyld: NullableBox::new(dyld),
             cpu: NullableBox::new(cpu),
             jit_pool: None,
+            fast_tls_base: 0,
             current_thread: 0,
             threads: vec![main_thread],
             libc_state: Default::default(),
@@ -1097,6 +1126,7 @@ impl Environment {
             dyld: NullableBox::null(),
             cpu: NullableBox::null(),
             jit_pool: None,
+            fast_tls_base: 0,
             current_thread: 0,
             threads: Vec::new(),
             libc_state: NullableBox::null(),
@@ -1788,6 +1818,11 @@ impl Environment {
         self.threads[self.current_thread].host_context = old_context.take();
         *old_context = Some(new_host_ctx);
         self.current_thread = new_thread;
+        self.cpu
+            .set_thread_id(crate::parallel_jit::fast_tls_addr_for_thread(
+                self.fast_tls_base,
+                new_thread,
+            ));
     }
 
     #[cold]
@@ -1871,7 +1906,17 @@ impl Environment {
                                 crate::parallel_jit::note_svc(svc, symbol);
                             }
                             let trace = crate::network_trace::c_begin(self, symbol);
+                            let svc_started = self.options.performance_test.map(|_| Instant::now());
                             f.call_from_guest(self);
+                            if let Some(svc_started) = svc_started {
+                                let elapsed = svc_started.elapsed();
+                                let perf = &mut self.framework_state.performance;
+                                perf.host_svc += elapsed;
+                                let entry = perf.svc_stats.entry(symbol).or_default();
+                                entry.0 += 1;
+                                entry.1 += elapsed;
+                                perf.thread_cpu.entry(self.current_thread).or_default().1 += 1;
+                            }
                             crate::network_trace::end(self, trace);
                             // Host functions take much longer than a guest
                             // instruction, but don't use up the thread's
@@ -1929,7 +1974,12 @@ impl Environment {
                 let started = self.options.performance_test.map(|_| Instant::now());
                 let state = self.run_guest_code();
                 if let Some(started) = started {
-                    self.framework_state.performance.cpu += started.elapsed();
+                    let elapsed = started.elapsed();
+                    let pc = self.cpu.regs()[cpu::Cpu::PC] & !0xFF;
+                    let perf = &mut self.framework_state.performance;
+                    perf.cpu += elapsed;
+                    perf.thread_cpu.entry(self.current_thread).or_default().0 += elapsed;
+                    *perf.hot_pcs.entry((self.current_thread, pc)).or_default() += elapsed;
                 }
 
                 match self.handle_cpu_state(state) {
@@ -1943,6 +1993,14 @@ impl Environment {
                         self.debug_cpu_error(e);
                     }
                 }
+            }
+            if self.options.performance_test.is_some() {
+                self.framework_state
+                    .performance
+                    .thread_cpu
+                    .entry(self.current_thread)
+                    .or_default()
+                    .2 += 1;
             }
             self.yield_thread(ThreadBlock::NotBlocked);
         }
@@ -1977,6 +2035,14 @@ impl Environment {
                     // Other guest threads need to finish with the workers.
                     context = returned_context;
                     self.cpu.swap_context(&mut context);
+                    if self.options.performance_test.is_some() {
+                        self.framework_state
+                            .performance
+                            .thread_cpu
+                            .entry(self.current_thread)
+                            .or_default()
+                            .2 += 1;
+                    }
                     self.yield_thread(ThreadBlock::NotBlocked);
                     self.cpu.swap_context(&mut context);
                 }
@@ -2203,7 +2269,11 @@ impl Environment {
                 #[cfg(target_os = "android")]
                 let duration = duration.min(Duration::from_millis(16));
                 log_dbg!("All threads blocked/asleep, sleeping for {:?}.", duration);
+                let sleep_started = self.options.performance_test.map(|_| Instant::now());
                 std::thread::sleep(duration);
+                if let Some(sleep_started) = sleep_started {
+                    self.framework_state.performance.idle_sleep += sleep_started.elapsed();
+                }
                 // Try again, there should be some thread awake now (or
                 // there will be soon, since timing is approximate).
                 continue;
@@ -2309,6 +2379,9 @@ impl Drop for Environment {
                 .iter()
                 .all(|thread| thread.host_context.is_none())
         {
+            if self.fast_tls_base != 0 {
+                crate::parallel_jit::clear_fast_tls();
+            }
             ENVIRONMENT_INSTANCE_EXISTS.store(false, std::sync::atomic::Ordering::SeqCst);
             return;
         }
@@ -2328,6 +2401,9 @@ impl Drop for Environment {
                 });
             }
             *self = env;
+        }
+        if self.fast_tls_base != 0 {
+            crate::parallel_jit::clear_fast_tls();
         }
         ENVIRONMENT_INSTANCE_EXISTS.store(false, std::sync::atomic::Ordering::Relaxed);
     }

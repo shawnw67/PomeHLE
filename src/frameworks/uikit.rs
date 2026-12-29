@@ -265,6 +265,19 @@ pub struct State {
     ui_responder: ui_responder::State,
 }
 
+impl State {
+    #[allow(dead_code)]
+    pub(crate) fn first_responder(&self) -> crate::objc::id {
+        self.ui_responder.first_responder
+    }
+}
+
+fn should_defer_touch_event(saw_down: bool, saw_up: bool, next: &crate::window::Event) -> bool {
+    use crate::window::Event;
+    (saw_down && matches!(next, Event::TouchesUp(..)))
+        || (saw_up && matches!(next, Event::TouchesDown(..)))
+}
+
 /// For use by `NSRunLoop`: handles any events that have queued up.
 ///
 /// Returns the next time this function must be called, if any, e.g. the next
@@ -273,8 +286,24 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     use crate::window::Event;
     use crate::window::TextInputEvent;
 
+    // Never collapse opposing touch-phase transitions (Down -> Up or Up -> Down)
+    // into the same run-loop turn: games that poll touch state in a per-frame
+    // timer/CADisplayLink would otherwise miss fast taps completely.
+    let mut saw_touch_down = false;
+    let mut saw_touch_up = false;
+    let mut deferred_touch = false;
+
     // NSRunLoop will never call this function in headless mode.
-    while let Some(event) = env.window_mut().pop_event() {
+    loop {
+        if let Some(next) = env.window().peek_event() {
+            if should_defer_touch_event(saw_touch_down, saw_touch_up, next) {
+                deferred_touch = true;
+                break;
+            }
+        }
+        let Some(event) = env.window_mut().pop_event() else {
+            break;
+        };
         match event {
             Event::Quit => {
                 echo!("User requested quit, exiting.");
@@ -285,8 +314,14 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                 }
                 ui_application::exit(env);
             }
-            Event::TouchesDown(..) | Event::TouchesMove(..) | Event::TouchesUp(..) => {
-                ui_touch::handle_event(env, event)
+            Event::TouchesDown(..) => {
+                saw_touch_down = true;
+                ui_touch::handle_event(env, event);
+            }
+            Event::TouchesMove(..) => ui_touch::handle_event(env, event),
+            Event::TouchesUp(..) => {
+                saw_touch_up = true;
+                ui_touch::handle_event(env, event);
             }
             Event::AppWillResignActive => {
                 // Getting this event means PomeHLE is becoming inactive, e.g.
@@ -357,5 +392,28 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
         }
     }
 
-    ui_accelerometer::handle_accelerometer(env)
+    let accel_due = ui_accelerometer::handle_accelerometer(env);
+    if deferred_touch {
+        let now = Instant::now();
+        Some(accel_due.map_or(now, |due| due.min(now)))
+    } else {
+        accel_due
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn touch_phase_transitions_defer_opposing_phase_to_next_turn() {
+    use crate::window::Event;
+    use std::collections::HashMap;
+    let down = Event::TouchesDown(HashMap::new());
+    let mov = Event::TouchesMove(HashMap::new());
+    let up = Event::TouchesUp(HashMap::new());
+
+    assert!(should_defer_touch_event(true, false, &up));
+    assert!(should_defer_touch_event(false, true, &down));
+    assert!(!should_defer_touch_event(true, false, &down));
+    assert!(!should_defer_touch_event(true, false, &mov));
+    assert!(!should_defer_touch_event(false, false, &up));
+    assert!(!should_defer_touch_event(false, true, &up));
 }

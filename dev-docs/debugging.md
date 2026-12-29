@@ -1,6 +1,6 @@
 # Debugging PomeHLE
 
-See also `BUILDING.md`.
+See also [the building guide](building.md).
 
 ## Logging
 
@@ -20,7 +20,7 @@ The `RUST_BACKTRACE=1` environment variable is always helpful. You'll probably w
 PomeHLE will print the basic registers (r0-r13, SP, LR, PC) and a basic stack trace (using frame pointers) for the current thread when a panic occurs. To make sense of the result, you will probably want to open the app binary in Ghidra or another reverse-engineering tool.
 
 ## Dumping classes/selectors/function symbols from binaries
-The `--dump=linking-info` flag dumps information about the classes, selectors, and lazy symbols (functions) that are requested by the binary, and how PomeHLE is handling them. This is output to the file specified by `--dump-file=` (which defaults to the {running directory}/DUMP.txt.
+The `--dump=linking-info` flag dumps information about the classes, selectors, and lazy symbols (functions) that are requested by the binary, and how PomeHLE is handling them. This is output to the file specified by `--dump-file=` (which defaults to `DUMP.txt` in the working directory).
 
 The most useful application for this is determining which classes/selectors/functions that (might) be needed by an application are not implemented by PomeHLE. This can be checked with `dev-scripts/log_unimplemented.sh [name of app to check]` (make sure `jq` is installed!).
 
@@ -70,7 +70,7 @@ GDB seems to [mostly](https://sourceware.org/bugzilla/show_bug.cgi?id=30385) und
 
 PomeHLE only communicates with GDB while execution is paused. Beyond being paused when you initially connect, it is also paused when certain CPU errors occur, or after stepping (resuming execution for a single instruction). Breakpoints are a useful way to force execution to pause at convenient locations. Another option is to press the F12 key while you have the PomeHLE window in focus, which will make PomeHLE pause during the next NSRunLoop iteration. If the app fails to return to the NSRunLoop then this won't be useful.
 
-By default, GDB expects that other threads will also run while stepping/continuing, and PomeHLE respects that behaviour. To it set it so that only the "focused" thread will run, use `set scheduler-locking off` or `set scheduler-locking step` (the latter will run all threads while continuing but not while stepping).
+By default, GDB expects that other threads will also run while stepping/continuing, and PomeHLE respects that behaviour. To restrict execution to the "focused" thread, use `set scheduler-locking on` (or `set scheduler-locking step` to restrict only stepping).
 ## Graphics debugging
 
 [apitrace](https://apitrace.github.io/) is invaluable for figuring out OpenGL-related issues.

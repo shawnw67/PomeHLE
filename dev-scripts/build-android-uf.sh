@@ -57,7 +57,10 @@ cp app/build/outputs/apk/release/app-release.apk "$OUT"
 # sign with V1 + V2 + V3 via apksigner so OEM installers and sideloading tools
 # that check V1/V2 signatures accept the APK without requiring re-signing.
 APKSIGNER="$(find "${ANDROID_HOME:-$HOME/Library/Android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
-if [ -n "$APKSIGNER" ]; then
+if [ -z "$APKSIGNER" ]; then
+    echo "Android build tools missing" >&2
+    exit 1
+else
     "$APKSIGNER" sign \
         --v1-signing-enabled true \
         --v2-signing-enabled true \
@@ -70,4 +73,7 @@ if [ -n "$APKSIGNER" ]; then
 fi
 
 echo
+python3 "$ROOT/dev-scripts/repo_checks.py" --verify-apk "$OUT" \
+    "${CARGO_TARGET_DIR:-$ROOT/target}/aarch64-linux-android/release/libPomeHLE.so" \
+    "$(dirname "$APKSIGNER")"
 echo "Built $OUT"

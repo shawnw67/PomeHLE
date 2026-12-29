@@ -251,7 +251,7 @@ const GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::MAX_TEXTURE_SIZE, ParamType::Int, 1),
     (gl21::MAX_TEXTURE_STACK_DEPTH, ParamType::Int, 1),
     (gl21::MAX_TEXTURE_UNITS, ParamType::Int, 1),
-    (gl21::MAX_VIEWPORT_DIMS, ParamType::Int, 1),
+    (gl21::MAX_VIEWPORT_DIMS, ParamType::Int, 2),
     (gl21::MODELVIEW_MATRIX, ParamType::Float, 16),
     (gl21::MODELVIEW_STACK_DEPTH, ParamType::Int, 1),
     (gl21::MULTISAMPLE, ParamType::Boolean, 1),
@@ -441,6 +441,32 @@ const TEX_PARAMS: ParamTable = ParamTable(&[
     (gl21::MAX_TEXTURE_MAX_ANISOTROPY_EXT, ParamType::Float, 1),
 ]);
 
+/// Client array sizes for ES1 vector parameters. The only variable-length
+/// entry, COMPRESSED_TEXTURE_FORMATS, is queried from the active driver.
+#[cfg(any(target_os = "android", target_os = "macos"))]
+pub(crate) fn param_components(pname: GLenum) -> usize {
+    // ES1 extensions absent from the desktop GL 2.1 state table.
+    match pname {
+        0x898d..=0x898f => return 16, // OES_matrix_get
+        0x8b9d => return 4,           // TEXTURE_CROP_RECT_OES
+        _ => {}
+    }
+    [
+        &GET_PARAMS,
+        &POINT_PARAMS,
+        &FOG_PARAMS,
+        &LIGHT_PARAMS,
+        &LIGHT_MODEL_PARAMS,
+        &MATERIAL_PARAMS,
+        &TEX_ENV_PARAMS,
+        &TEX_PARAMS,
+    ]
+    .into_iter()
+    .flat_map(|table| table.0)
+    .find_map(|&(key, _, n)| (key == pname).then_some(usize::from(n)))
+    .unwrap_or(1)
+}
+
 const UNSUPPORTED_TEX_PARAMS: ParamTable =
     ParamTable(&[(gl21::TEXTURE_MAX_LEVEL, ParamType::Float, 1)]);
 
@@ -534,6 +560,13 @@ pub struct GLES1OnGL2State {
     palette_index_state: MatrixArrayPointerState,
 }
 
+#[cfg(target_os = "macos")]
+impl GLES1OnGL2State {
+    pub(crate) fn current(&mut self) -> GLES1OnGL2<'_> {
+        GLES1OnGL2 { state: self }
+    }
+}
+
 pub struct GLES1OnGL2Context {
     /// Drawable for an ES 2.0 context (see [Self::new_programmable]).
     offscreen_window: Option<sdl2::video::Window>,
@@ -566,7 +599,7 @@ impl GLES1OnGL2Context {
 
 /// Build the initial backend state. Centralised so both context constructors
 /// stay in sync as fields are added.
-fn new_gles1_on_gl2_state() -> GLES1OnGL2State {
+pub(crate) fn new_gles1_on_gl2_state() -> GLES1OnGL2State {
     GLES1OnGL2State {
         programmable: false,
         pointer_is_fixed_point: [false; ARRAYS.len()],
@@ -1652,7 +1685,6 @@ impl GLES for GLES1OnGL2<'_> {
     }
     unsafe fn GetTexEnvxv(&mut self, target: GLenum, pname: GLenum, params: *mut GLfixed) {
         let (type_, count) = TEX_ENV_PARAMS.get_type_info(pname);
-        assert_eq!(target, gl21::TEXTURE_ENV);
         // Desktop GL 2.1 doesn't have an `x`-typed `glGetTexEnv` entry point
         // (fixed-point is ES-only), so query through the float/int path and
         // convert per the ES 1.1 conversion rules.
@@ -1700,10 +1732,6 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::GetTexParameterfv(target, pname, params);
     }
     unsafe fn GetTexParameterxv(&mut self, target: GLenum, pname: GLenum, params: *mut GLfixed) {
-        assert!(is_valid_texture_binding_target(
-            self.state.programmable,
-            target
-        ));
         let (type_, count) = TEX_PARAMS.get_type_info(pname);
         match type_ {
             ParamType::Float | ParamType::FloatSpecial => {
@@ -1770,7 +1798,6 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::GetMaterialfv(face, pname, params)
     }
     unsafe fn GetMaterialxv(&mut self, face: GLenum, pname: GLenum, params: *mut GLfixed) {
-        assert!(face == gl21::FRONT || face == gl21::BACK);
         let (_type, count) = MATERIAL_PARAMS.get_type_info(pname);
         let mut tmp = [0f32; 16];
         let slice = &mut tmp[..count as usize];
@@ -1887,10 +1914,6 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::ColorMask(red, green, blue, alpha)
     }
     unsafe fn ClipPlanef(&mut self, plane: GLenum, equation: *const GLfloat) {
-        let mut max_planes = 0;
-        gl21::GetIntegerv(gl21::MAX_CLIP_PLANES, &mut max_planes);
-        assert!(gl21::CLIP_PLANE0 <= plane && plane < (gl21::CLIP_PLANE0 + max_planes as u32));
-
         let mut equation_double: [GLdouble; 4] = [0.0; 4];
         #[allow(clippy::needless_range_loop)]
         for i in 0..4 {
@@ -1899,10 +1922,6 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::ClipPlane(plane, &equation_double as _)
     }
     unsafe fn ClipPlanex(&mut self, plane: GLenum, equation: *const GLfixed) {
-        let mut max_planes = 0;
-        gl21::GetIntegerv(gl21::MAX_CLIP_PLANES, &mut max_planes);
-        assert!(gl21::CLIP_PLANE0 <= plane && plane < (gl21::CLIP_PLANE0 + max_planes as u32));
-
         let mut equation_double: [GLdouble; 4] = [0.0; 4];
         #[allow(clippy::needless_range_loop)]
         for i in 0..4 {
@@ -2139,7 +2158,6 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::Materialf(face, pname, param);
     }
     unsafe fn Materialx(&mut self, face: GLenum, pname: GLenum, param: GLfixed) {
-        assert!(face == gl21::FRONT_AND_BACK);
         MATERIAL_PARAMS.setx(
             |param| gl21::Materialf(face, pname, param),
             |_| unreachable!(), // no integer parameters exist
@@ -2162,7 +2180,6 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::Materialfv(face, pname, params);
     }
     unsafe fn Materialxv(&mut self, face: GLenum, pname: GLenum, params: *const GLfixed) {
-        assert!(face == gl21::FRONT_AND_BACK);
         MATERIAL_PARAMS.setxv(
             |params| gl21::Materialfv(face, pname, params),
             |_| unreachable!(), // no integer parameters exist
@@ -2586,10 +2603,6 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::TexParameterf(target, pname, param);
     }
     unsafe fn TexParameterx(&mut self, target: GLenum, pname: GLenum, param: GLfixed) {
-        assert!(is_valid_texture_binding_target(
-            self.state.programmable,
-            target
-        ));
         TEX_PARAMS.setx(
             |param| gl21::TexParameterf(target, pname, param),
             |param| gl21::TexParameteri(target, pname, param),
@@ -2614,10 +2627,6 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::TexParameterfv(target, pname, params);
     }
     unsafe fn TexParameterxv(&mut self, target: GLenum, pname: GLenum, params: *const GLfixed) {
-        assert!(is_valid_texture_binding_target(
-            self.state.programmable,
-            target
-        ));
         TEX_PARAMS.setxv(
             |params| gl21::TexParameterfv(target, pname, params),
             |params| gl21::TexParameteriv(target, pname, params),
@@ -2984,12 +2993,7 @@ impl GLES for GLES1OnGL2<'_> {
                 pname,
                 param,
             ),
-            gl21::TEXTURE_FILTER_CONTROL_EXT => {
-                assert!(pname == gl21::TEXTURE_LOD_BIAS_EXT);
-                gl21::TexEnvf(target, pname, fixed_to_float(param))
-            }
-            gl21::POINT_SPRITE => {
-                assert!(pname == gl21::COORD_REPLACE);
+            gl21::TEXTURE_FILTER_CONTROL_EXT | gl21::POINT_SPRITE => {
                 gl21::TexEnvf(target, pname, fixed_to_float(param))
             }
             _ => {
@@ -3076,13 +3080,7 @@ impl GLES for GLES1OnGL2<'_> {
                 pname,
                 params,
             ),
-            gl21::TEXTURE_FILTER_CONTROL_EXT => {
-                assert!(pname == gl21::TEXTURE_LOD_BIAS_EXT);
-                let param = fixed_to_float(params.read());
-                gl21::TexEnvfv(target, pname, &param)
-            }
-            gl21::POINT_SPRITE => {
-                assert!(pname == gl21::COORD_REPLACE);
+            gl21::TEXTURE_FILTER_CONTROL_EXT | gl21::POINT_SPRITE => {
                 let param = fixed_to_float(params.read());
                 gl21::TexEnvfv(target, pname, &param)
             }

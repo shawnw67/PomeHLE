@@ -2593,10 +2593,10 @@ fn sanitize_glsl_identifiers(glsl: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const VERTEX: &str = r#"#include <metal_stdlib>
+    pub(crate) const VERTEX: &str = r#"#include <metal_stdlib>
 #include <metal_texture>
 using namespace metal;
 struct VGlobals_Type
@@ -2634,7 +2634,7 @@ vertex Mtl_VertexOut xlatMtlMain(
 }
 "#;
 
-    const FRAGMENT: &str = r#"#include <metal_stdlib>
+    pub(crate) const FRAGMENT: &str = r#"#include <metal_stdlib>
 #include <metal_texture>
 using namespace metal;
 #ifndef XLT_REMAP_O

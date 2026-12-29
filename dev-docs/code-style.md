@@ -1,42 +1,14 @@
 # PomeHLE coding style guide
 
-This guide exists to give you some idea of what code in PomeHLE should look like, and where possible, why. It should help you to write code that will pass code review, and help you to review others' code.
-
-## PomeHLE's unique requirements
-
-PomeHLE is a bridge between worlds: Objective-C versus Rust, guest code versus host code, 32-bit versus 64-bit, iPhone OS-exclusive APIs versus cross-platform open-source stuff, etc. This is true even for components written purely in one language. The coding style is necessarily a compromise between these worlds.
-
-## Code formatting
-
-Rust code is formatted with the standard Rust style and `rustfmt` can be used to reformat it. C and C++ code is formatted with the default style for `clang-format`. `dev-scripts/format.sh` will run both formatters.
-
-Unfortunately, **`rustfmt` does not understand PomeHLE's Objective-C macros**, so code inside `objc_classes!` and use of `msg!`, `msg_class!` and `msg_super!` must be manually formatted at the moment.
+*On-demand human contributor reference; not auto-loaded into agent context. `dev-scripts/format.sh` and `dev-scripts/lint.sh` are authoritative for formatting; review formatting inside Objective-C macros manually.*
 
 ## Comments
 
 PomeHLE does not use the `/* */` syntax for multiple-line comments, with the sole exception of the “This Source Code Form is subject to […]” license header, which should be the first comment in every file.
 
-`//` syntax should be used for a short comment at the end of a line, a comment that has its own line, or for one line out of many for a multiple-line comment. Lines containing `//` comments must not exceed 80 characters, including whitespace before the `//`. This rule is enforced by `dev-script/lint.sh`.
-
 `/* */` can be used for tiny in-line comments to indicate the names of parameters when calling a function, or to comment on their values. This is often done for boolean parameters and others which don't have an obvious meaning otherwise, e.g. `do_something(/* asynchronously: */ true)`.
 
 ## Naming things
-
-There are many places in code where you have to give something a name:
-
-```rust
-fn foo_bar() {}         // function named foo_bar
-const FOO_BAR: i32 = 1; // constant named FOO_BAR
-struct FooBar {}        // struct named FooBar
-// …
-```
-
-PomeHLE has two main approaches to naming things:
-
-* PomeHLE implements many frameworks and libraries that can be used by the guest app (e.g. UIKit, OpenGL ES 1.1, the C standard library, and the Objective-C runtime). These frameworks/libraries have APIs and ABIs that define functions, constants, types, classes, methods and so on, and all these things have names. Let's call these “external names”. Where possible and appropriate, PomeHLE's implementations of these will have the same name as in the original API/ABI, and in their original forms (if the original is `kNSFooBar`, it won't be renamed to Rust-style `K_NS_FOO_BAR`, etc.).
-* PomeHLE internal code that is not _directly_ exposed to the guest app should use original names, to avoid [copyright concerns](../CONTRIBUTING.md#copyright-and-reverse-engineering), and generally follow the [naming conventions from the Rust API Guidelines](https://rust-lang.github.io/api-guidelines/naming.html). Let's call these “internal names”.
-
-It's not always clear which rule applies though, so here's some more specific guidelines:
 
 * Names that are part of the ABI must match external names exactly, otherwise PomeHLE won't work. The main examples of these are the strings used in `FunctionExports`, `ConstantExports` and `ClassExports` lists, and Objective-C class names and selectors.
   * If you have no choice but to expose a _PomeHLE-specific_ internal detail through the ABI, don't pick a name that looks like it might be external. Use a prefix like `_PomeHLE_` to make it clear that the name originates from PomeHLE, and to prevent potential conflicts with names coming from the guest app.

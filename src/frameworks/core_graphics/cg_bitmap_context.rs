@@ -10,9 +10,9 @@ use super::cg_color_space::{
     kCGColorSpaceGenericGray, kCGColorSpaceGenericRGB, CGColorSpaceHostObject, CGColorSpaceRef,
 };
 use super::cg_context::{
-    kCGBlendModeCopy, kCGBlendModeDarken, kCGBlendModeLighten, kCGBlendModeMultiply,
-    kCGBlendModeNormal, kCGBlendModeScreen, CGBlendMode, CGContextHostObject, CGContextRef,
-    CGContextSubclass,
+    kCGBlendModeClear, kCGBlendModeCopy, kCGBlendModeDarken, kCGBlendModeLighten,
+    kCGBlendModeMultiply, kCGBlendModeNormal, kCGBlendModeScreen, CGBlendMode, CGContextHostObject,
+    CGContextRef, CGContextSubclass,
 };
 use super::cg_gradient::{
     kCGGradientDrawsAfterEndLocation, kCGGradientDrawsBeforeStartLocation,
@@ -360,7 +360,9 @@ fn blend_straight(
     fg: (f32, f32, f32, f32),
     blend_mode: CGBlendMode,
 ) -> (f32, f32, f32, f32) {
-    assert_eq!(blend_mode, kCGBlendModeNormal); // TODO
+    if blend_mode != kCGBlendModeNormal {
+        log_once!("TODO: unsupported CGBlendMode in blend_straight");
+    }
     if fg.3 == 0.0 {
         // If fg.3 == 0.0 we attempt to blend fully transparent color.
         bg
@@ -384,9 +386,6 @@ fn blend_premultiplied(
     fg: (f32, f32, f32, f32),
     blend_mode: CGBlendMode,
 ) -> (f32, f32, f32, f32) {
-    if blend_mode == kCGBlendModeCopy {
-        return fg;
-    }
     // Blend
     let blend_res = match blend_mode {
         kCGBlendModeNormal => (bg.3 * fg.0, bg.3 * fg.1, bg.3 * fg.2),
@@ -584,11 +583,14 @@ fn put_pixel(
     let pixel_size = bytes_per_pixel(data);
     let first_component_idx = (y * data.bytes_per_row + x * pixel_size) as usize;
 
-    let bg_pixel = get_pixel(data, pixels, first_component_idx);
-
     // Blending like this must be done in linear RGB, so this must come before
     // gamma encoding.
-    let (r, g, b, a) = if blend {
+    let (r, g, b, a) = if !blend || blend_mode == kCGBlendModeCopy {
+        pixel
+    } else if blend_mode == kCGBlendModeClear {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        let bg_pixel = get_pixel(data, pixels, first_component_idx);
         match data.alpha_info {
             kCGImageAlphaLast | kCGImageAlphaFirst => blend_straight(bg_pixel, pixel, blend_mode),
             kCGImageAlphaPremultipliedLast | kCGImageAlphaPremultipliedFirst => {
@@ -601,12 +603,12 @@ fn put_pixel(
                 pixel.3 + bg_pixel.3 * (1.0 - pixel.3),
             ),
             _ => {
-                assert_eq!(blend_mode, kCGBlendModeNormal); // TODO
+                if blend_mode != kCGBlendModeNormal {
+                    log_once!("TODO: unsupported CGBlendMode on non-alpha CGBitmapContext");
+                }
                 pixel
             }
         }
-    } else {
-        pixel
     };
 
     if data.bits_per_component == 5 {
@@ -1081,8 +1083,10 @@ pub(super) fn fill_rect(env: &mut Environment, context: CGContextRef, rect: CGRe
     // opaque fill in the normal blend mode), compute the pixel's bytes once
     // and copy them, rather than blending and gamma-encoding every pixel.
     // This matters a lot: layers are cleared before every redraw.
-    let independent_of_bg =
-        clear || (color.3 >= 1.0 && drawer.alpha >= 1.0 && drawer.blend_mode == kCGBlendModeNormal);
+    let independent_of_bg = clear
+        || drawer.blend_mode == kCGBlendModeCopy
+        || drawer.blend_mode == kCGBlendModeClear
+        || (color.3 >= 1.0 && drawer.alpha >= 1.0 && drawer.blend_mode == kCGBlendModeNormal);
     if independent_of_bg && drawer.clip.is_empty() {
         if let Some((xs, ys)) = drawer.axis_aligned_coverage(rect) {
             let Some(&first_y) = ys.first() else { return };
@@ -1313,56 +1317,146 @@ pub(super) fn draw_image(
     image: CGImageRef,
 ) {
     let image = cg_image::borrow_image(&env.objc, image);
-
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
+    drawer.draw_image_pixels(image, rect);
+}
 
-    //let _ = std::fs::write(
-    //  format!(
-    //      "image-{:?}-{:?}.data",
-    //      (image as *const _ as *const ()),
-    //      image.dimensions()
-    //  ),
-    //  image.pixels()
-    //);
+impl CGBitmapContextDrawer<'_> {
+    fn draw_image_pixels(&mut self, image: &Image, rect: CGRect) {
+        let (image_width, image_height) = image.dimensions();
+        // Core Graphics writes 0xff to the skipped component when drawing an
+        // image in normal blend mode. Some callers upload the bitmap as RGBA.
+        let opaque_padding = if self.blend_mode == kCGBlendModeNormal {
+            rgb_padding_offset(&self.bitmap_info)
+        } else {
+            None
+        };
 
-    //let _ = std::fs::write(
-    //  format!(
-    //      "bitmap-{:?}-{:?}-before.data",
-    //      (image as *const _ as *const ()),
-    //      (drawer.width(), drawer.height())
-    //  ),
-    //  &drawer.pixels
-    //);
-
-    let (image_width, image_height) = image.dimensions();
-    // Core Graphics writes 0xff to the skipped component when drawing an
-    // image in normal blend mode. Some callers upload the bitmap as RGBA.
-    let opaque_padding = if drawer.blend_mode == kCGBlendModeNormal {
-        rgb_padding_offset(&drawer.bitmap_info)
-    } else {
-        None
-    };
-
-    // TODO: non-nearest-neighbour filtering? (what does CG actually do?)
-
-    for ((x, y), (texel_x, texel_y)) in drawer.iter_transformed_pixels(rect) {
-        let texel_x = (image_width as f32 * texel_x) as i32;
-        // Image is in top-to-bottom order, but the bitmap is bottom-to-top
-        let texel_y = (image_height as f32 * (1.0 - texel_y)) as i32;
-        // FIXME: might need alpha format conversion here
-        if let Some(color) = image.get_pixel((texel_x, texel_y)) {
-            drawer.put_pixel_with_padding((x, y), color, /* blend: */ true, opaque_padding);
+        // Fast path for axis-aligned Copy or Normal draws into 8-bit RGB/RGBA
+        // bitmaps: image.pixels() is already sRGB RGBA8, so opaque/Copy pixels
+        // bypass gamma decode/encode and transparent Normal pixels are skipped.
+        if matches!(self.blend_mode, kCGBlendModeCopy | kCGBlendModeNormal)
+            && self.alpha >= 1.0
+            && self.clip.is_empty()
+            && self.bitmap_info.bits_per_component == 8
+            && self.bitmap_info.alpha_info != kCGImageAlphaOnly
+        {
+            if let Some((xs, ys)) = self.axis_aligned_coverage(rect) {
+                if !xs.is_empty() && !ys.is_empty() {
+                    let inv = self.transform.invert();
+                    let src_pixels = image.pixels();
+                    let img_w = image_width as usize;
+                    let img_h = image_height as usize;
+                    let bpp = bytes_per_pixel(&self.bitmap_info) as usize;
+                    let offsets = pixel_offsets(&self.bitmap_info);
+                    let ref_y = ys[0] as f32 + 0.5;
+                    let ref_x = xs[0] as f32 + 0.5;
+                    let src_xs: Vec<Option<usize>> = xs
+                        .iter()
+                        .map(|&x| {
+                            let p = inv.apply_to_point(CGPoint {
+                                x: x as f32 + 0.5,
+                                y: ref_y,
+                            });
+                            let tx = (image_width as f32
+                                * ((p.x - rect.origin.x) / rect.size.width))
+                                as i32;
+                            (tx >= 0 && (tx as usize) < img_w).then_some(tx as usize)
+                        })
+                        .collect();
+                    let src_ys: Vec<Option<usize>> = ys
+                        .iter()
+                        .map(|&y| {
+                            let p = inv.apply_to_point(CGPoint {
+                                x: ref_x,
+                                y: y as f32 + 0.5,
+                            });
+                            let ty = (image_height as f32
+                                * (1.0 - (p.y - rect.origin.y) / rect.size.height))
+                                as i32;
+                            (ty >= 0 && (ty as usize) < img_h).then_some(ty as usize)
+                        })
+                        .collect();
+                    let contiguous_dst_x = xs.last().unwrap() - xs[0] + 1 == xs.len() as i32;
+                    let identity_rgba = bpp == 4 && offsets == (0, 1, 2, Some(3));
+                    let contiguous_src_x = contiguous_dst_x
+                        && src_xs.first().and_then(|&v| v).is_some_and(|first| {
+                            src_xs
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &v)| v == Some(first + i))
+                        });
+                    let direct_row_memcpy = identity_rgba
+                        && contiguous_src_x
+                        && (self.blend_mode == kCGBlendModeCopy || !image.has_alpha());
+                    let is_copy = self.blend_mode == kCGBlendModeCopy;
+                    for (&y, &src_y_opt) in ys.iter().zip(src_ys.iter()) {
+                        let Some(sy) = src_y_opt else { continue };
+                        let src_row = &src_pixels[sy * img_w * 4..(sy + 1) * img_w * 4];
+                        if direct_row_memcpy {
+                            let sx0 = src_xs[0].unwrap();
+                            let dst_start = self.pixel_index(xs[0], y);
+                            let byte_len = xs.len() * 4;
+                            self.pixels[dst_start..dst_start + byte_len]
+                                .copy_from_slice(&src_row[sx0 * 4..sx0 * 4 + byte_len]);
+                            continue;
+                        }
+                        for (&x, &src_x_opt) in xs.iter().zip(src_xs.iter()) {
+                            let Some(sx) = src_x_opt else { continue };
+                            let s = &src_row[sx * 4..sx * 4 + 4];
+                            if is_copy || offsets.3.is_none() || s[3] == 255 {
+                                let d = self.pixel_index(x, y);
+                                self.pixels[d + offsets.0] = s[0];
+                                self.pixels[d + offsets.1] = s[1];
+                                self.pixels[d + offsets.2] = s[2];
+                                if let Some(a_off) = offsets.3 {
+                                    self.pixels[d + a_off] = s[3];
+                                }
+                                if let Some(pad) = opaque_padding {
+                                    self.pixels[d + pad] = 255;
+                                }
+                            } else if s != [0, 0, 0, 0] {
+                                let color = (
+                                    gamma_decode_u8(s[0]),
+                                    gamma_decode_u8(s[1]),
+                                    gamma_decode_u8(s[2]),
+                                    s[3] as f32 / 255.0,
+                                );
+                                self.put_pixel_with_padding(
+                                    (x, y),
+                                    color,
+                                    /* blend: */ true,
+                                    opaque_padding,
+                                );
+                            }
+                        }
+                    }
+                }
+                return;
+            }
         }
+
+        self.draw_image_pixels_general(image, rect, opaque_padding);
     }
 
-    //let _ = std::fs::write(
-    //  format!(
-    //      "bitmap-{:?}-{:?}-after.data",
-    //      (image as *const _ as *const ()),
-    //      (drawer.width(), drawer.height())
-    //  ),
-    //  &drawer.pixels
-    //);
+    fn draw_image_pixels_general(
+        &mut self,
+        image: &Image,
+        rect: CGRect,
+        opaque_padding: Option<usize>,
+    ) {
+        let (image_width, image_height) = image.dimensions();
+        // TODO: non-nearest-neighbour filtering? (what does CG actually do?)
+        for ((x, y), (texel_x, texel_y)) in self.iter_transformed_pixels(rect) {
+            let texel_x = (image_width as f32 * texel_x) as i32;
+            // Image is in top-to-bottom order, but the bitmap is bottom-to-top
+            let texel_y = (image_height as f32 * (1.0 - texel_y)) as i32;
+            // FIXME: might need alpha format conversion here
+            if let Some(color) = image.get_pixel((texel_x, texel_y)) {
+                self.put_pixel_with_padding((x, y), color, /* blend: */ true, opaque_padding);
+            }
+        }
+    }
 }
 
 /// Used by Core Animation for layer backing stores. See
@@ -1502,5 +1596,131 @@ fn image_draw_writes_skipped_rgb_byte_in_bitmap_order() {
         );
         assert_eq!(&pixels[..4], &expected);
         assert_eq!(&pixels[4..], &[0x36; 4]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_and_clear_blend_modes_handle_alpha_and_non_alpha_bitmaps() {
+    for alpha_info in [kCGImageAlphaPremultipliedLast, kCGImageAlphaNoneSkipLast] {
+        let data = CGBitmapContextData {
+            data: crate::mem::Ptr::null(),
+            data_is_owned: false,
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            bytes_per_row: 8,
+            color_space: kCGColorSpaceGenericRGB,
+            alpha_info,
+            little_endian: false,
+            y_down: true,
+            layout: None,
+        }
+        .with_layout();
+        let mut pixels = [0xaa; 8];
+        put_pixel(
+            &data,
+            &mut pixels,
+            (0, 0),
+            (
+                gamma_decode_u8(12),
+                gamma_decode_u8(34),
+                gamma_decode_u8(56),
+                128.0 / 255.0,
+            ),
+            true,
+            kCGBlendModeCopy,
+            None,
+        );
+        put_pixel(
+            &data,
+            &mut pixels,
+            (1, 0),
+            (1.0, 1.0, 1.0, 1.0),
+            true,
+            kCGBlendModeClear,
+            None,
+        );
+        assert_eq!(&pixels[0..3], &[12, 34, 56]);
+        if alpha_info == kCGImageAlphaPremultipliedLast {
+            assert_eq!(pixels[3], 128);
+            assert_eq!(&pixels[4..8], &[0, 0, 0, 0]);
+        } else {
+            assert_eq!(pixels[3], 0xaa);
+            assert_eq!(&pixels[4..7], &[0, 0, 0]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn draw_image_fast_path_matches_general_path() {
+    // 2x2 image containing opaque, transparent, and semi-transparent pixels.
+    let img = Image::from_pixels(
+        2,
+        2,
+        vec![
+            200, 100, 50, 255, // opaque
+            10, 20, 30, 0, // transparent
+            120, 60, 30, 128, // semi-transparent
+            255, 255, 255, 255, // opaque white
+        ],
+    );
+    let rect = CGRect {
+        origin: CGPoint { x: 1.0, y: 1.0 },
+        size: CGSize {
+            width: 2.0,
+            height: 2.0,
+        },
+    };
+    fn make_drawer(
+        pixels: &mut [u8],
+        alpha_info: CGImageAlphaInfo,
+        blend_mode: CGBlendMode,
+        y_down: bool,
+    ) -> CGBitmapContextDrawer<'_> {
+        CGBitmapContextDrawer {
+            bitmap_info: CGBitmapContextData {
+                data: crate::mem::Ptr::null(),
+                data_is_owned: false,
+                width: 4,
+                height: 4,
+                bits_per_component: 8,
+                bytes_per_row: 16,
+                color_space: kCGColorSpaceGenericRGB,
+                alpha_info,
+                little_endian: false,
+                layout: None,
+                y_down,
+            }
+            .with_layout(),
+            rgb_fill_color: (0.0, 0.0, 0.0, 0.0),
+            blend_mode,
+            alpha: 1.0,
+            transform: CGAffineTransformIdentity,
+            clip: Vec::new(),
+            pixels,
+        }
+    }
+    for blend_mode in [kCGBlendModeCopy, kCGBlendModeNormal] {
+        for alpha_info in [kCGImageAlphaPremultipliedLast, kCGImageAlphaNoneSkipLast] {
+            for y_down in [false, true] {
+                let mut fast_pixels = vec![0x40u8; 4 * 4 * 4];
+                let mut slow_pixels = fast_pixels.clone();
+                let mut fast_drawer = make_drawer(&mut fast_pixels, alpha_info, blend_mode, y_down);
+                fast_drawer.draw_image_pixels(&img, rect);
+                let mut slow_drawer = make_drawer(&mut slow_pixels, alpha_info, blend_mode, y_down);
+                let opaque_padding = if blend_mode == kCGBlendModeNormal {
+                    rgb_padding_offset(&slow_drawer.bitmap_info)
+                } else {
+                    None
+                };
+                slow_drawer.draw_image_pixels_general(&img, rect, opaque_padding);
+                assert_eq!(
+                    fast_pixels, slow_pixels,
+                    "mismatch for blend_mode={blend_mode} alpha_info={alpha_info} y_down={y_down}"
+                );
+            }
+        }
     }
 }

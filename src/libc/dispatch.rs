@@ -384,45 +384,84 @@ fn block_method_signature(env: &Environment, block: id) -> Option<String> {
         // Skip type qualifiers.
         while "rnNoORV".contains(c) {
             i += 1;
-            if i >= bytes.len() { break; }
+            if i >= bytes.len() {
+                break;
+            }
             c = bytes[i] as char;
         }
-        if i >= bytes.len() { break; }
+        if i >= bytes.len() {
+            break;
+        }
         let type_char = match c {
             '@' => {
                 // @"ClassName" or @?<...> or plain @ / @?
                 i += 1;
                 if i < bytes.len() && bytes[i] == b'"' {
-                    while i < bytes.len() && bytes[i] != b'"' { i += 1; }
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += 1;
+                    }
                     i += 1;
                 } else if i < bytes.len() && bytes[i] == b'?' {
                     i += 1;
                     if i < bytes.len() && bytes[i] == b'<' {
                         let mut depth = 0;
                         while i < bytes.len() {
-                            match bytes[i] { b'<' => depth += 1, b'>' => { depth -= 1; if depth == 0 { i += 1; break; } } _ => {} }
+                            match bytes[i] {
+                                b'<' => depth += 1,
+                                b'>' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        i += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
                             i += 1;
                         }
                     }
                 }
                 '@'
             }
-            '^' => { i += 1; if i < bytes.len() { i += 1; } '^' }
-            '{' | '(' | '[' => {
-                let (open, close) = match c { '{' => (b'{', b'}'), '(' => (b'(', b')'), _ => (b'[', b']') };
-                let mut depth = 0;
-                while i < bytes.len() {
-                    if bytes[i] == open { depth += 1; }
-                    if bytes[i] == close { depth -= 1; if depth == 0 { i += 1; break; } }
+            '^' => {
+                i += 1;
+                if i < bytes.len() {
                     i += 1;
                 }
                 '^'
             }
-            _ => { i += 1; c }
+            '{' | '(' | '[' => {
+                let (open, close) = match c {
+                    '{' => (b'{', b'}'),
+                    '(' => (b'(', b')'),
+                    _ => (b'[', b']'),
+                };
+                let mut depth = 0;
+                while i < bytes.len() {
+                    if bytes[i] == open {
+                        depth += 1;
+                    }
+                    if bytes[i] == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                '^'
+            }
+            _ => {
+                i += 1;
+                c
+            }
         };
         // Offset digits.
         let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
         let offset: usize = sig[start..i].parse().unwrap_or(0);
         tokens.push((type_char, offset));
     }
@@ -435,7 +474,11 @@ fn block_method_signature(env: &Environment, block: id) -> Option<String> {
     let total = 8 + 4 * args.len();
     let mut out = format!("{return_type}{total}@0:4");
     for (idx, (t, _)) in args.iter().enumerate() {
-        let t = if "v@:#*cCsSiIlLqQfdB^".contains(*t) { *t } else { '@' };
+        let t = if "v@:#*cCsSiIlLqQfdB^".contains(*t) {
+            *t
+        } else {
+            '@'
+        };
         out.push_str(&format!("{t}{}", 8 + 4 * idx));
     }
     Some(out)

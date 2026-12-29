@@ -15,6 +15,15 @@ tag="${1:?Usage: upload-release-draft.sh TAG APK_PATH}"
 apk="${2:?Usage: upload-release-draft.sh TAG APK_PATH}"
 : "${GH_REPO:?GH_REPO must name the destination repository}"
 
+if [[ ! "$GH_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    echo "Expected a GitHub owner/repository" >&2
+    exit 1
+fi
+if [[ "$(printf '%s' "$GH_REPO" | tr '[:upper:]' '[:lower:]')" == "touchhle/touchhle" ]]; then
+    echo "Refusing to upload fork builds to upstream" >&2
+    exit 1
+fi
+
 if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$ ]]; then
     echo "Not a supported version tag: $tag" >&2
     exit 1
@@ -36,6 +45,7 @@ fi
 
 api="https://api.github.com/repos/$GH_REPO"
 asset_name="$(basename "$apk")"
+asset_q="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$asset_name")"
 
 # Find the release for this tag (the tag endpoint doesn't return drafts, so
 # list the releases instead); create a draft if there is none yet.
@@ -52,7 +62,7 @@ if [[ -z "$release_json" ]]; then
         -H "Accept: application/vnd.github+json" -d "$body" "$api/releases")"
 fi
 
-if [[ "$(echo "$release_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("draft"))')" != "True" ]]; then
+if [[ "$(echo "$release_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("yes" if isinstance(d, dict) and d.get("draft") is True and isinstance(d.get("id"), int) else "no")')" != "yes" ]]; then
     echo "Release $tag is already published, or couldn't be created; refusing to change its assets." >&2
     echo "$release_json" >&2
     exit 1
@@ -75,6 +85,6 @@ fi
 uploaded="$(curl -sS -X POST -H "Authorization: Bearer $token" \
     -H "Content-Type: application/vnd.android.package-archive" \
     --data-binary "@$apk" \
-    "https://uploads.github.com/repos/$GH_REPO/releases/$release_id/assets?name=$asset_name")"
+    "https://uploads.github.com/repos/$GH_REPO/releases/$release_id/assets?name=$asset_q")"
 echo "Uploaded: $(echo "$uploaded" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')"
 echo "Draft release ready: https://github.com/$GH_REPO/releases/tag/$tag"

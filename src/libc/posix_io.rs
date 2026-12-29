@@ -494,6 +494,20 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
     res
 }
 
+pub(super) fn read_byte(env: &mut Environment, fd: FileDescriptor) -> Option<u8> {
+    set_errno(env, 0);
+    let file = env.libc_state.posix_io.file_for_fd(fd)?;
+    let mut byte = [0u8; 1];
+    match file.file.read(&mut byte) {
+        Ok(1) => Some(byte[0]),
+        Ok(_) => {
+            file.reached_eof = true;
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 pub fn read(
     env: &mut Environment,
     fd: FileDescriptor,
@@ -1640,6 +1654,22 @@ pub fn is_socket(env: &mut Environment, fd: FileDescriptor) -> bool {
         .get(fd_to_file_idx(fd))
         .and_then(|f| f.as_ref())
         .is_some_and(|f| matches!(f.file, GuestFile::Socket))
+}
+
+/// Returns whether `fd` refers to an open file descriptor (including stdio and
+/// sockets). Used by `select()` to distinguish regular files from `EBADF`.
+pub fn is_open_fd(env: &Environment, fd: FileDescriptor) -> bool {
+    if (0..NORMAL_FILENO_BASE).contains(&fd) {
+        return true;
+    }
+    if fd < NORMAL_FILENO_BASE {
+        return false;
+    }
+    env.libc_state
+        .posix_io
+        .files
+        .get(fd_to_file_idx(fd))
+        .is_some_and(|f| f.is_some())
 }
 
 /// Helper function to validate lock, not part of API. Assumes fd is a valid

@@ -299,6 +299,20 @@ impl Options {
     }
 
     pub fn parse_argument(&mut self, arg: &str) -> Result<bool, String> {
+        // Diagnostic environment bridge usable from options files on Android,
+        // where `adb shell` cannot set a child process's environment. Scoped to
+        // POMEHLE_* names so a config line cannot clobber unrelated host state.
+        if let Some(spec) = arg.strip_prefix("--arm64-env=") {
+            let Some((name, value)) = spec.split_once('=') else {
+                return Err("--arm64-env requires NAME=VALUE".to_string());
+            };
+            if !name.starts_with("POMEHLE_") || name.len() == "POMEHLE_".len() {
+                return Err("--arm64-env name must start with POMEHLE_".to_string());
+            }
+            std::env::set_var(name, value);
+            return Ok(true);
+        }
+
         fn parse_degrees(arg: &str, name: &str) -> Result<f32, String> {
             let arg: f32 = arg
                 .parse()
@@ -1112,3 +1126,23 @@ mod device_geometry_options_tests {
 /// Highest iOS version currently exposed by the emulator compatibility layer.
 #[allow(dead_code)]
 pub const LATEST_IOS_VERSION: (i32, i32, i32) = (12, 0, 0);
+
+#[cfg(test)]
+mod arm64_env_bridge_tests {
+    use super::Options;
+
+    #[test]
+    fn arm64_env_bridge_sets_pomehle_env_from_options_arg() {
+        let mut options = Options::default();
+        assert!(options
+            .parse_argument("--arm64-env=POMEHLE_UNIT_BRIDGE_TEST=1")
+            .unwrap());
+        assert_eq!(
+            std::env::var("POMEHLE_UNIT_BRIDGE_TEST").as_deref(),
+            Ok("1")
+        );
+        std::env::remove_var("POMEHLE_UNIT_BRIDGE_TEST");
+        assert!(options.parse_argument("--arm64-env=HOME=/tmp/bad").is_err());
+        assert!(options.parse_argument("--arm64-env=invalid").is_err());
+    }
+}

@@ -13,6 +13,34 @@ import json
 from pathlib import Path
 
 
+def valid_record(record):
+    if not isinstance(record, dict) or not isinstance(record.get("event"), str):
+        return False
+    details = record.get("details")
+    if not isinstance(details, dict):
+        return False
+    if any(not isinstance(details.get(k, ""), str) for k in ("api", "delivery")):
+        return False
+    api = details.get("api")
+    for key, size, event, selector in (
+        ("args_r0_r3", 4, "api_invoked", "[GameCenterSupport setMyMatch:]"),
+        ("return_r0_r1", 2, "api_returned", "[GKLocalPlayer isAuthenticated]"),
+    ):
+        if key not in details:
+            if record["event"] == event and api == selector:
+                return False
+            continue
+        values = details[key]
+        # src/network_trace.rs deliberately redacts dispatch block arguments.
+        if key == "args_r0_r3" and api == "dispatch Block invocation" and values is None:
+            continue
+        if not isinstance(values, list) or len(values) != size:
+            return False
+        if any(type(v) is not int or not 0 <= v < 2**32 for v in values):
+            return False
+    return True
+
+
 def analyze(lines):
     counts = Counter()
     errors, requests, states, panics = [], [], [], []
@@ -28,6 +56,9 @@ def analyze(lines):
             continue
         try:
             record = json.loads(line.split("[NetworkTrace] ", 1)[1])
+            if not valid_record(record):
+                malformed += 1
+                continue
             details = record["details"]
             event = record["event"]
             api = details.get("api", "")

@@ -105,14 +105,11 @@ fn init_common(env: &mut Environment, this: id) -> id {
     let title_label: id = msg_class![env; UILabel new];
     () = msg![env; title_label setBackgroundColor:bg_color];
     () = msg![env; title_label setTextAlignment:UITextAlignmentCenter];
-    () = msg![env; title_label setUserInteractionEnabled:false];
 
     let text_color: id = msg_class![env; UIColor whiteColor];
 
     let image_view: id = msg_class![env; UIImageView new];
-    () = msg![env; image_view setUserInteractionEnabled:false];
     let background_image_view: id = msg_class![env; UIImageView new];
-    () = msg![env; background_image_view setUserInteractionEnabled:false];
 
     let host_obj = env.objc.borrow_mut::<UIButtonHostObject>(this);
     host_obj.title_label = title_label;

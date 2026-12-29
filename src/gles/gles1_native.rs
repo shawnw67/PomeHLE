@@ -1168,17 +1168,6 @@ impl GLES for GLES1Native<'_> {
         type_: GLenum,
         pixels: *const GLvoid,
     ) {
-        // Strict drivers (ANGLE, Adreno's native ES 1.1) default to
-        // `UNPACK_ALIGNMENT` = 4. Guest uploads whose row stride isn't a
-        // multiple of 4 bytes (RGB/RGB565 textures whose width isn't
-        // divisible by 4 — common in 2D games) then get their rows shifted,
-        // which renders as scrambled / magenta ("pink") texture garbage.
-        // Upload with tightly-packed rows, then restore the host state.
-        let mut old_alignment: GLint = 4;
-        gles11::GetIntegerv(gles11::UNPACK_ALIGNMENT, &mut old_alignment);
-        if old_alignment != 1 {
-            gles11::PixelStorei(gles11::UNPACK_ALIGNMENT, 1);
-        }
         self.tex_image_2d_inner(
             target,
             level,
@@ -1190,9 +1179,6 @@ impl GLES for GLES1Native<'_> {
             type_,
             pixels,
         );
-        if old_alignment != 1 {
-            gles11::PixelStorei(gles11::UNPACK_ALIGNMENT, old_alignment);
-        }
         // A guest-set mipmapped `TEXTURE_MIN_FILTER` on a non-power-of-two
         // level-0 texture makes the texture incomplete on strict drivers:
         // sampled texels come back undefined (pink/black garbage) instead of
@@ -1224,18 +1210,9 @@ impl GLES for GLES1Native<'_> {
         type_: GLenum,
         pixels: *const GLvoid,
     ) {
-        // Same `UNPACK_ALIGNMENT` row-stride hazard as `TexImage2D`.
-        let mut old_alignment: GLint = 4;
-        gles11::GetIntegerv(gles11::UNPACK_ALIGNMENT, &mut old_alignment);
-        if old_alignment != 1 {
-            gles11::PixelStorei(gles11::UNPACK_ALIGNMENT, 1);
-        }
         gles11::TexSubImage2D(
             target, level, xoffset, yoffset, width, height, format, type_, pixels,
         );
-        if old_alignment != 1 {
-            gles11::PixelStorei(gles11::UNPACK_ALIGNMENT, old_alignment);
-        }
     }
 
     unsafe fn CompressedTexImage2D(
@@ -1249,12 +1226,6 @@ impl GLES for GLES1Native<'_> {
         image_size: GLsizei,
         data: *const GLvoid,
     ) {
-        // Same `UNPACK_ALIGNMENT` row-stride hazard as `TexImage2D`.
-        let mut old_alignment: GLint = 4;
-        gles11::GetIntegerv(gles11::UNPACK_ALIGNMENT, &mut old_alignment);
-        if old_alignment != 1 {
-            gles11::PixelStorei(gles11::UNPACK_ALIGNMENT, 1);
-        }
         self.compressed_tex_image_2d_inner(
             target,
             level,
@@ -1265,9 +1236,6 @@ impl GLES for GLES1Native<'_> {
             image_size,
             data,
         );
-        if old_alignment != 1 {
-            gles11::PixelStorei(gles11::UNPACK_ALIGNMENT, old_alignment);
-        }
         if level == 0
             && fix_texture_min_filter_enabled()
             && !(width > 0 && width & (width - 1) == 0 && height > 0 && height & (height - 1) == 0)
@@ -1299,17 +1267,9 @@ impl GLES for GLES1Native<'_> {
             );
             return;
         }
-        let mut old_alignment: GLint = 4;
-        gles11::GetIntegerv(gles11::UNPACK_ALIGNMENT, &mut old_alignment);
-        if old_alignment != 1 {
-            gles11::PixelStorei(gles11::UNPACK_ALIGNMENT, 1);
-        }
         gles11::CompressedTexSubImage2D(
             target, level, xoffset, yoffset, width, height, format, image_size, data,
         );
-        if old_alignment != 1 {
-            gles11::PixelStorei(gles11::UNPACK_ALIGNMENT, old_alignment);
-        }
     }
 
     unsafe fn CopyTexImage2D(
@@ -2819,6 +2779,79 @@ impl<'gl_ctx> GLES1Native<'gl_ctx> {
                 fn_name
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "android", target_arch = "aarch64"))]
+pub(crate) unsafe fn check_pixel_alignment() {
+    let mut native = GLES1Native {
+        arrays: &mut Default::default(),
+        msaa: &mut Default::default(),
+        renderbuffers: &mut Default::default(),
+        _gl_lifetime: PhantomData,
+        pending_synthetic_error: Default::default(),
+        pvrtc_native: false,
+        discard_ext: false,
+    };
+    let (mut t, mut f) = (0, 0);
+    native.GenTextures(1, &mut t);
+    native.BindTexture(gles11::TEXTURE_2D, t);
+    native.GenFramebuffersOES(1, &mut f);
+    native.BindFramebufferOES(0x8d40, f);
+    native.PixelStorei(gles11::UNPACK_ALIGNMENT, 8);
+    let mut bytes = [255u8, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255];
+    for sub in [false, true] {
+        let expected = if sub {
+            [255u8, 0, 255, 255]
+        } else {
+            [0, 255, 0, 255]
+        };
+        bytes[8..].copy_from_slice(&expected);
+        if sub {
+            native.TexSubImage2D(
+                gles11::TEXTURE_2D,
+                0,
+                0,
+                0,
+                1,
+                2,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                bytes.as_ptr().cast(),
+            );
+        } else {
+            native.TexImage2D(
+                gles11::TEXTURE_2D,
+                0,
+                gles11::RGBA as i32,
+                1,
+                2,
+                0,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                bytes.as_ptr().cast(),
+            );
+            native.FramebufferTexture2DOES(0x8d40, 0x8ce0, gles11::TEXTURE_2D, t, 0);
+        }
+        assert_eq!(native.CheckFramebufferStatusOES(0x8d40), 0x8cd5);
+        let mut pixel = [0u8; 4];
+        native.ReadPixels(
+            0,
+            1,
+            1,
+            1,
+            gles11::RGBA,
+            gles11::UNSIGNED_BYTE,
+            pixel.as_mut_ptr().cast(),
+        );
+        let mut alignment = 0;
+        native.GetIntegerv(gles11::UNPACK_ALIGNMENT, &mut alignment);
+        assert_eq!(native.GetError(), gles11::NO_ERROR);
+        assert_eq!(alignment, 8);
+        println!(
+            "ES1 native align={alignment} subimage={sub} RGBA={pixel:?} expected={expected:?}"
+        );
+        assert_eq!(pixel, expected);
     }
 }
 

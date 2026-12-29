@@ -32,6 +32,9 @@ pub struct UILabelHostObject {
     text_color: id,
     /// `UIColor*`
     highlighted_text_color: id,
+    /// `UIColor*`
+    shadow_color: id,
+    shadow_offset: CGSize,
     highlighted: bool,
     text_alignment: UITextAlignment,
     line_break_mode: UILineBreakMode,
@@ -41,11 +44,19 @@ impl_HostObject_with_superclass!(UILabelHostObject);
 impl Default for UILabelHostObject {
     fn default() -> Self {
         UILabelHostObject {
-            superclass: Default::default(),
+            // On iOS, UILabel defaults to userInteractionEnabled = NO so labels
+            // placed over buttons or OpenGL views don't intercept touches.
+            superclass: super::UIViewHostObject::with_user_interaction_enabled(false),
             text: nil,
             font: nil,
             text_color: nil,
             highlighted_text_color: nil,
+            shadow_color: nil,
+            // Apple UILabel default shadowOffset is (0, -1).
+            shadow_offset: CGSize {
+                width: 0.0,
+                height: -1.0,
+            },
             highlighted: false,
             text_alignment: UITextAlignmentLeft,
             line_break_mode: UILineBreakModeTailTruncation,
@@ -122,6 +133,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         font,
         text_color,
         highlighted_text_color,
+        shadow_color,
+        shadow_offset: _,
         highlighted: _,
         text_alignment: _,
         line_break_mode: _,
@@ -131,6 +144,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, font);
     release(env, text_color);
     release(env, highlighted_text_color);
+    release(env, shadow_color);
     msg_super![env; this dealloc]
 }
 
@@ -240,11 +254,24 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg_super![env; this setBackgroundColor:color]
 }
 
+- (id)shadowColor {
+    env.objc.borrow::<UILabelHostObject>(this).shadow_color
+}
 - (())setShadowColor:(id)color { // UIColor*
-    todo_objc_setter!(this, color);
+    let old = std::mem::replace(
+        &mut env.objc.borrow_mut::<UILabelHostObject>(this).shadow_color,
+        color,
+    );
+    retain(env, color);
+    release(env, old);
+    () = msg![env; this setNeedsDisplay];
+}
+- (CGSize)shadowOffset {
+    env.objc.borrow::<UILabelHostObject>(this).shadow_offset
 }
 - (())setShadowOffset:(CGSize)value {
-    todo_objc_setter!(this, value);
+    env.objc.borrow_mut::<UILabelHostObject>(this).shadow_offset = value;
+    () = msg![env; this setNeedsDisplay];
 }
 
 - (())setOpaque:(bool)_opaque {
@@ -282,6 +309,47 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, value);
 }
 
+- (CGSize)sizeThatFits:(CGSize)size {
+    let &UILabelHostObject {
+        text,
+        font,
+        line_break_mode,
+        number_of_lines,
+        ..
+    } = env.objc.borrow(this);
+    if text == nil || font == nil {
+        return CGSize {
+            width: 0.0,
+            height: 0.0,
+        };
+    }
+
+    let fitted: CGSize = if number_of_lines == 1 || size.width <= 0.0 {
+        msg![env; text sizeWithFont:font]
+    } else {
+        let constraint = CGSize {
+            width: size.width,
+            height: CGFloat::MAX,
+        };
+        let mut measured: CGSize = msg![env; text sizeWithFont:font
+                                             constrainedToSize:constraint
+                                                 lineBreakMode:line_break_mode];
+        if number_of_lines > 1 {
+            let line_height: CGFloat = msg![env; font lineHeight];
+            let max_height = line_height * (number_of_lines as CGFloat);
+            if max_height > 0.0 && measured.height > max_height {
+                measured.height = max_height;
+            }
+        }
+        measured
+    };
+
+    CGSize {
+        width: fitted.width.ceil(),
+        height: fitted.height.ceil(),
+    }
+}
+
 - (())drawRect:(CGRect)_rect {
     let bounds: CGRect = msg![env; this bounds];
     let context = UIGraphicsGetCurrentContext(env);
@@ -292,6 +360,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         font,
         text_color,
         highlighted_text_color,
+        shadow_color,
+        shadow_offset,
         highlighted,
         text_alignment,
         line_break_mode,
@@ -303,8 +373,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         text_color
     };
-    let (r, g, b, a) = ui_color::get_rgba(&env.objc, color);
-    CGContextSetRGBFillColor(env, context, r, g, b, a);
 
     // TODO: handle line counts other than 0 and 1 properly. 0 = unlimited
     // (note the log message in setNumberOfLines:)
@@ -334,27 +402,58 @@ pub const CLASSES: ClassExports = objc_classes! {
         },
     };
 
-    let _size: CGSize = if single_line {
-        let x_offset = match text_alignment {
-            UITextAlignmentLeft => 0.0,
-            UITextAlignmentCenter => 0.5,
-            UITextAlignmentRight => 1.0,
-            _ => unimplemented!(),
+    let draw_pass = |env: &mut crate::Environment, pass_color: id, offset: CGSize| {
+        let (r, g, b, a) = ui_color::get_rgba(&env.objc, pass_color);
+        CGContextSetRGBFillColor(env, context, r, g, b, a);
+        let pass_rect = CGRect {
+            origin: CGPoint {
+                x: rect.origin.x + offset.width,
+                y: rect.origin.y + offset.height,
+            },
+            size: rect.size,
         };
-        let point = CGPoint {
-            x: rect.origin.x + x_offset * (bounds.size.width - calculated_size.width),
-            y: rect.origin.y
+        let _size: CGSize = if single_line {
+            let x_offset = match text_alignment {
+                UITextAlignmentLeft => 0.0,
+                UITextAlignmentCenter => 0.5,
+                UITextAlignmentRight => 1.0,
+                _ => unimplemented!(),
+            };
+            let point = CGPoint {
+                x: pass_rect.origin.x + x_offset * (bounds.size.width - calculated_size.width),
+                y: pass_rect.origin.y,
+            };
+            msg![env; text drawAtPoint:point
+                              withFont:font]
+        } else {
+            msg![env; text drawInRect:pass_rect
+                             withFont:font
+                        lineBreakMode:line_break_mode
+                            alignment:text_alignment]
         };
-        msg![env; text drawAtPoint:point
-                          withFont:font]
-    } else {
-        msg![env; text drawInRect:rect
-                         withFont:font
-                    lineBreakMode:line_break_mode
-                        alignment:text_alignment]
     };
+
+    if shadow_color != nil {
+        draw_pass(env, shadow_color, shadow_offset);
+    }
+    draw_pass(env, color, CGSize { width: 0.0, height: 0.0 });
 }
 
 @end
 
 };
+
+#[cfg(test)]
+#[test]
+fn ui_label_defaults_match_uikit() {
+    let label = UILabelHostObject::default();
+    assert!(!label.superclass.user_interaction_enabled);
+    assert_eq!(
+        label.shadow_offset,
+        CGSize {
+            width: 0.0,
+            height: -1.0
+        }
+    );
+    assert_eq!(label.number_of_lines, 1);
+}

@@ -22,32 +22,7 @@ Host 对加入请求校验版本、兼容 tag、人数和 ID，并通过已有 H
 
 ## 2. 模块和接口
 
-| 文件 | 关键入口 |
-| --- | --- |
-| [src/transport/mod.rs](src/transport/mod.rs) | 公共 `Transport`、`Config`、`Role`、`Event`、`Failure`、`PlayerId`、`SessionId` |
-| [src/transport/wire.rs](src/transport/wire.rs) | `encode`、`Decoder::next`、`roster` / `parse_roster`；显式字节编码和验证 |
-| [src/transport/worker.rs](src/transport/worker.rs) | `run`、`Worker::tick`、`frame`、`accept_join`、`peer_hello`、`cleanup`；私有 socket 状态机 |
-| [examples/transport_peer.rs](examples/transport_peer.rs) | 独立进程测试探针，JSON 行控制，不是产品的服务程序 |
-| [dev-scripts/transport-integration-tests.py](dev-scripts/transport-integration-tests.py) | 启动多个独立探针进程，执行断言并保存事件日志 |
-
-模块只使用 Rust 标准库和项目已有的 `uuid` 依赖。没有新增 Cargo 依赖；探针沿用已有 `serde_json`。生产改动仅在 `lib.rs` 导出模块，不创建全局实例、不修改 Framework 或模拟器主循环。
-
-```rust,ignore
-use PomeHLE::transport::{Config, Delivery, PlayerId, Role, Transport};
-
-let local_id = PlayerId::random(); // 调用者保存并在重连时复用
-let config = Config::new(local_id, "0.0.0.0:0".parse()?, [7; 16]);
-let mut transport = Transport::start(config, Role::Host)?;
-// Client 改用 Role::Client("192.168.1.10:12345".parse()?)。
-// 从 Event::Listening 得到实际端口，从 PeerConnected 得到目标 ID。
-transport.try_send(remote_id, vec![0, 255, 0], Delivery::ReliableOrdered)?;
-while let Some(event) = transport.poll() {
-    // 此处由调用者消费字节和事件；worker 不调用模拟器。
-}
-transport.disconnect(); // 请求退出，不等待 join 或网络发送完成
-```
-
-该示例为接口说明，`remote_id`、错误类型和事件处理需由调用者提供。模块没有文件持久化或 UI；`PlayerId::random()` 生成 UUID v4 的 16 字节值，调用者可传入已有非零 ID。它是会话身份标识，不是设备认证，也不规定未来 guest playerID 的字符串格式。
+接口和可运行调用示例见 [Transport](src/transport/mod.rs) 与 [多进程探针](examples/transport_peer.rs)。
 
 Host 每次启动生成新的 `SessionId`。同一会话同时存在的重复玩家 ID 被拒绝；玩家离开并从名单移除后，可用原 ID 建立新连接。跨连接不保留未确认消息、顺序号或游戏状态。
 
@@ -67,27 +42,15 @@ worker 通过 `TcpStream::connect_timeout` 建连，默认单次 100 ms、配置
 
 事件和命令只包含普通 Rust ID、地址、枚举和拥有所有权的 `Vec<u8>`，没有 `id`、`Ptr`、`GuestFunction`、Environment 引用或运行时回调。后续适配层必须在模拟线程取出事件后复制成客体对象，不能把 worker 改成直接调用 ObjC。
 
-## 4. TCP 与后续低延迟接口
-
-本阶段只实现 `Delivery::ReliableOrdered`：每对玩家一条 TCP 连接，设置 TCP_NODELAY；在连接有效且未报告发送错误时，以 TCP 字节顺序还原独立消息。顺序保证限定于同一方向、同一连接；不同发送者之间没有全局顺序。
+## 4. 传输保证
 
 不实现应用层送达确认或断线续传。TCP 写入成功不能证明游戏已经处理数据，进程异常 / EOF / leave 前的在途消息不能承诺交付。应用若需要“已处理”语义，应在未来协议上另行定义确认，不能盲目重放可能已交付的载荷。
 
-`Delivery::Unreliable` 预留给未来 UDP 通道，当前同步返回 `UnsupportedDelivery`；不会悄悄走 TCP。TCP 存在丢包时的队头阻塞，不能将本阶段视作 MHP2G 非可靠通道的性能验证。后续 UDP 应明确 datagram 大小、会话校验、乱序 / 丢弃语义和 MTU，再扩展协议版本或能力协商。
+UDP 投递取决于配置和消息大小，见 [Transport::try_send](src/transport/mod.rs)。
 
 ## 5. 版本化帧协议 v1
 
-所有整数均为大端，所有 ID 固定 16 字节；禁止直接传输 Rust 结构体的内存布局。每个 TCP 方向从序号 0 开始，所有帧（包括控制帧）统一递增。序号不符、溢出、坏 magic、未知版本 / 类型、非零保留位或非法状态转换均断开该连接。
-
-| 偏移 | 长度 | 字段 |
-| --- | --- | --- |
-| 0 | 4 | ASCII `UFTP` |
-| 4 | 2 | 协议版本，当前必须为 1 |
-| 6 | 1 | 帧种类，见下表 |
-| 7 | 1 | 保留 flags，当前必须为 0 |
-| 8 | 4 | payload 字节长度，最大 65536 |
-| 12 | 8 | 此连接方向的序号 |
-| 20 | length | payload，长度可以为 0 |
+帧格式见 [wire.rs](src/transport/wire.rs) 的编码器和独立字节样例。
 
 | kind | 名称 | payload |
 | --- | --- | --- |
@@ -151,8 +114,6 @@ Host 离开时所有客户端终止本次传输会话；不实现 Host 迁移、
 本阶段面向受信任、可直连的局域网。UUID、Session ID 和 compatibility tag 提供身份区分与误连接筛选，不提供密码学认证或加密；能访问监听端口的同网攻击者可能冒用 ID 或耗尽待握手名额。长度、队列、数量和握手期限有上限，但不是完整抗 DoS 设计。
 
 兼容 tag 由调用者提供；测试使用 `UF-TRANSPORT-V1!`。未来接 GameKit / 游戏时，必须根据真实运行证据定义 Bundle ID、版本、group / attributes 等兼容维度，不能把这个演示 tag 当成已完成游戏匹配筛选。
-
-当前没有自动发现、UDP、外部服务器、Relay、TLS、应用层送达确认、会话恢复、后台运行保证、GameKit 对象 / delegate 或 MHP2G 控制包。Host 退出结束会话是明确边界，不会偷偷换房主。
 
 ## 9. 编译和独立实例测试
 

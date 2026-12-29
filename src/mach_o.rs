@@ -861,6 +861,26 @@ mod segment_tests {
         assert!(validate_segment_file_range(u64::MAX, 0, 0x1000, 0).is_ok());
     }
     #[test]
+    #[ignore = "requires POMEHLE_ARM32_SAMPLE pointing at a 32-bit or universal iOS executable"]
+    fn real_arm32_sample_maps_and_reports_metadata() {
+        let path = std::env::var("POMEHLE_ARM32_SAMPLE").unwrap();
+        let data = std::fs::read(path).unwrap();
+        let mut memory = Mem::new();
+        let image = MachO::load_from_bytes(&data, &mut memory, "sample".into(), 0).unwrap();
+        let entry = image.entry_point_pc.expect("missing executable entry") & !1;
+        assert!(image
+            .sections
+            .iter()
+            .any(|sec| entry >= sec.addr && entry - sec.addr < sec.size));
+        println!(
+            "base={:#x} entry={entry:#x} sections={} dylibs={}",
+            image.text_base,
+            image.sections.len(),
+            image.dynamic_libraries.len()
+        );
+    }
+
+    #[test]
     fn loader_rejects_truncated_segment_before_mapping() {
         let mut bytes = Vec::new();
         for word in [0xfeedfaceu32, 12, 6, 2, 1, 56, 0, 1, 56] {

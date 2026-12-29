@@ -75,23 +75,7 @@ jp.co.capcom.mhp2gjp: --network-trace --network-trace-limit=50000
 
 Block 同一地址多次入队时，`scheduled_candidates` 列出可能的调度事件，`correlation=ambiguous_block_reuse` 明确表示不能唯一对应；不会声称已经确定某一次调度。`single_pending` 表示诊断表中只有一个候选。客体线程让出期间，其他线程的日志可能交错，应按 call、thread、parent 关联，不能用相邻行配对。
 
-## 覆盖范围与源码定位
-
-| 位置 | 入口 / 作用 |
-| --- | --- |
-| [src/network_trace.rs](src/network_trace.rs) | `objc_begin`、`c_begin`、`end`、`record`；过滤、配对、JSON、上限及只读错误分类 |
-| [src/options.rs](src/options.rs)、[OPTIONS_HELP.txt](OPTIONS_HELP.txt) | 默认关闭、开关与事件上限 |
-| [src/objc/messages.rs](src/objc/messages.rs) | `objc_msgSend_inner` 在原有方法分发前后观察；包括 nil receiver、宿主与客体方法、缺失接口错误 |
-| [src/dyld.rs](src/dyld.rs)、[src/environment.rs](src/environment.rs) | `get_svc_handler` 保留导出名，CPU SVC 分发处记录 C API；不替换 Framework 导出和链接过程 |
-| [src/libc/dispatch.rs](src/libc/dispatch.rs) | 原有 async / after 入队及 Block 执行处关联诊断信息，不增加 retain、复制、回调或调度 |
-| [src/libc/errno.rs](src/libc/errno.rs) | `peek_errno` 只读取已存在的 errno |
-| [gk_matchmaker.rs](src/frameworks/game_kit/gk_matchmaker.rs) | 明确记录现有匹配 stub 不调度 completion |
-| [sc_network_reachability.rs](src/frameworks/system_configuration/sc_network_reachability.rs) | 既有地址、flags 分支和不支持 callback 的证据 |
-| [ns_url_connection.rs](src/frameworks/foundation/ns_url_connection.rs) | 现有同步请求失败时已构造的 NSError，不新增请求 |
-
-ObjC 筛选包括所有 `GK*` 类，以及前阶段静态发现的 `GameCenterSupport`、`ReceiveData`、`Reachability`、`CBReachability`、Lobi / Nakamap 候选类、Chartboost 连接类、Foundation URL 请求 / 连接和 NetService 类。精确名单见 `network_class`。`match:`、`session:`、`connection:` 等候选 delegate selector 也会记录，可能包含无关同名方法，需要核对 class。给 nil 发消息无法恢复原接收者类型，只追踪明确列出的网络 selector，标注 `nil_or_unknown`。
-
-C 筛选包括 SCNetworkReachability、DNSService、CFSocket / CFHost / CFStream 系列、BSD socket 收发 / 连接 / select / poll、DNS 和接口枚举的候选符号；是否已有可执行实现仍由原来的导出表决定。名单不代表游戏实际调用，也不新增缺失接口。通用 read/write/close、任意系统调用、直接调用 IMP、未经过现有消息分发的自定义函数、未知自定义网络类不保证覆盖。
+筛选与事件生成见 [network_trace.rs](src/network_trace.rs)。
 
 回调覆盖是有限的：ObjC delegate 实际消息分发，以及网络调用上下文中由既有 dispatch_async / dispatch_after 调度的 Block。任意客体直接调用 Block、其他异步库、通知和 dispatch source 的完整生命周期尚未统一追踪。没有日志不能独立证明没有网络依赖。
 

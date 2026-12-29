@@ -190,7 +190,6 @@ fn rebuild_tab_bar_item_views(env: &mut Environment, tab_bar: id) {
                     size.height,
                 );
                 let _: () = msg![env; image_view setFrame:frame];
-                let _: () = msg![env; image_view setUserInteractionEnabled:false];
                 let _: () = msg![env; tab_bar addSubview:image_view];
                 new_views.push(image_view);
             }
@@ -212,7 +211,6 @@ fn rebuild_tab_bar_item_views(env: &mut Environment, tab_bar: id) {
                 msg_class![env; UIColor colorWithRed:(0.6f32) green:(0.6f32) blue:(0.6f32) alpha:(1.0f32)]
             };
             let _: () = msg![env; label setTextColor:text_color];
-            let _: () = msg![env; label setUserInteractionEnabled:false];
             let _: () = msg![env; tab_bar addSubview:label];
             new_views.push(label);
         }

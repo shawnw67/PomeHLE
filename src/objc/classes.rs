@@ -594,8 +594,7 @@ impl ObjC {
         if !crate::frameworks::game_controller::class_available(self.runtime_os, name) {
             return None;
         }
-        crate::dyld::search_host_dylibs(|dylib| dylib.class_exports, name)
-            .map(|&(_name, ref template)| template)
+        crate::dyld::host_class(name).map(|&(_name, ref template)| template)
     }
 
     /// For use by [crate::dyld]: get the class or metaclass referenced by an

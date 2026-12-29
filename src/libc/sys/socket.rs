@@ -25,7 +25,8 @@ use crate::dyld::{export_c_func, FunctionExports};
 use crate::libc::errno::EAFNOSUPPORT;
 use crate::libc::errno::ENOTCONN;
 use crate::libc::errno::{
-    set_errno, EBADF, ECONNREFUSED, ECONNRESET, EINVAL, ENETUNREACH, EPROTONOSUPPORT,
+    set_errno, EADDRINUSE, EAGAIN, EBADF, ECONNABORTED, ECONNREFUSED, ECONNRESET, EINVAL, EIO,
+    ENETUNREACH, EPROTONOSUPPORT,
 };
 use crate::libc::posix_io::POLLERR;
 use crate::libc::posix_io::POLLHUP;
@@ -34,7 +35,7 @@ use crate::libc::posix_io::POLLOUT;
 use crate::libc::posix_io::POLLPRI;
 use crate::libc::posix_io::POLLRDNORM;
 use crate::libc::posix_io::POLLWRNORM;
-use crate::libc::posix_io::{close, find_or_create_socket, is_socket, FileDescriptor};
+use crate::libc::posix_io::{find_or_create_socket, is_socket, FileDescriptor};
 use crate::libc::time::timeval;
 use crate::mem::{
     guest_size_of, ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr, SafeRead,
@@ -365,22 +366,48 @@ fn getsockname(
         set_errno(env, EBADF);
         return -1;
     };
-    let type_ = socket_host_object.type_;
-    assert!(type_ == SOCK_STREAM || type_ == SOCK_DGRAM);
 
-    assert!(socket_host_object.tcp_listener.is_none());
-    assert!(socket_host_object.pending_tcp_stream.is_none());
+    let local_addr: SocketAddr = socket_host_object
+        .tcp_stream
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .or_else(|| {
+            socket_host_object
+                .tcp_listener
+                .as_ref()
+                .and_then(|l| l.local_addr().ok())
+        })
+        .or_else(|| {
+            socket_host_object
+                .udp_socket
+                .as_ref()
+                .and_then(|u| u.local_addr().ok())
+        })
+        .or_else(|| {
+            socket_host_object
+                .pending_tcp_stream
+                .as_ref()
+                .and_then(|s| s.local_addr().ok())
+        })
+        .unwrap_or_else(|| {
+            SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::UNSPECIFIED,
+                0,
+            ))
+        });
 
-    match socket_host_object.type_ {
-        SOCK_DGRAM => {
-            let udp_socket = socket_host_object.udp_socket.as_ref().unwrap();
-            let socket_addr = udp_socket.local_addr().unwrap();
-            let local_guest_addr = sockaddr::from_sockaddr_v4(&socket_addr);
-            assert_eq!(env.mem.read(address_len), guest_size_of::<sockaddr>());
-            env.mem.write(address, local_guest_addr);
-        }
-        SOCK_STREAM => unimplemented!(),
-        _ => unreachable!(),
+    let local_guest_addr = if local_addr.is_ipv4() {
+        sockaddr::from_sockaddr_v4(&local_addr)
+    } else {
+        sockaddr::from_sockaddr_v4(&SocketAddr::V4(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            local_addr.port(),
+        )))
+    };
+    if !address.is_null() {
+        write_sockaddr_bounded(env, address, address_len, local_guest_addr);
+    } else if !address_len.is_null() {
+        env.mem.write(address_len, guest_size_of::<sockaddr>());
     }
 
     0 // Success
@@ -419,22 +446,27 @@ fn bind(
     );
 
     let socket_address = sockaddr_val.to_sockaddr_v4();
-    let type_str = match type_ {
-        SOCK_STREAM => "TCP",
-        SOCK_DGRAM => "UDP",
-        _ => unreachable!(),
-    };
-    log_dbg!("bind: {} socket address {:?}", type_str, socket_address);
+    log_dbg!("bind: socket address {:?}", socket_address);
 
     // re-borrow
     let socket_host_object = State::get(env).sockets.get(&socket).unwrap();
     match type_ {
         SOCK_STREAM => {
-            assert!(socket_host_object.tcp_listener.is_none());
-            let host_socket = TcpListener::bind(socket_address).unwrap();
+            if socket_host_object.tcp_listener.is_some() {
+                set_errno(env, EINVAL);
+                return -1;
+            }
+            let host_socket = match TcpListener::bind(socket_address) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    log!("bind: TcpListener::bind({socket_address}) failed: {e}");
+                    set_errno(env, EADDRINUSE);
+                    return -1;
+                }
+            };
             // We set host socket as non-blocking in order to have
             // more control of how and when it's used
-            host_socket.set_nonblocking(true).unwrap();
+            let _ = host_socket.set_nonblocking(true);
             // TODO: set options
             State::get_mut(env)
                 .sockets
@@ -443,14 +475,24 @@ fn bind(
                 .tcp_listener = Some(host_socket);
         }
         SOCK_DGRAM => {
-            assert!(socket_host_object.udp_socket.is_none());
-            let host_socket = UdpSocket::bind(socket_address).unwrap();
+            if socket_host_object.udp_socket.is_some() {
+                set_errno(env, EINVAL);
+                return -1;
+            }
+            let host_socket = match UdpSocket::bind(socket_address) {
+                Ok(socket) => socket,
+                Err(e) => {
+                    log!("bind: UdpSocket::bind({socket_address}) failed: {e}");
+                    set_errno(env, EADDRINUSE);
+                    return -1;
+                }
+            };
             // We set host socket as non-blocking in order to have
             // more control of how and when it's used
-            host_socket.set_nonblocking(true).unwrap();
+            let _ = host_socket.set_nonblocking(true);
             for &option in &socket_host_object.options {
                 if option == SO_BROADCAST {
-                    host_socket.set_broadcast(true).unwrap();
+                    let _ = host_socket.set_broadcast(true);
                 }
             }
             State::get_mut(env)
@@ -601,21 +643,34 @@ fn select(
     };
 
     let mut count = 0;
+    let mut saw_bad_fd = false;
 
     if !read_fds.is_null() {
         let mut read_set = env.mem.read(read_fds);
         log_dbg!("select: read_set before {:?}", read_set);
         count += process_set(env, &mut read_set, n_fds, |env, fd, bits, bit_index| {
             log_dbg!("select: bit set in read_set at fd: {}", fd);
-            // Only sockets for now
-            assert!(is_socket(env, fd));
-            // Clean bit in the set for the current socket
+            // Clean bit in the set for the current fd
             *bits &= !(1 << bit_index);
-            let socket_host_object = State::get(env).sockets.get(&fd).unwrap();
+            if !is_socket(env, fd) {
+                if crate::libc::posix_io::is_open_fd(env, fd) {
+                    // POSIX: regular files are always ready for reading.
+                    *bits |= 1 << bit_index;
+                    return true;
+                }
+                saw_bad_fd = true;
+                return false;
+            }
+            let Some(socket_host_object) = State::get(env).sockets.get(&fd) else {
+                saw_bad_fd = true;
+                return false;
+            };
             let type_ = socket_host_object.type_;
             match type_ {
                 SOCK_DGRAM => {
-                    let udp_socket = socket_host_object.udp_socket.as_ref().unwrap();
+                    let Some(udp_socket) = socket_host_object.udp_socket.as_ref() else {
+                        return false;
+                    };
                     // Peek just one byte to check if we have some data
                     let mut buf = [0; 1];
                     match udp_socket.peek(&mut buf) {
@@ -640,12 +695,16 @@ fn select(
                             true
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            log_dbg!("select: Socket {} would block on peeking, continue.", fd);
-                            assert!(!should_block); // TODO
+                            log_dbg!(
+                                "select: Socket {} would block on peeking (should_block={}), continue.",
+                                fd,
+                                should_block
+                            );
                             false
                         }
                         Err(e) => {
-                            panic!("select: Peek for socket {fd} failed: {e:?}")
+                            log!("select: Peek for UDP socket {fd} failed: {e:?}");
+                            false
                         }
                     }
                 }
@@ -653,7 +712,9 @@ fn select(
                     if socket_host_object.tcp_stream.is_none() {
                         // If we don't have a TCP stream it probably means
                         // that a listener is waiting for connection
-                        let listener = socket_host_object.tcp_listener.as_ref().unwrap();
+                        let Some(listener) = socket_host_object.tcp_listener.as_ref() else {
+                            return false;
+                        };
                         // The listener is non-blocking,
                         // so we can try to accept
                         match listener.accept() {
@@ -679,12 +740,12 @@ fn select(
                             }
                             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                                 // No incoming connection is ready
-                                log_dbg!("select: TCP listener for socket {} would block on accepting, continue.", fd);
-                                assert!(!should_block); // TODO
+                                log_dbg!("select: TCP listener for socket {} would block on accepting (should_block={}), continue.", fd, should_block);
                                 return false;
                             }
                             Err(e) => {
-                                panic!("select: Socket {fd} has error accepting connection: {e}");
+                                log!("select: Socket {fd} has error accepting connection: {e}");
+                                return false;
                             }
                         }
                     }
@@ -721,18 +782,19 @@ fn select(
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                             log_dbg!(
-                                "select: TCP stream for socket {} would block on peeking, continue.",
-                                fd
+                                "select: TCP stream for socket {} would block on peeking (should_block={}), continue.",
+                                fd,
+                                should_block
                             );
-                            assert!(!should_block); // TODO
                             false
                         }
                         Err(e) => {
-                            panic!("select: Peek for socket {fd} failed: {e}")
+                            log!("select: Peek for TCP socket {fd} failed: {e}");
+                            false
                         }
                     }
                 }
-                _ => unimplemented!(),
+                _ => false,
             }
         });
         log_dbg!("select: read_set after {:?}", read_set);
@@ -744,41 +806,45 @@ fn select(
         log_dbg!("select: write_set before {:?}", write_set);
         count += process_set(env, &mut write_set, n_fds, |env, fd, bits, bit_index| {
             log_dbg!("select: bit set in write_set at fd: {}", fd);
-            // Only sockets for now
-            assert!(is_socket(env, fd));
-            // Clean bit in the set for the current socket
+            // Clean bit in the set for the current fd
             *bits &= !(1 << bit_index);
-            let socket_host_object = State::get(env).sockets.get(&fd).unwrap();
+            if !is_socket(env, fd) {
+                if crate::libc::posix_io::is_open_fd(env, fd) {
+                    *bits |= 1 << bit_index;
+                    return true;
+                }
+                saw_bad_fd = true;
+                return false;
+            }
+            let Some(socket_host_object) = State::get(env).sockets.get(&fd) else {
+                saw_bad_fd = true;
+                return false;
+            };
             let type_ = socket_host_object.type_;
             match type_ {
                 SOCK_STREAM => {
-                    assert!(socket_host_object.tcp_listener.is_none());
                     // As we cannot "peek" on write, we just check
                     // if TCP stream exist or not
-                    // TODO: find a better way
                     if socket_host_object.tcp_stream.is_some() {
                         // Set bit back
                         *bits |= 1 << bit_index;
                         true
                     } else {
-                        assert!(!should_block); // TODO
                         false
                     }
                 }
                 SOCK_DGRAM => {
                     // As we cannot "peek" on write, we just check
                     // if UDP socket exist or not
-                    // TODO: find a better way
                     if socket_host_object.udp_socket.is_some() {
                         // Set bit back
                         *bits |= 1 << bit_index;
                         true
                     } else {
-                        assert!(!should_block); // TODO
                         false
                     }
                 }
-                _ => unimplemented!(),
+                _ => false,
             }
         });
         log_dbg!("select: write_set after {:?}", write_set);
@@ -790,33 +856,51 @@ fn select(
         log_dbg!("select: error_set before {:?}", error_set);
         count += process_set(env, &mut error_set, n_fds, |env, fd, bits, bit_index| {
             log_dbg!("select: bit set in error_set at fd: {}", fd);
-            // Only sockets for now
-            assert!(is_socket(env, fd));
-            // Clean bit in the set for the current socket
+            // Clean bit in the set for the current fd
             *bits &= !(1 << bit_index);
-            let socket_host_object = State::get(env).sockets.get(&fd).unwrap();
+            if !is_socket(env, fd) {
+                if !crate::libc::posix_io::is_open_fd(env, fd) {
+                    saw_bad_fd = true;
+                }
+                return false;
+            }
+            let Some(socket_host_object) = State::get(env).sockets.get(&fd) else {
+                saw_bad_fd = true;
+                return false;
+            };
             let type_ = socket_host_object.type_;
             match type_ {
                 SOCK_STREAM => {
-                    assert!(socket_host_object.tcp_listener.is_none());
-                    let stream = socket_host_object.tcp_stream.as_ref().unwrap();
+                    let Some(stream) = socket_host_object.tcp_stream.as_ref() else {
+                        return false;
+                    };
                     match stream.take_error() {
                         Ok(None) => {
                             log_dbg!("No error on TCP socket {}", fd);
                             false
                         }
-                        Ok(Some(error)) => unimplemented!("TCP socket {} error: {:?}", fd, error),
-                        Err(error) => panic!("TCP socket {fd} take_error failed: {error:?}"),
+                        Ok(Some(error)) => {
+                            log!("select: TCP socket {} error: {:?}", fd, error);
+                            *bits |= 1 << bit_index;
+                            true
+                        }
+                        Err(error) => {
+                            log!("select: TCP socket {fd} take_error failed: {error:?}");
+                            false
+                        }
                     }
                 }
-                SOCK_DGRAM => {
-                    todo!()
-                }
-                _ => unimplemented!(),
+                SOCK_DGRAM => false,
+                _ => false,
             }
         });
         log_dbg!("select: error_set after {:?}", error_set);
         env.mem.write(error_fds, error_set);
+    }
+
+    if saw_bad_fd {
+        set_errno(env, EBADF);
+        return -1;
     }
 
     if count == 0 && should_block {
@@ -837,18 +921,18 @@ fn select(
     count
 }
 
-fn process_set<F: Fn(&mut Environment, FileDescriptor, &mut i32, i32) -> bool>(
+fn process_set<F: FnMut(&mut Environment, FileDescriptor, &mut i32, i32) -> bool>(
     env: &mut Environment,
     set: &mut fd_set,
     n_fds: i32,
-    process_bit: F,
+    mut process_bit: F,
 ) -> i32 {
     let mut fds_bits = set.fds_bits;
     let mut count = 0;
     'outer: for (i, bits) in fds_bits.iter_mut().enumerate() {
         for bit_index in 0..32i32 {
             let fd: FileDescriptor = (i as i32) * 32 + bit_index;
-            if fd > n_fds {
+            if fd >= n_fds {
                 break 'outer;
             }
             if (*bits & (1 << bit_index)) != 0 && process_bit(env, fd, bits, bit_index) {
@@ -860,72 +944,97 @@ fn process_set<F: Fn(&mut Environment, FileDescriptor, &mut i32, i32) -> bool>(
     count
 }
 
+fn accept_io_errno(kind: io::ErrorKind) -> i32 {
+    match kind {
+        io::ErrorKind::WouldBlock => EAGAIN,
+        io::ErrorKind::ConnectionAborted => ECONNABORTED,
+        _ => EIO,
+    }
+}
+
+fn peer_sockaddr_for_guess(addr: std::net::SocketAddr) -> sockaddr {
+    if addr.is_ipv4() {
+        sockaddr::from_sockaddr_v4(&addr)
+    } else {
+        sockaddr::from_ipv4_parts([0, 0, 0, 0], addr.port())
+    }
+}
+
+fn insert_accepted_stream(
+    env: &mut Environment,
+    stream: std::net::TcpStream,
+) -> (FileDescriptor, std::net::SocketAddr) {
+    let addr = stream
+        .peer_addr()
+        .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+    let _ = stream.set_nonblocking(true);
+    let new_fd = find_or_create_socket(env);
+    let host_object = SocketHostObject {
+        type_: SOCK_STREAM,
+        options: Default::default(),
+        tcp_listener: None,
+        pending_tcp_stream: None,
+        tcp_stream: Some(stream),
+        udp_socket: None,
+    };
+    State::get_mut(env).sockets.insert(new_fd, host_object);
+    (new_fd, addr)
+}
+
 fn accept(
     env: &mut Environment,
     socket: i32,
     address: MutPtr<sockaddr>,
     address_len: MutPtr<socklen_t>,
 ) -> FileDescriptor {
-    // TODO: handle errno properly
     set_errno(env, 0);
 
     let Some(socket_host_object) = State::get(env).sockets.get(&socket) else {
         set_errno(env, EBADF);
         return -1;
     };
-    let type_ = socket_host_object.type_;
-    assert!(type_ == SOCK_STREAM);
+    if socket_host_object.type_ != SOCK_STREAM {
+        set_errno(env, EINVAL);
+        return -1;
+    }
 
-    if let Some(stream) = State::get_mut(env)
+    let pending_stream = State::get_mut(env)
         .sockets
         .get_mut(&socket)
-        .unwrap()
-        .pending_tcp_stream
-        .take()
-    {
-        let addr = stream.peer_addr().unwrap();
-        // We have already accepted TCP socket, we now need to
-        // let guest know as well!
-        let new_fd = find_or_create_socket(env);
-        assert!(!State::get(env).sockets.contains_key(&new_fd));
-        let host_object = SocketHostObject {
-            type_: SOCK_STREAM,
-            options: Default::default(),
-            tcp_listener: None,
-            pending_tcp_stream: None,
-            tcp_stream: Some(stream),
-            udp_socket: None,
-        };
-        State::get_mut(env).sockets.insert(new_fd, host_object);
-        assert!(!address.is_null());
-        let peer_guest_addr = sockaddr::from_sockaddr_v4(&addr);
-        env.mem.write(address, peer_guest_addr);
-        assert_eq!(guest_size_of::<sockaddr>(), env.mem.read(address_len));
-        env.mem.write(address_len, guest_size_of::<sockaddr>());
-        return new_fd;
-    }
+        .and_then(|so| so.pending_tcp_stream.take());
 
-    // re-borrow
-    let socket_host_object = State::get(env).sockets.get(&socket).unwrap();
-    let listener = socket_host_object.tcp_listener.as_ref().unwrap();
-    match listener.accept() {
-        Ok((_, addr)) => {
-            log!("accept: New client: {}", addr);
-            unimplemented!()
+    let (new_fd, addr) = if let Some(stream) = pending_stream {
+        insert_accepted_stream(env, stream)
+    } else {
+        let accepted = {
+            let Some(listener) = State::get(env)
+                .sockets
+                .get(&socket)
+                .and_then(|so| so.tcp_listener.as_ref())
+            else {
+                set_errno(env, EINVAL);
+                return -1;
+            };
+            listener.accept()
+        };
+        match accepted {
+            Ok((stream, peer)) => {
+                log!("accept: New client: {}", peer);
+                insert_accepted_stream(env, stream)
+            }
+            Err(e) => {
+                set_errno(env, accept_io_errno(e.kind()));
+                return -1;
+            }
         }
-        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-            // No incoming connection is ready
-            // TODO: if this happened, take a deep breath and do:
-            // - block guest thread with a new [ThreadBlock] type
-            // - poll for data in thread scheduling part
-            // - write/read/accept/etc data once it is ready
-            // - unblock guest thread
-            unimplemented!("accept: TCP listener for socket {} would block on accepting, block current guest thread {}.", socket, env.current_thread)
-        }
-        Err(e) => {
-            panic!("accept: Socket {socket} has error accepting connection: {e}");
-        }
+    };
+
+    if !address.is_null() {
+        write_sockaddr_bounded(env, address, address_len, peer_sockaddr_for_guess(addr));
+    } else if !address_len.is_null() {
+        env.mem.write(address_len, guest_size_of::<sockaddr>());
     }
+    new_fd
 }
 
 fn recv(
@@ -1210,11 +1319,44 @@ fn sendto(
     num_bytes_written.try_into().unwrap()
 }
 
+const SHUT_RD: i32 = 0;
+const SHUT_WR: i32 = 1;
 const SHUT_RDWR: i32 = 2;
+
+fn posix_shutdown_kind(how: i32) -> Option<std::net::Shutdown> {
+    match how {
+        SHUT_RD => Some(std::net::Shutdown::Read),
+        SHUT_WR => Some(std::net::Shutdown::Write),
+        SHUT_RDWR => Some(std::net::Shutdown::Both),
+        _ => None,
+    }
+}
+
 fn shutdown(env: &mut Environment, socket: i32, how: i32) -> i32 {
     log_dbg!("shutdown({}, {})", socket, how);
-    assert_eq!(how, SHUT_RDWR);
-    close(env, socket)
+    set_errno(env, 0);
+    let Some(kind) = posix_shutdown_kind(how) else {
+        set_errno(env, EINVAL);
+        return -1;
+    };
+    let Some(sock) = State::get_mut(env).sockets.get_mut(&socket) else {
+        set_errno(env, EBADF);
+        return -1;
+    };
+    if sock.type_ == SOCK_STREAM {
+        let Some(stream) = sock.tcp_stream.as_ref() else {
+            set_errno(env, ENOTCONN);
+            return -1;
+        };
+        if let Err(e) = stream.shutdown(kind) {
+            log!("shutdown: socket {} shutdown failed: {}", socket, e);
+            set_errno(env, ENOTCONN);
+            return -1;
+        }
+    }
+    // BSD shutdown() half-closes only the requested direction(s); the
+    // descriptor stays open until the guest closes it.
+    0
 }
 
 fn getpeername(
@@ -1538,5 +1680,29 @@ mod socket_alias_tests {
         assert!(table.get(&4).unwrap().options.contains(&SO_BROADCAST));
         assert!(table.remove(&4).is_some());
         assert!(table.objects.is_empty());
+    }
+
+    #[test]
+    fn posix_shutdown_kinds_accept_half_close_and_reject_invalid() {
+        use std::net::Shutdown;
+        assert_eq!(posix_shutdown_kind(0), Some(Shutdown::Read));
+        assert_eq!(posix_shutdown_kind(1), Some(Shutdown::Write));
+        assert_eq!(posix_shutdown_kind(2), Some(Shutdown::Both));
+        assert_eq!(posix_shutdown_kind(-1), None);
+        assert_eq!(posix_shutdown_kind(3), None);
+    }
+
+    #[test]
+    fn accept_errors_and_peer_addr_are_errno_mapped_not_panics() {
+        assert_eq!(accept_io_errno(io::ErrorKind::WouldBlock), EAGAIN);
+        assert_eq!(
+            accept_io_errno(io::ErrorKind::ConnectionAborted),
+            ECONNABORTED
+        );
+        assert_eq!(accept_io_errno(io::ErrorKind::Other), EIO);
+        let v4: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        assert_eq!(peer_sockaddr_for_guess(v4).to_sockaddr_v4().port(), 1234);
+        let v6: std::net::SocketAddr = "[::1]:4321".parse().unwrap();
+        assert_eq!(peer_sockaddr_for_guess(v6).to_sockaddr_v4().port(), 4321);
     }
 }

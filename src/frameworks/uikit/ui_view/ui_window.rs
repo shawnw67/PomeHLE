@@ -36,6 +36,56 @@ pub struct State {
     /// Non-retaining!
     pub key_window: Option<id>,
     root_view_controllers: std::collections::HashMap<id, id>,
+    window_levels: std::collections::HashMap<id, CGFloat>,
+}
+
+/// Index at which a window with `level` should be inserted in the back-to-front
+/// `windows` list so it sits above all windows of the same or lower level.
+fn front_insert_pos(sorted_levels: &[CGFloat], level: CGFloat) -> usize {
+    sorted_levels.partition_point(|&l| l <= level)
+}
+
+#[cfg(test)]
+mod window_order_tests {
+    use super::front_insert_pos;
+
+    #[test]
+    fn front_insertion_respects_levels_and_ties() {
+        let levels = [0.0, 0.0, 1000.0, 1000.0];
+        assert_eq!(front_insert_pos(&levels, -10.0), 0);
+        assert_eq!(front_insert_pos(&levels, 0.0), 2);
+        assert_eq!(front_insert_pos(&levels, 500.0), 2);
+        assert_eq!(front_insert_pos(&levels, 1000.0), 4);
+        assert_eq!(front_insert_pos(&levels, 3000.0), 4);
+    }
+}
+
+fn window_level_of(env: &crate::Environment, window: id) -> CGFloat {
+    env.framework_state
+        .uikit
+        .ui_view
+        .ui_window
+        .window_levels
+        .get(&window)
+        .copied()
+        .unwrap_or(0.0)
+}
+
+/// Move an existing visible (or about-to-be-visible) window to the front of its
+/// `windowLevel` band in the back-to-front `windows` list.
+fn bring_window_to_front(env: &mut crate::Environment, window: id) {
+    let level = window_level_of(env, window);
+    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+    if let Some(pos) = state.windows.iter().position(|&w| w == window) {
+        state.windows.remove(pos);
+    }
+    let levels: Vec<CGFloat> = state
+        .windows
+        .iter()
+        .map(|&w| state.window_levels.get(&w).copied().unwrap_or(0.0))
+        .collect();
+    let idx = front_insert_pos(&levels, level);
+    state.windows.insert(idx, window);
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -97,19 +147,27 @@ pub const CLASSES: ClassExports = objc_classes! {
             env.framework_state.uikit.ui_view.ui_window.key_window = None;
         }
     }
-    let list = &mut env.framework_state.uikit.ui_view.ui_window.windows;
-    let idx = list.iter().position(|&w| w == this).unwrap();
-    list.remove(idx);
-    log_dbg!(
-        "Deallocating window {:?}. New list of all windows: {:?}",
-        this,
-        list,
-    );
+    {
+        let state = &mut env.framework_state.uikit.ui_view.ui_window;
+        let idx = state.windows.iter().position(|&w| w == this).unwrap();
+        state.windows.remove(idx);
+        state.window_levels.remove(&this);
+        log_dbg!(
+            "Deallocating window {:?}. New list of all windows: {:?}",
+            this,
+            state.windows
+        );
+    }
     msg_super![env; this dealloc]
 }
 
 - (())setHidden:(bool)is_hidden {
+    let was_hidden: bool = msg![env; this isHidden];
     () = msg_super![env; this setHidden:is_hidden];
+    if was_hidden && !is_hidden {
+        bring_window_to_front(env, this);
+        env.framework_state.uikit.ui_view.has_pending_layout = true;
+    }
 
     // TODO: post UIWindowDidBecomeVisibleNotification,
     //            UIWindowDidBecomeHiddenNotification
@@ -119,6 +177,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())makeKeyWindow {
     // TODO: post UIWindowDidResignKeyNotification for previous key window
     env.framework_state.uikit.ui_view.ui_window.key_window = Some(this);
+    bring_window_to_front(env, this);
 
     let center: id = msg_class![env; NSNotificationCenter defaultCenter];
     let notif_name = ns_string::get_static_str(env, UIWindowDidBecomeKeyNotification);
@@ -133,17 +192,25 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: We don't currently have send any non-touch events to windows,
     // so there's no meaning in it yet.
 
-    // FIXME: This should also bump the window to the top of the list.
-
     () = msg![env; this makeKeyWindow];
 
     // TODO: post UIWindowDidBecomeVisibleNotification
     () = msg![env; this setHidden:false];
 }
 
+- (CGFloat)windowLevel {
+    window_level_of(env, this)
+}
+
 - (())setWindowLevel:(CGFloat)level {
-    // TODO: windows are always shown in the order they were made visible.
-    log_dbg!("TODO: [(UIWindow*){:?} setWindowLevel:{}]", this, level);
+    env.framework_state
+        .uikit
+        .ui_view
+        .ui_window
+        .window_levels
+        .insert(this, level);
+    bring_window_to_front(env, this);
+    log_dbg!("[(UIWindow*){:?} setWindowLevel:{}]", this, level);
 }
 
 - (id)rootViewController {
@@ -194,6 +261,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     if view == nil || env.objc.borrow::<UIViewHostObject>(view).view_controller == nil {
         () = msg_super![env; this addSubview:view];
+        if view != nil {
+            layout_subview_on_window_attach(env, view, false);
+        }
         return;
     }
 
@@ -231,6 +301,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     //        three places (user/default options, setStatusBarOrientation: etc,
     //        Info.plist UIInterfaceOrientation etc). It's not clear if these
     //        are really equivalent and should all trigger autorotation.
+    let mut skip_attach_layout = false;
     if let Some(orientation) = match env.window.as_ref().unwrap().current_rotation() {
         crate::window::DeviceOrientation::PortraitUpsideDown => Some(UIDeviceOrientationPortraitUpsideDown),
         crate::window::DeviceOrientation::LandscapeLeft => Some(UIDeviceOrientationLandscapeLeft),
@@ -327,8 +398,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             }
             let target_frame: CGRect = msg![env; this bounds];
             () = msg![env; view setFrame:target_frame];
-            () = msg![env; view layoutSubviews];
         } else if should && skip_legacy_portrait_eagl {
+            skip_attach_layout = true;
             log!(
                 "Skipping landscape autorotation for view {:?} under effective iOS {} (layer {:?} already allocated a portrait EAGL renderbuffer).",
                 view,
@@ -363,12 +434,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
             let view_frame: CGRect = msg![env; view frame];
             log_dbg!("New view frame after re-applying old view frame: {view_frame:?}");
-
-            if is_ios7_or_later || can_relayout_portrait_eagl {
-                () = msg![env; view layoutSubviews];
-            }
         }
     }
+    layout_subview_on_window_attach(env, view, skip_attach_layout);
 }
 
 - (CGPoint)convertPoint:(CGPoint)point
@@ -485,10 +553,45 @@ fn should_skip_legacy_portrait_eagl_autorotation(
     !effective.is_at_least(7, 0) && is_landscape && has_portrait_eagl_renderbuffer && !can_relayout
 }
 
+fn should_layout_on_window_attach(bounds: CGRect, skip_legacy_portrait_eagl: bool) -> bool {
+    !skip_legacy_portrait_eagl && bounds.size.width > 0.0 && bounds.size.height > 0.0
+}
+
+/// Flushes a view's pending layout pass when it is attached to a `UIWindow`
+/// with non-empty bounds. Views such as `EAGLView` allocate their backing
+/// renderbuffer inside `layoutSubviews` and immediately query renderbuffer
+/// dimensions right after `[window addSubview:view]`.
+fn layout_subview_on_window_attach(
+    env: &mut crate::Environment,
+    view: id,
+    skip_legacy_portrait_eagl: bool,
+) {
+    let bounds: CGRect = msg![env; view bounds];
+    if should_layout_on_window_attach(bounds, skip_legacy_portrait_eagl) {
+        () = msg![env; view layoutIfNeeded];
+    }
+}
+
 #[cfg(test)]
 mod autorotation_version_boundary_tests {
-    use super::should_skip_legacy_portrait_eagl_autorotation;
+    use super::{should_layout_on_window_attach, should_skip_legacy_portrait_eagl_autorotation};
+    use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
     use crate::ios_version::{EffectiveIosVersion, IosVersion};
+
+    #[test]
+    fn window_attach_layouts_only_non_empty_unblocked_views() {
+        let non_empty = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 480.0,
+                height: 320.0,
+            },
+        };
+        let zero = CGRect::default();
+        assert!(should_layout_on_window_attach(non_empty, false));
+        assert!(!should_layout_on_window_attach(non_empty, true));
+        assert!(!should_layout_on_window_attach(zero, false));
+    }
 
     #[test]
     fn ios_6x_vs_70_autorotation_boundary() {

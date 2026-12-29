@@ -262,19 +262,9 @@ fn fgetc(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
         return pushback.into();
     }
 
-    let buffer = env.mem.alloc(1);
-
-    match posix_io::read(env, fd, buffer, 1) {
-        -1 => EOF,
-        bytes_read => {
-            let bytes_read: GuestUSize = bytes_read.try_into().unwrap();
-            if bytes_read < 1 {
-                EOF
-            } else {
-                let buf: MutPtr<u8> = buffer.cast();
-                env.mem.read(buf) as i32
-            }
-        }
+    match posix_io::read_byte(env, fd) {
+        Some(byte) => byte as i32,
+        None => EOF,
     }
 }
 

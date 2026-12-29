@@ -69,9 +69,13 @@ final class GameMenu {
     private int handleHostWidth;
     private int handleHostHeight;
     private boolean closing;
+    private static final int PREVIEW_MAX_EDGE = 256;
+    private static final int FULL_CAPTURE_MAX_EDGE = 2560;
+
     private Dialog dialog;
-    private Bitmap frame;
-    private boolean capturing;
+    private Bitmap previewFrame;
+    private Bitmap fullFrame;
+    private boolean capturingFull;
     private int stickDirection;
 
     private ToggleTileViews fastForwardTile;
@@ -470,8 +474,9 @@ final class GameMenu {
         if (handle != null) {
             handle.setVisibility(View.GONE);
         }
-        frame = null;
-        capturing = true;
+        previewFrame = null;
+        fullFrame = null;
+        capturingFull = false;
         stickDirection = 0;
         activity.updateGameMenuState(true);
 
@@ -594,9 +599,7 @@ final class GameMenu {
         LinearLayout.LayoutParams reportParams = new LinearLayout.LayoutParams(0, -2, 1);
         reportParams.setMarginStart(dp(10));
         toolsRow.addView(toolPill(IconKind.REPORT, R.string.pause_report,
-            () -> GameReport.offer(
-                activity, activity.gameName(), activity.gameBundleId(), frame, this::showDialog)),
-            reportParams);
+            this::openReport), reportParams);
         card.addView(toolsRow, toolsRowParams);
 
         // Row 3: Footer actions (Quit on left, primary blue Resume on right).
@@ -628,18 +631,21 @@ final class GameMenu {
             .setInterpolator(new DecelerateInterpolator()).start();
 
         resume.requestFocus();
-        capture(bitmap -> {
+        // Capture only a small preview bitmap (~125 KB vs ~12.5 MB) for the
+        // blurred backdrop and 48dp thumbnail so opening the menu never stalls
+        // the UI/RenderThread on large bitmap upload + blur. Full-res capture
+        // is deferred until Screenshot or Report is tapped.
+        capture(PREVIEW_MAX_EDGE, bitmap -> {
             if (overlay != pane) {
                 if (bitmap != null) {
                     bitmap.recycle();
                 }
                 return;
             }
-            capturing = false;
-            frame = bitmap;
-            if (frame != null) {
-                backdrop.setImageBitmap(frame);
-                thumb.setImageBitmap(frame);
+            previewFrame = bitmap;
+            if (previewFrame != null) {
+                backdrop.setImageBitmap(previewFrame);
+                thumb.setImageBitmap(previewFrame);
             }
         });
     }
@@ -682,8 +688,15 @@ final class GameMenu {
         closing = false;
         fastForwardTile = null;
         holdInputTile = null;
-        frame = null;
-        capturing = false;
+        if (previewFrame != null) {
+            previewFrame.recycle();
+            previewFrame = null;
+        }
+        if (fullFrame != null) {
+            fullFrame.recycle();
+            fullFrame = null;
+        }
+        capturingFull = false;
         activity.updateGameMenuState(false);
         activity.hideSystemBars();
         if (handle != null) {
@@ -780,39 +793,52 @@ final class GameMenu {
         return true;
     }
 
-    private void saveScreenshot() {
-        if (capturing) {
-            Toast.makeText(activity, R.string.pause_capture_pending, Toast.LENGTH_SHORT).show();
-        } else if (frame != null) {
-            GameReport.saveImage(activity, frame);
-        } else {
-            FrameLayout pane = overlay;
-            capturing = true;
-            capture(bitmap -> {
-                if (overlay != pane) {
-                    if (bitmap != null) {
-                        bitmap.recycle();
-                    }
-                    return;
-                }
-                capturing = false;
-                if (bitmap == null) {
-                    Toast.makeText(activity, R.string.pause_capture_failed, Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                frame = bitmap;
-                GameReport.saveImage(activity, bitmap);
-            });
+    private void ensureFullFrame(java.util.function.Consumer<Bitmap> consumer) {
+        if (fullFrame != null) {
+            consumer.accept(fullFrame);
+            return;
         }
+        if (capturingFull) {
+            Toast.makeText(activity, R.string.pause_capture_pending, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        FrameLayout pane = overlay;
+        capturingFull = true;
+        capture(FULL_CAPTURE_MAX_EDGE, bitmap -> {
+            if (overlay != pane) {
+                if (bitmap != null) {
+                    bitmap.recycle();
+                }
+                return;
+            }
+            capturingFull = false;
+            fullFrame = bitmap;
+            consumer.accept(bitmap);
+        });
     }
 
-    private void capture(java.util.function.Consumer<Bitmap> result) {
+    private void saveScreenshot() {
+        ensureFullFrame(bitmap -> {
+            if (bitmap == null) {
+                Toast.makeText(activity, R.string.pause_capture_failed, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            GameReport.saveImage(activity, bitmap);
+        });
+    }
+
+    private void openReport() {
+        ensureFullFrame(bitmap -> GameReport.offer(
+            activity, activity.gameName(), activity.gameBundleId(), bitmap, this::showDialog));
+    }
+
+    private void capture(int maxEdge, java.util.function.Consumer<Bitmap> result) {
         if (!surface.getHolder().getSurface().isValid() || surface.getWidth() <= 0
                 || surface.getHeight() <= 0) {
             result.accept(null);
             return;
         }
-        float scale = Math.min(1f, 2560f / Math.max(surface.getWidth(), surface.getHeight()));
+        float scale = Math.min(1f, (float) maxEdge / Math.max(surface.getWidth(), surface.getHeight()));
         Bitmap bitmap = Bitmap.createBitmap(Math.max(1, Math.round(surface.getWidth() * scale)),
             Math.max(1, Math.round(surface.getHeight() * scale)), Bitmap.Config.ARGB_8888);
         try {

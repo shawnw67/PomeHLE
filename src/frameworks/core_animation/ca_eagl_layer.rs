@@ -122,7 +122,10 @@ pub fn find_fullscreen_eagl_layer_with_overlays(
     let root_layer: id = msg![env; top_window layer];
     let ca_eagl_layer_class: Class = msg_class![env; CAEAGLLayer class];
     let red_alert_ipad = is_red_alert_ipad(env);
-    search_for_fullscreen_eagl_layer(
+    // Prefer a full-screen CAEAGLLayer that has actually presented frames over
+    // a sibling EAGL layer that has never been presented to (apps sometimes
+    // stack an unused or pre-created EAGL view above the active one).
+    let mut found = search_for_fullscreen_eagl_layer(
         env,
         ca_eagl_layer_class,
         root_layer,
@@ -130,7 +133,81 @@ pub fn find_fullscreen_eagl_layer_with_overlays(
         Matrix::identity(),
         0,
         red_alert_ipad,
+        true,
     )
+    .or_else(|| {
+        search_for_fullscreen_eagl_layer(
+            env,
+            ca_eagl_layer_class,
+            root_layer,
+            screen_bounds.size,
+            Matrix::identity(),
+            0,
+            red_alert_ipad,
+            false,
+        )
+    })?;
+    #[cfg(target_os = "android")]
+    filter_android_native_text_preview_overlays(env, &mut found.overlays);
+    Some(found)
+}
+
+/// On Android, an active `UITextView` input session is already shown in the
+/// native floating preview bar (`PomeHleTextEdit.sPreviewBar`). Skip compositing
+/// the guest's bottom-anchored `UITextView` (and any sibling `CAGradientLayer`
+/// keyboard-accessory backdrop bar paired with it, e.g. MHP2G/MHFU's
+/// `hxSoftwareKeyBoard`) over a full-screen `CAEAGLLayer` so it doesn't appear
+/// as a clipped white strip at the bottom of the screen.
+#[cfg(target_os = "android")]
+fn filter_android_native_text_preview_overlays(
+    env: &mut Environment,
+    overlays: &mut Vec<(id, Matrix<4>)>,
+) {
+    use crate::objc::nil;
+
+    if overlays.is_empty() {
+        return;
+    }
+    let first_responder = env.framework_state.uikit.first_responder();
+    if first_responder == nil {
+        return;
+    }
+    let ui_text_view_class: Class = msg_class![env; UITextView class];
+    let is_text_view: bool = msg![env; first_responder isKindOfClass:ui_text_view_class];
+    if !is_text_view {
+        return;
+    }
+    let text_view_layer: id = msg![env; first_responder layer];
+    if !overlays.iter().any(|&(layer, _)| layer == text_view_layer) {
+        return;
+    }
+    let gradient_class: Class = msg_class![env; CAGradientLayer class];
+    let mut keep = Vec::with_capacity(overlays.len());
+    for &(layer, transform) in overlays.iter() {
+        if layer == text_view_layer {
+            continue;
+        }
+        let is_gradient_backdrop = {
+            let is_grad: bool = msg![env; layer isKindOfClass:gradient_class];
+            if is_grad {
+                true
+            } else {
+                let sublayers = env
+                    .objc
+                    .borrow::<CALayerHostObject>(layer)
+                    .sublayers
+                    .clone();
+                sublayers
+                    .into_iter()
+                    .any(|sub| msg![env; sub isKindOfClass:gradient_class])
+            }
+        };
+        if is_gradient_backdrop {
+            continue;
+        }
+        keep.push((layer, transform));
+    }
+    *overlays = keep;
 }
 
 /// Recursive part of [find_fullscreen_eagl_layer_with_overlays]. `parent_size`
@@ -144,6 +221,7 @@ fn search_for_fullscreen_eagl_layer(
     parent_transform: Matrix<4>,
     parent_turns: u8,
     red_alert_ipad: bool,
+    require_presented: bool,
 ) -> Option<FullscreenEaglLayer> {
     let host_obj: &CALayerHostObject = env.objc.borrow(layer);
 
@@ -206,12 +284,14 @@ fn search_for_fullscreen_eagl_layer(
         })
         .collect();
     let opaque = host_obj.opaque;
+    let has_presented_eagl =
+        host_obj.presented_pixels.is_some() || host_obj.last_direct_present.is_some();
     let is_opaque_drawable = opaque && msg![env; layer isKindOfClass:ca_eagl_layer_class];
     if !has_expected_size && !is_opaque_drawable {
         return None;
     }
 
-    if is_opaque_drawable {
+    if is_opaque_drawable && (!require_presented || has_presented_eagl) {
         // Everything drawn after this layer is an overlay: its own sublayers.
         return Some(FullscreenEaglLayer {
             layer,
@@ -235,6 +315,7 @@ fn search_for_fullscreen_eagl_layer(
             transform,
             total_turns,
             red_alert_ipad,
+            require_presented,
         ) {
             // The sublayers above it are drawn after it.
             found.overlays.extend(
@@ -267,6 +348,7 @@ pub fn get_pixels_vec_for_presenting(env: &mut Environment, layer: id) -> Vec<u8
 pub fn present_pixels(env: &mut Environment, layer: id, pixels: Vec<u8>, width: u32, height: u32) {
     let host_obj = env.objc.borrow_mut::<CALayerHostObject>(layer);
     host_obj.presented_pixels = Some((pixels, width, height));
+    host_obj.last_direct_present = None;
     host_obj.gles_texture_is_up_to_date = false;
 }
 
@@ -275,6 +357,166 @@ pub fn present_pixels(env: &mut Environment, layer: id, pixels: Vec<u8>, width: 
 pub fn clear_presented_pixels(env: &mut Environment, layer: id) {
     let host_obj = env.objc.borrow_mut::<CALayerHostObject>(layer);
     host_obj.presented_pixels = None;
+}
+
+/// Record that `layer` was just presented directly by an `EAGLContext`.
+pub fn note_direct_present(env: &mut Environment, layer: id) {
+    env.objc
+        .borrow_mut::<CALayerHostObject>(layer)
+        .last_direct_present = Some(std::time::Instant::now());
+}
+
+/// Whether `layer` is actively receiving direct (fast-path) presentations.
+///
+/// `presented_pixels.is_none()` alone is not sufficient: a layer that has never
+/// presented also has `presented_pixels == None`. Treating such a layer as a
+/// live direct-present fullscreen layer makes both the compositor and the EAGL
+/// presenter defer to each other, producing a black screen.
+pub fn is_direct_presenting(env: &mut Environment, layer: id) -> bool {
+    if layer == crate::objc::nil {
+        return false;
+    }
+    let host_obj = env.objc.borrow::<CALayerHostObject>(layer);
+    host_obj.presented_pixels.is_none()
+        && host_obj
+            .last_direct_present
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
+}
+
+/// Compact human-readable summary of a layer's placement and backing state,
+/// used for rate-limited presentation diagnostics.
+pub fn describe_layer_for_diagnostics(env: &mut Environment, layer: id) -> String {
+    if layer == crate::objc::nil {
+        return "nil".to_string();
+    }
+    let (bounds, pos, hidden, opacity, opaque, has_px, has_cg, has_contents, n_sub) = {
+        let host_obj = env.objc.borrow::<CALayerHostObject>(layer);
+        (
+            host_obj.bounds,
+            host_obj.position,
+            host_obj.hidden,
+            host_obj.opacity,
+            host_obj.opaque,
+            host_obj.presented_pixels.is_some(),
+            host_obj.cg_context.is_some(),
+            host_obj.contents != crate::objc::nil,
+            host_obj.sublayers.len(),
+        )
+    };
+    let windows = env.framework_state.uikit.ui_view.ui_window.windows.clone();
+    let mut win_desc = String::from("window=none");
+    for w in windows {
+        let wl: id = msg![env; w layer];
+        let mut cur = layer;
+        for _ in 0..64 {
+            if cur == crate::objc::nil {
+                break;
+            }
+            if cur == wl {
+                let hidden_w: bool = msg![env; w isHidden];
+                win_desc = format!("window={w:?}(hidden={hidden_w})");
+                break;
+            }
+            let parent: id = msg![env; cur superlayer];
+            cur = parent;
+        }
+        if win_desc != "window=none" {
+            break;
+        }
+    }
+    let superlayer: id = msg![env; layer superlayer];
+    let idx_str = if superlayer != crate::objc::nil {
+        let siblings = env
+            .objc
+            .borrow::<CALayerHostObject>(superlayer)
+            .sublayers
+            .clone();
+        siblings
+            .iter()
+            .position(|&s| s == layer)
+            .map(|i| format!("{}/{}", i, siblings.len()))
+            .unwrap_or_else(|| "not-in-super".to_string())
+    } else {
+        "no-superlayer".to_string()
+    };
+    let bw = bounds.size.width;
+    let bh = bounds.size.height;
+    let px_pos = pos.x;
+    let py_pos = pos.y;
+    format!(
+        "{layer:?}[{win_desc} idx={idx_str} bounds={bw}x{bh} pos=({px_pos},{py_pos}) hid={hidden} a={opacity} opq={opaque} px={has_px} cg={has_cg} cnt={has_contents} sub={n_sub}]"
+    )
+}
+
+/// Compact back-to-front window and layer tree summary for `--trace-fbo`.
+pub fn window_tree_summary_for_diagnostics(env: &mut Environment) -> String {
+    fn visit(
+        env: &mut Environment,
+        layer: id,
+        label: &str,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut String,
+    ) {
+        if *budget == 0 || depth > 4 || layer == crate::objc::nil {
+            return;
+        }
+        *budget -= 1;
+        let (bounds, hidden, opaque, alpha, bg, px, cg, cnt, subs) = {
+            let host_obj = env.objc.borrow::<CALayerHostObject>(layer);
+            (
+                host_obj.bounds,
+                host_obj.hidden,
+                host_obj.opaque,
+                host_obj.opacity,
+                host_obj
+                    .background_color
+                    .as_ref()
+                    .map(|c| (c.r, c.g, c.b, c.a)),
+                host_obj.presented_pixels.is_some(),
+                host_obj.cg_context.is_some(),
+                host_obj.contents != crate::objc::nil,
+                host_obj.sublayers.clone(),
+            )
+        };
+        let bw = bounds.size.width;
+        let bh = bounds.size.height;
+        let bg_s = match bg {
+            Some((r, g, b, a)) if a > 0.01 => format!(" bg=({r:.2},{g:.2},{b:.2},{a:.2})"),
+            _ => String::new(),
+        };
+        let px_s = if px { " px" } else { "" };
+        let cg_s = if cg { " cg" } else { "" };
+        let cnt_s = if cnt { " cnt" } else { "" };
+        let hid = hidden as u8;
+        let opq = opaque as u8;
+        let n_sub = subs.len();
+        out.push_str(&format!(
+            " {label}:{layer:?} {bw}x{bh}{bg_s} hid={hid} a={alpha} opq={opq}{px_s}{cg_s}{cnt_s} sub={n_sub}"
+        ));
+        for (i, s) in subs.iter().enumerate() {
+            visit(env, *s, &format!("{label}.{i}"), depth + 1, budget, out);
+        }
+    }
+
+    let windows = env.framework_state.uikit.ui_view.ui_window.windows.clone();
+    let mut out = String::new();
+    let mut budget = 80usize;
+    for (wi, w) in windows.iter().enumerate() {
+        if budget == 0 {
+            break;
+        }
+        let w = *w;
+        let hidden: bool = msg![env; w isHidden];
+        let level: crate::frameworks::core_graphics::CGFloat = msg![env; w windowLevel];
+        let root: id = msg![env; w layer];
+        out.push_str(&format!(
+            " W{wi}({w:?} hid={} lvl={level} root={root:?})",
+            hidden as u8
+        ));
+        visit(env, root, &format!("w{wi}"), 1, &mut budget, &mut out);
+    }
+    out
 }
 
 #[cfg(test)]

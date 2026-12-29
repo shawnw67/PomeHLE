@@ -92,7 +92,6 @@ fn rebuild_visuals(env: &mut Environment, this: id) {
         () = msg![env; label setFont:font];
         () = msg![env; label setTextColor:white];
         () = msg![env; label setTextAlignment:UITextAlignmentCenter];
-        () = msg![env; label setUserInteractionEnabled:false];
         let is_sel = selected_index >= 0 && selected_index as usize == i;
         let bg = if is_sel { sel_bg } else { unsel_bg };
         () = msg![env; label setBackgroundColor:bg];

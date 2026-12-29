@@ -59,18 +59,33 @@ pub fn resume_all_devices() {
 
 static OPENALMANAGER_INSTANCE_EXISTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Cached host `ALCcontext` pointer currently bound in OpenAL Soft.
+/// `alcMakeContextCurrent` in OpenAL Soft always acquires a global spinlock
+/// and verifies the context even when re-binding the already-current context,
+/// so caching it avoids hundreds of thousands of redundant FFI + lock calls
+/// per second when games poll `alGetSourcei` in tight loops.
+static CURRENT_CONTEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Clear the cached current OpenAL context (call if `alcMakeContextCurrent` is
+/// invoked directly outside [OpenALContext::make_current]).
+pub fn invalidate_current_context_cache() {
+    CURRENT_CONTEXT.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub struct OpenALManager {}
 impl OpenALManager {
     pub fn new() -> Result<Self, String> {
         if OPENALMANAGER_INSTANCE_EXISTS.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return Err("Only one OpenALManager can exist at a time!".to_string());
         }
+        invalidate_current_context_cache();
         Ok(Self {})
     }
 }
 
 impl Drop for OpenALManager {
     fn drop(&mut self) {
+        invalidate_current_context_cache();
         OPENALMANAGER_INSTANCE_EXISTS.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -114,10 +129,12 @@ impl OpenALContext {
         &'al_ctx mut self,
         _manager: &'manager mut OpenALManager,
     ) -> OpenAL<'al_ctx> {
-        // OpenALsoft already caches the current context, no need to
-        // check ourselves.
-        let ret = unsafe { al_sys::alcMakeContextCurrent(self.context) };
-        assert!(ret == ALC_TRUE);
+        let ctx = self.context as usize;
+        if CURRENT_CONTEXT.load(std::sync::atomic::Ordering::Relaxed) != ctx {
+            let ret = unsafe { al_sys::alcMakeContextCurrent(self.context) };
+            assert!(ret == ALC_TRUE);
+            CURRENT_CONTEXT.store(ctx, std::sync::atomic::Ordering::Relaxed);
+        }
         OpenAL {
             _al_lifetime: PhantomData,
         }
@@ -144,6 +161,12 @@ impl OpenALContext {
 
 impl Drop for OpenALContext {
     fn drop(&mut self) {
+        let _ = CURRENT_CONTEXT.compare_exchange(
+            self.context as usize,
+            0,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         unsafe { al_sys::alcDestroyContext(self.context) };
     }
 }

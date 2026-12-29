@@ -520,6 +520,32 @@ fn write_guest_routine(mem: &mut Mem, instructions: &[u32]) -> u32 {
     routine.to_bits()
 }
 
+pub fn fast_tls_addr_for_thread(fast_tls_base: u32, thread: usize) -> u32 {
+    if fast_tls_base != 0 && thread < FAST_TLS_THREADS {
+        fast_tls_base + (thread * FAST_TLS_KEYS * 4) as u32
+    } else {
+        0
+    }
+}
+
+pub fn clear_fast_tls() {
+    FAST_TLS.store(std::ptr::null_mut(), Ordering::Relaxed);
+}
+
+/// Allocate the guest-accessible fast TLS table and register ARM guest
+/// routines for the hottest leaf C library calls (`_pthread_getspecific`,
+/// `_pthread_setspecific`, `___toupper`, small `_memcpy`, small `_memset`)
+/// so they execute directly in Dynarmic JIT without SVC exit/re-entry.
+pub fn init_fast_tls_and_guest_routines(mem: &mut Mem, dyld: &mut Dyld) -> u32 {
+    let tls: MutPtr<u32> = mem.alloc(FAST_TLS_SIZE as u32 * 4).cast();
+    let tls_size = FAST_TLS_SIZE as u32 * 4;
+    mem.bytes_at_mut(tls.cast(), tls_size).fill(0);
+    let tls_host = mem.bytes_at_mut(tls.cast(), tls_size).as_mut_ptr();
+    FAST_TLS.store(tls_host.cast(), Ordering::Relaxed);
+    write_guest_routines(mem, dyld);
+    tls.to_bits()
+}
+
 /// Set up functions that are implemented in guest code. These are the most
 /// frequent host calls, and even if a worker handles them, leaving and
 /// re-entering generated code each time adds up.
@@ -589,6 +615,79 @@ fn write_guest_routines(mem: &mut Mem, dyld: &mut Dyld) {
         ],
     );
     dyld.add_guest_export("_pthread_setspecific", set);
+
+    // Small non-overlapping memcpy (n <= 256) in guest ARM; larger or
+    // overlapping dst >= src copies fall through to host memcpy/memmove.
+    let memcpy_host = dyld.create_proc_address_no_inval(mem, "_memcpy").unwrap();
+    let memcpy_guest = write_guest_routine(
+        mem,
+        &[
+            0xe3520c01, //  0: cmp r2, #256
+            0x8a000012, //  1: bhi host_version (21)
+            0xe0403001, //  2: sub r3, r0, r1
+            0xe1530002, //  3: cmp r3, r2
+            0x3a00000f, //  4: blo host_version (21)
+            0xe1a0c000, //  5: mov r12, r0
+            0xe3520004, //  6: cmp r2, #4
+            0x3a000004, //  7: blo byte_check (13)
+            // word_loop (8):
+            0xe4913004, //  8: ldr r3, [r1], #4
+            0xe4803004, //  9: str r3, [r0], #4
+            0xe2422004, // 10: sub r2, r2, #4
+            0xe3520004, // 11: cmp r2, #4
+            0x2afffffa, // 12: bhs word_loop (8)
+            // byte_check (13):
+            0xe3520000, // 13: cmp r2, #0
+            0x0a000003, // 14: beq done (19)
+            // byte_loop (15):
+            0xe4d13001, // 15: ldrb r3, [r1], #1
+            0xe4c03001, // 16: strb r3, [r0], #1
+            0xe2522001, // 17: subs r2, r2, #1
+            0x1afffffb, // 18: bne byte_loop (15)
+            // done (19):
+            0xe1a0000c, // 19: mov r0, r12
+            0xe12fff1e, // 20: bx lr
+            // host_version (21):
+            LDR_PC,
+            memcpy_host.addr_with_thumb_bit(),
+        ],
+    );
+    dyld.add_guest_export("_memcpy", memcpy_guest);
+
+    // Small memset (n <= 256) in guest ARM; larger fills fall through to host.
+    let memset_host = dyld.create_proc_address_no_inval(mem, "_memset").unwrap();
+    let memset_guest = write_guest_routine(
+        mem,
+        &[
+            0xe3520c01, //  0: cmp r2, #256
+            0x8a000010, //  1: bhi host_version (19)
+            0xe1a0c000, //  2: mov r12, r0
+            0xe20110ff, //  3: and r1, r1, #0xff
+            0xe1811401, //  4: orr r1, r1, r1, lsl #8
+            0xe1811801, //  5: orr r1, r1, r1, lsl #16
+            0xe3520004, //  6: cmp r2, #4
+            0x3a000003, //  7: blo byte_check (12)
+            // word_loop (8):
+            0xe4801004, //  8: str r1, [r0], #4
+            0xe2422004, //  9: sub r2, r2, #4
+            0xe3520004, // 10: cmp r2, #4
+            0x2afffffb, // 11: bhs word_loop (8)
+            // byte_check (12):
+            0xe3520000, // 12: cmp r2, #0
+            0x0a000002, // 13: beq done (17)
+            // byte_loop (14):
+            0xe4c01001, // 14: strb r1, [r0], #1
+            0xe2522001, // 15: subs r2, r2, #1
+            0x1afffffc, // 16: bne byte_loop (14)
+            // done (17):
+            0xe1a0000c, // 17: mov r0, r12
+            0xe12fff1e, // 18: bx lr
+            // host_version (19):
+            LDR_PC,
+            memset_host.addr_with_thumb_bit(),
+        ],
+    );
+    dyld.add_guest_export("_memset", memset_guest);
 }
 
 struct Job {
@@ -658,7 +757,7 @@ pub struct Pool {
 impl Pool {
     pub fn new(
         mem: &mut Mem,
-        dyld: &mut Dyld,
+        fast_tls_base: u32,
         count: usize,
         ignore_gl_errors: bool,
         fastmem: bool,
@@ -667,12 +766,6 @@ impl Pool {
             mem.protect_null_segment();
         }
         ACTIVE.store(true, Ordering::Relaxed);
-        let tls: MutPtr<u32> = mem.alloc(FAST_TLS_SIZE as u32 * 4).cast();
-        let tls_size = FAST_TLS_SIZE as u32 * 4;
-        mem.bytes_at_mut(tls.cast(), tls_size).fill(0);
-        let tls_host = mem.bytes_at_mut(tls.cast(), tls_size).as_mut_ptr();
-        FAST_TLS.store(tls_host.cast(), Ordering::Relaxed);
-        write_guest_routines(mem, dyld);
         IGNORE_GL_ERRORS.store(ignore_gl_errors, Ordering::Relaxed);
         let main_thread = Arc::new(Sleeper::current());
         let workers = (0..count)
@@ -684,7 +777,7 @@ impl Pool {
                 });
                 // The main CPU has processor ID 0.
                 let cpu = Cpu::new_for_parallel_use(Some(&mut *mem), i + 1, fastmem);
-                let cpu = WorkerCpu(cpu, tls.to_bits());
+                let cpu = WorkerCpu(cpu, fast_tls_base);
                 let thread_worker = worker.clone();
                 let thread_main = main_thread.clone();
                 std::thread::Builder::new()
@@ -862,5 +955,165 @@ fn worker_main(cpu: WorkerCpu, worker: Arc<Worker>, main_thread: Arc<Sleeper>) {
         job.state = Some(state);
         worker.phase.store(DONE, Ordering::Release);
         main_thread.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_guest_call(
+        cpu: &mut Cpu,
+        mem: &mut Mem,
+        func_addr: u32,
+        r0: u32,
+        r1: u32,
+        r2: u32,
+    ) -> (CpuState, u32) {
+        let sentinel_lr = 0x0000_0000u32;
+        // Write a sentinel SVC at a dedicated return stub so we know when `bx lr` ran.
+        let ret_stub = write_guest_routine(mem, &[0xef000001]); // svc #1
+        let _ = sentinel_lr;
+        cpu.regs_mut()[0] = r0;
+        cpu.regs_mut()[1] = r1;
+        cpu.regs_mut()[2] = r2;
+        cpu.regs_mut()[Cpu::LR] = ret_stub;
+        cpu.regs_mut()[Cpu::PC] = func_addr;
+        cpu.set_cpsr(cpu.cpsr() & !Cpu::CPSR_THUMB);
+        let mut ticks = 100_000u64;
+        let state = cpu.run_or_step(mem, Some(&mut ticks));
+        (state, cpu.regs()[0])
+    }
+
+    #[test]
+    fn guest_routines_tls_memcpy_memset() {
+        let mut mem = Mem::new();
+        let mut dyld = Dyld::new();
+        let fast_tls_base = init_fast_tls_and_guest_routines(&mut mem, &mut dyld);
+        let mut cpu = Cpu::new_with_fastmem(Some(&mut mem), false);
+        cpu.set_thread_id(fast_tls_addr_for_thread(fast_tls_base, 0));
+
+        // 1. pthread_setspecific / pthread_getspecific (no SVC fallback for key 1..=64)
+        let set_addr = dyld
+            .create_proc_address_no_inval(&mut mem, "_pthread_setspecific")
+            .unwrap()
+            .addr_without_thumb_bit();
+        let get_addr = dyld
+            .create_proc_address_no_inval(&mut mem, "_pthread_getspecific")
+            .unwrap()
+            .addr_without_thumb_bit();
+        let (st, res) = run_guest_call(&mut cpu, &mut mem, set_addr, 3, 0x1234_5678, 0);
+        assert!(
+            matches!(st, CpuState::Svc(1)),
+            "expected return stub, got {st:?}"
+        );
+        assert_eq!(res, 0);
+        let (st, val) = run_guest_call(&mut cpu, &mut mem, get_addr, 3, 0, 0);
+        assert!(
+            matches!(st, CpuState::Svc(1)),
+            "expected return stub, got {st:?}"
+        );
+        assert_eq!(val, 0x1234_5678);
+        assert_eq!(fast_tls_get(0, 2), 0x1234_5678);
+
+        // 2. memcpy: 0, 1, 3, 4, 7, 17, 256 bytes (aligned & unaligned)
+        let memcpy_addr = dyld
+            .create_proc_address_no_inval(&mut mem, "_memcpy")
+            .unwrap()
+            .addr_without_thumb_bit();
+        let src: MutPtr<u8> = mem.alloc(512).cast();
+        let dst: MutPtr<u8> = mem.alloc(512).cast();
+        for i in 0..512u32 {
+            mem.write(src + i, (i.wrapping_mul(37) ^ 0x5a) as u8);
+        }
+        for &(src_off, dst_off, len) in &[
+            (0u32, 0u32, 0u32),
+            (0, 0, 1),
+            (1, 2, 3),
+            (0, 0, 4),
+            (1, 3, 7),
+            (3, 1, 17),
+            (0, 0, 256),
+        ] {
+            mem.bytes_at_mut(dst, 512).fill(0xee);
+            let (st, ret) = run_guest_call(
+                &mut cpu,
+                &mut mem,
+                memcpy_addr,
+                dst.to_bits() + dst_off,
+                src.to_bits() + src_off,
+                len,
+            );
+            assert!(
+                matches!(st, CpuState::Svc(1)),
+                "memcpy len={len} unexpectedly fell back: {st:?}"
+            );
+            assert_eq!(ret, dst.to_bits() + dst_off);
+            let expected: Vec<u8> = mem.bytes_at(src + src_off, len).to_vec();
+            let actual: Vec<u8> = mem.bytes_at(dst + dst_off, len).to_vec();
+            assert_eq!(actual, expected, "memcpy mismatch for len={len}");
+            assert_eq!(mem.read(dst + dst_off + len), 0xee);
+        }
+        // memcpy > 256 falls through to host trampoline (Svc != 1)
+        let (st, _) = run_guest_call(
+            &mut cpu,
+            &mut mem,
+            memcpy_addr,
+            dst.to_bits(),
+            src.to_bits(),
+            257,
+        );
+        assert!(matches!(st, CpuState::Svc(s) if s != 1));
+        // overlapping dst > src falls through to host trampoline
+        let (st, _) = run_guest_call(
+            &mut cpu,
+            &mut mem,
+            memcpy_addr,
+            src.to_bits() + 4,
+            src.to_bits(),
+            16,
+        );
+        assert!(matches!(st, CpuState::Svc(s) if s != 1));
+
+        // 3. memset: 0, 1, 3, 4, 7, 17, 256 bytes (including negative i32 ch)
+        let memset_addr = dyld
+            .create_proc_address_no_inval(&mut mem, "_memset")
+            .unwrap()
+            .addr_without_thumb_bit();
+        for &(dst_off, len, ch) in &[
+            (0u32, 0u32, 0xabu32),
+            (1, 1, 0xcd),
+            (2, 3, 0xff_ff_ff_ef),
+            (0, 4, 0x00),
+            (1, 7, 0x42),
+            (3, 17, 0x99),
+            (0, 256, 0x55),
+        ] {
+            mem.bytes_at_mut(dst, 512).fill(0x11);
+            let (st, ret) = run_guest_call(
+                &mut cpu,
+                &mut mem,
+                memset_addr,
+                dst.to_bits() + dst_off,
+                ch,
+                len,
+            );
+            assert!(
+                matches!(st, CpuState::Svc(1)),
+                "memset len={len} unexpectedly fell back: {st:?}"
+            );
+            assert_eq!(ret, dst.to_bits() + dst_off);
+            let actual: Vec<u8> = mem.bytes_at(dst + dst_off, len).to_vec();
+            assert!(
+                actual.iter().all(|&b| b == (ch as u8)),
+                "memset mismatch for len={len}"
+            );
+            assert_eq!(mem.read(dst + dst_off + len), 0x11);
+        }
+        // memset > 256 falls through to host trampoline
+        let (st, _) = run_guest_call(&mut cpu, &mut mem, memset_addr, dst.to_bits(), 0xaa, 257);
+        assert!(matches!(st, CpuState::Svc(s) if s != 1));
+
+        clear_fast_tls();
     }
 }

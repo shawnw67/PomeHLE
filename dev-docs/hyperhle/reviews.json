@@ -1,0 +1,390 @@
+{
+  "uf": "d94c48f37bb5316aa2b87692b3aa6448f1fb20d6",
+  "hyper": "ff8eb8274130560efbafc56704e64ee7c5279572",
+  "additional": [
+    {
+      "path": "src/frameworks/audio_toolbox/audio_format.rs",
+      "category": "uf-added",
+      "candidate_hyper_exports": [
+        "AudioFormatGetProperty",
+        "AudioFormatGetPropertyInfo"
+      ]
+    }
+  ],
+  "default": "pending",
+  "reviews": {
+    "ported (textual; not tested with games)": [
+      "src/android_jni.rs",
+      "src/android_media.rs",
+      "src/audio/mic.rs",
+      "src/audio/mic_macos.c",
+      "src/frameworks/accounts.rs",
+      "src/frameworks/audio_toolbox/audio_file_stream.rs",
+      "src/frameworks/audio_toolbox/audio_queue.rs",
+      "src/frameworks/audio_toolbox/audio_session.rs",
+      "src/frameworks/audio_toolbox/ext_audio_file.rs",
+      "src/frameworks/avfoundation/av_audio_player.rs",
+      "src/frameworks/avfoundation/av_audio_session.rs",
+      "src/frameworks/avfoundation/av_capture.rs",
+      "src/frameworks/avfoundation/av_player.rs",
+      "src/frameworks/avfoundation/av_speech.rs",
+      "src/frameworks/captive_network.rs",
+      "src/frameworks/cf_http_message.rs",
+      "src/frameworks/cf_network.rs",
+      "src/frameworks/contacts.rs",
+      "src/frameworks/core_animation/ca_animation.rs",
+      "src/frameworks/core_animation/ca_keyframe_animation.rs",
+      "src/frameworks/core_animation/ca_transform3d.rs",
+      "src/frameworks/core_foundation/cf_binary_heap.rs",
+      "src/frameworks/core_foundation/cf_error.rs",
+      "src/frameworks/core_foundation/cf_host.rs",
+      "src/frameworks/core_foundation/cf_locale.rs",
+      "src/frameworks/core_foundation/cf_net_service.rs",
+      "src/frameworks/core_foundation/cf_notification_center.rs",
+      "src/frameworks/core_foundation/cf_preferences.rs",
+      "src/frameworks/core_foundation/cf_set.rs",
+      "src/frameworks/core_foundation/cf_socket.rs",
+      "src/frameworks/core_foundation/cf_uuid.rs",
+      "src/frameworks/core_foundation/time.rs",
+      "src/frameworks/core_graphics/cg_color.rs",
+      "src/frameworks/core_graphics/cg_color_space.rs",
+      "src/frameworks/core_graphics/cg_data_provider.rs",
+      "src/frameworks/core_graphics/cg_font.rs",
+      "src/frameworks/core_graphics/cg_geometry.rs",
+      "src/frameworks/core_graphics/cg_layer.rs",
+      "src/frameworks/core_graphics/cg_pattern.rs",
+      "src/frameworks/core_graphics/path_geometry.rs",
+      "src/frameworks/core_image.rs",
+      "src/frameworks/core_image/pipeline.rs",
+      "src/frameworks/core_location.rs",
+      "src/frameworks/core_media.rs",
+      "src/frameworks/core_motion.rs",
+      "src/frameworks/core_telephony.rs",
+      "src/frameworks/foundation.rs",
+      "src/frameworks/foundation/ab_people_picker_navigation_controller.rs",
+      "src/frameworks/foundation/asidentifier_manager.rs",
+      "src/frameworks/foundation/chipmunk_space.rs",
+      "src/frameworks/foundation/ns_condition.rs",
+      "src/frameworks/foundation/ns_decimal_number.rs",
+      "src/frameworks/foundation/ns_exception.rs",
+      "src/frameworks/foundation/ns_file_handle.rs",
+      "src/frameworks/foundation/ns_file_manager.rs",
+      "src/frameworks/foundation/ns_hash_table.rs",
+      "src/frameworks/foundation/ns_host.rs",
+      "src/frameworks/foundation/ns_http_cookie_storage.rs",
+      "src/frameworks/foundation/ns_index_set.rs",
+      "src/frameworks/foundation/ns_input_stream.rs",
+      "src/frameworks/foundation/ns_map_table.rs",
+      "src/frameworks/foundation/ns_metadata_query.rs",
+      "src/frameworks/foundation/ns_net_service.rs",
+      "src/frameworks/foundation/ns_objc_runtime.rs",
+      "src/frameworks/foundation/ns_object.rs",
+      "src/frameworks/foundation/ns_operation.rs",
+      "src/frameworks/foundation/ns_ordered_set.rs",
+      "src/frameworks/foundation/ns_persistent_store_coordinator.rs",
+      "src/frameworks/foundation/ns_pointer_array.rs",
+      "src/frameworks/foundation/ns_port.rs",
+      "src/frameworks/foundation/ns_predicate.rs",
+      "src/frameworks/foundation/ns_progress.rs",
+      "src/frameworks/foundation/ns_regular_expression.rs",
+      "src/frameworks/foundation/ns_sort_descriptor.rs",
+      "src/frameworks/foundation/ns_text_checking_result.rs",
+      "src/frameworks/foundation/ns_ubiquitous_key_value_store.rs",
+      "src/frameworks/foundation/ns_undo_manager.rs",
+      "src/frameworks/foundation/ns_url_response.rs",
+      "src/frameworks/foundation/ns_url_session.rs",
+      "src/frameworks/foundation/ns_uuid.rs",
+      "src/frameworks/foundation/url_loading.rs",
+      "src/frameworks/foundation/url_protocol.rs",
+      "src/frameworks/game_kit/ad_banner_view.rs",
+      "src/frameworks/game_kit/fb_session.rs",
+      "src/frameworks/game_kit/gk_achievement.rs",
+      "src/frameworks/game_kit/gk_challenge_event_handler.rs",
+      "src/frameworks/game_kit/gk_leaderboard_view_controller.rs",
+      "src/frameworks/game_kit/gk_session.rs",
+      "src/frameworks/game_kit/gk_turn_based_event_handler.rs",
+      "src/frameworks/gl_kit.rs",
+      "src/frameworks/image_io.rs",
+      "src/frameworks/libbz2.rs",
+      "src/frameworks/libicucore.rs",
+      "src/frameworks/libsqlite3.rs",
+      "src/frameworks/libxml2.rs",
+      "src/frameworks/libxml2_wrapper/Cargo.toml",
+      "src/frameworks/libxml2_wrapper/build.rs",
+      "src/frameworks/libxml2_wrapper/lib.rs",
+      "src/frameworks/libxml2_wrapper/shim.c",
+      "src/frameworks/libxml2_wrapper/tests.rs",
+      "src/frameworks/localytics.rs",
+      "src/frameworks/media_player/mf_mail_compose_view_controller.rs",
+      "src/frameworks/media_player/movie_video.rs",
+      "src/frameworks/media_player/mp_volume_view.rs",
+      "src/frameworks/media_toolbox.rs",
+      "src/frameworks/metal.rs",
+      "src/frameworks/openal.rs",
+      "src/frameworks/pass_kit.rs",
+      "src/frameworks/replay_kit.rs",
+      "src/frameworks/safari_services.rs",
+      "src/frameworks/social.rs",
+      "src/frameworks/system_configuration/sc_network_reachability.rs",
+      "src/frameworks/tw_tweet_compose_view_controller.rs",
+      "src/frameworks/uikit.rs",
+      "src/frameworks/uikit/ns_paragraph_style.rs",
+      "src/frameworks/uikit/ui_action_sheet.rs",
+      "src/frameworks/uikit/ui_activity.rs",
+      "src/frameworks/uikit/ui_alert_controller.rs",
+      "src/frameworks/uikit/ui_application.rs",
+      "src/frameworks/uikit/ui_color.rs",
+      "src/frameworks/uikit/ui_custom_object.rs",
+      "src/frameworks/uikit/ui_document.rs",
+      "src/frameworks/uikit/ui_gesture_recognizer.rs",
+      "src/frameworks/uikit/ui_graphics.rs",
+      "src/frameworks/uikit/ui_image.rs",
+      "src/frameworks/uikit/ui_image_picker_controller.rs",
+      "src/frameworks/uikit/ui_keyboard.rs",
+      "src/frameworks/uikit/ui_launch_delegate.rs",
+      "src/frameworks/uikit/ui_layout_placeholders.rs",
+      "src/frameworks/uikit/ui_navigation_bar.rs",
+      "src/frameworks/uikit/ui_nib.rs",
+      "src/frameworks/uikit/ui_page_view_controller.rs",
+      "src/frameworks/uikit/ui_pinch_gesture_recognizer.rs",
+      "src/frameworks/uikit/ui_popover_controller.rs",
+      "src/frameworks/uikit/ui_rotation_gesture_recognizer.rs",
+      "src/frameworks/uikit/ui_search_bar.rs",
+      "src/frameworks/uikit/ui_split_view_controller.rs",
+      "src/frameworks/uikit/ui_storyboard.rs",
+      "src/frameworks/uikit/ui_tab_bar_controller.rs",
+      "src/frameworks/uikit/ui_tab_bar_item.rs",
+      "src/frameworks/uikit/ui_text_input.rs",
+      "src/frameworks/uikit/ui_view/ui_collection_view.rs",
+      "src/frameworks/uikit/ui_view/ui_refresh_control.rs",
+      "src/frameworks/uikit/ui_view/ui_table_view.rs",
+      "src/frameworks/uikit/ui_view/ui_text_selection_view.rs",
+      "src/frameworks/uikit/ui_view_controller.rs",
+      "src/frameworks/watch_connectivity.rs",
+      "src/libc/aio.rs",
+      "src/libc/arpa/inet.rs",
+      "src/libc/asl.rs",
+      "src/libc/clocale.rs",
+      "src/libc/codesign.rs",
+      "src/libc/ctype.rs",
+      "src/libc/dirent.rs",
+      "src/libc/dlfcn.rs",
+      "src/libc/execinfo.rs",
+      "src/libc/ifaddrs.rs",
+      "src/libc/mach/arm/task.rs",
+      "src/libc/mach/error.rs",
+      "src/libc/mach/host.rs",
+      "src/libc/mach/mach_port.rs",
+      "src/libc/mach/time.rs",
+      "src/libc/mach_o.rs",
+      "src/libc/malloc.rs",
+      "src/libc/mmap.rs",
+      "src/libc/netdb.rs",
+      "src/libc/pthread/cond.rs",
+      "src/libc/pthread/mutex.rs",
+      "src/libc/pthread/rwlock.rs",
+      "src/libc/pthread/thread.rs",
+      "src/libc/pwd.rs",
+      "src/libc/resolv.rs",
+      "src/libc/semaphore.rs",
+      "src/libc/setjmp.rs",
+      "src/libc/signal.rs",
+      "src/libc/socket.rs",
+      "src/libc/stdio.rs",
+      "src/libc/stdio/printf.rs",
+      "src/libc/string.rs",
+      "src/libc/sys/resource.rs",
+      "src/libc/time.rs",
+      "src/libc/unistd.rs",
+      "src/libc/uuid.rs",
+      "src/libc/wchar.rs",
+      "src/objc.rs",
+      "src/objc/type_encoding.rs",
+      "src/objc/weak.rs"
+    ],
+    "partial: libc batch (FPSCR access)": [
+      "src/cpu.rs",
+      "src/cpu/dynarmic_wrapper/lib.cpp",
+      "src/cpu/dynarmic_wrapper/lib.rs"
+    ],
+    "partial (RTTI vtable registration and preference for complete guest C++ runtime; other linker differences remain)": [
+      "src/dyld.rs"
+    ],
+    "ported: ES2/ES3 batch": [
+      "src/env_flags.rs",
+      "src/frameworks/opengles.rs",
+      "src/frameworks/opengles/gles_guest.rs",
+      "src/frameworks/opengles/software_vao.rs",
+      "src/gles.rs",
+      "src/gles/gl_bindings/build.rs",
+      "src/gles/gl_bindings/lib.rs",
+      "src/gles/gles1_native.rs",
+      "src/gles/gles1_on_gl2.rs",
+      "src/gles/gles1_on_gles2.rs",
+      "src/gles/gles2_glsl.rs",
+      "src/gles/gles2_native.rs",
+      "src/gles/gles2_on_gl3.rs",
+      "src/gles/gles3_native.rs",
+      "src/gles/gles3_on_gl3.rs",
+      "src/gles/gles_generic.rs",
+      "src/gles/present.rs",
+      "src/gles/util.rs"
+    ],
+    "partial (Geometry Dash streamed-music memory policy; other differences remain)": [
+      "src/environment.rs"
+    ],
+    "partial (FFT, vector, BLAS and image-buffer copying; image format conversion unsupported)": [
+      "src/frameworks/accelerate.rs"
+    ],
+    "partial (isolated in-memory records, multi-values, names and access callbacks; persistence remains unsupported)": [
+      "src/frameworks/address_book.rs"
+    ],
+    "partial (RemoteIO, one mixer, same-format converter inputs, basic gain/rate and 3D position; format conversion remains unsupported)": [
+      "src/frameworks/audio_toolbox/au_graph.rs"
+    ],
+    "partial (enumeration and instances for RemoteIO, mixers and passthrough converters; other components remain)": [
+      "src/frameworks/audio_toolbox/audio_components.rs"
+    ],
+    "partial (same-rate packed interleaved/planar LPCM, mono/stereo mixing, buffer-list/callback conversion, properties and lifetime checks; resampling and codecs remain)": [
+      "src/frameworks/audio_toolbox/audio_converter.rs"
+    ],
+    "partial (file reads and metadata, AudioFormat PCM queries via audio_format.rs; writing and further user-data APIs remain)": [
+      "src/frameworks/audio_toolbox/audio_file.rs"
+    ],
+    "partial (LPCM metadata and compressed component enumeration; compressed format descriptions and further properties remain)": [
+      "src/frameworks/audio_toolbox/audio_format.rs"
+    ],
+    "partial (file/alert playback and registered run-loop completion callbacks; physical vibration, custom modes and sound properties remain)": [
+      "src/frameworks/audio_toolbox/audio_services.rs"
+    ],
+    "partial (property info, callbacks, output reset, basic mixer parameters and same-format converter pull rendering; mixer pull rendering and advanced controls remain)": [
+      "src/frameworks/audio_toolbox/audio_unit.rs"
+    ],
+    "partial (SHA digests, MD5, HMAC, PBKDF2, AES and RC4 cryptors; DES remains)": [
+      "src/frameworks/common_crypto.rs"
+    ],
+    "partial (system/default memory operations and callable allocator context; custom allocators remain)": [
+      "src/frameworks/core_foundation/cf_allocator.rs"
+    ],
+    "partial (collection operations, callbacks, ownership and descriptions; fixed-capacity semantics remain)": [
+      "src/frameworks/core_foundation/cf_array.rs"
+    ],
+    "partial (creation, copying, substring, per-range attribute queries and mutable editing; live mutable string remains)": [
+      "src/frameworks/core_foundation/cf_attributed_string.rs"
+    ],
+    "partial (bundle metadata, resources, explicit-language strings, UTF-16 tables and internal directory/executable URLs; bundle discovery included; dynamic loading and additional metadata remain)": [
+      "src/frameworks/core_foundation/cf_bundle.rs"
+    ],
+    "partial (mutable data operations, retain/release and equality; fixed-capacity semantics remain)": [
+      "src/frameworks/core_foundation/cf_data.rs"
+    ],
+    "partial (collection operations, callbacks and ownership; fixed-capacity semantics remain)": [
+      "src/frameworks/core_foundation/cf_dictionary.rs"
+    ],
+    "partial (version-zero sources and custom modes; observers and separate modes remain)": [
+      "src/frameworks/core_foundation/cf_run_loop.rs"
+    ],
+    "partial (timer accessors and ownership; custom order and context callbacks remain)": [
+      "src/frameworks/core_foundation/cf_run_loop_timer.rs"
+    ],
+    "partial (memory and file read/write streams; socket streams remain)": [
+      "src/frameworks/core_foundation/cf_stream.rs"
+    ],
+    "partial (creation with no-copy entry-point ownership, external BOM decoding, mutation, UTF-16 range search, combined basic search flags, bulk replacement, padding, lowercase, trimming and UTF-8/UTF-16 external data; locale-aware search and further transforms remain)": [
+      "src/frameworks/core_foundation/cf_string.rs"
+    ],
+    "partial (class-cluster type IDs, distinct booleans, generic equality and owned descriptions; additional CF types remain)": [
+      "src/frameworks/core_foundation/cf_type.rs"
+    ],
+    "partial (URL components, escaped paths, file absolute URLs, stable strings and byte copying; hierarchical base resolution included; legacy compatibility parsing and component ranges remain)": [
+      "src/frameworks/core_foundation/cf_url.rs"
+    ],
+    "partial (path drawing, dashed strokes, fill rules, clipping bounds/reset, tiled images, text and color operations; image masks remain)": [
+      "src/frameworks/core_graphics/cg_context.rs"
+    ],
+    "partial (image copy, metadata, masks, scaling and single-frame image sources/thumbnails; advanced image source options remain)": [
+      "src/frameworks/core_graphics/cg_image.rs"
+    ],
+    "partial (path lifecycle, lines, curves, arcs, ellipses, bounds and CGContext drawing; curved geometry is approximated)": [
+      "src/frameworks/core_graphics/cg_path.rs"
+    ],
+    "partial (font metrics, glyph drawing and graphics-font bridging; layout remains)": [
+      "src/frameworks/core_text.rs"
+    ],
+    "partial (per-range attributes, copying, substring, text edits and block enumeration; live mutable string and some enumeration options remain)": [
+      "src/frameworks/foundation/ns_attributed_string.rs"
+    ],
+    "partial (bundle metadata, localized resources, UTF-16 string-table parsing and internal framework/support/plugin URLs; other Hyper differences remain)": [
+      "src/frameworks/foundation/ns_bundle.rs"
+    ],
+    "partial (URL components, file URL serialization and absolute file URLs; hierarchical base resolution and retained base URLs included; other Hyper differences remain)": [
+      "src/frameworks/foundation/ns_url.rs"
+    ],
+    "ported: ES2/ES3 and guest-mirrored OES buffer mapping": [
+      "src/frameworks/opengles/eagl.rs"
+    ],
+    "replaced by Hyper ES2 backends (ES2/ES3 batch)": [
+      "src/frameworks/opengles/gles2_guest.rs",
+      "src/gles/programmable.rs"
+    ],
+    "kept, hooked into Hyper ES2 (ES2/ES3 batch)": [
+      "src/frameworks/opengles/matrix_palette.rs",
+      "src/frameworks/opengles/p2g_wide.rs"
+    ],
+    "not ported on purpose": [
+      "src/frameworks/raknet.rs"
+    ],
+    "partial: SecRandomCopyBytes; remaining declarations pending": [
+      "src/frameworks/security.rs"
+    ],
+    "partial (CGPath bridge, curves, ovals, copying, fill, dashed stroke and clipping; advanced stroke styling remains)": [
+      "src/frameworks/uikit/ui_bezier_path.rs"
+    ],
+    "partial: UIEdgeInsets return ABI; remaining declarations pending": [
+      "src/frameworks/uikit/ui_geometry.rs"
+    ],
+    "partial: screen traits, scale, coordinates and overscan; remaining declarations pending": [
+      "src/frameworks/uikit/ui_screen.rs"
+    ],
+    "partial: ES2/ES3 batch (GL contexts, GLES options, helpers)": [
+      "src/image.rs",
+      "src/lib.rs",
+      "src/log.rs",
+      "src/options.rs",
+      "src/window.rs"
+    ],
+    "partial (thread-aware static guards, destructor callbacks and RTTI for guest-provided typeinfo; missing-vtable handling and exception unwinding remain)": [
+      "src/libc/cxxabi.rs"
+    ],
+    "partial (block/function scheduling, barriers, apply, queues, groups and timers; additional source variants remain)": [
+      "src/libc/dispatch.rs"
+    ],
+    "partial (timer and data add/or/replace sources; I/O and signal sources remain)": [
+      "src/libc/dispatch_source.rs"
+    ],
+    "partial: libc batch (EDOM)": [
+      "src/libc/errno.rs"
+    ],
+    "ported (arithmetic, bitwise, comparison and cooperative spinlock operations)": [
+      "src/libc/libkern/os_atomic.rs"
+    ],
+    "partial (try/timed waits, signal-all and atomic wait-signal; targeted signaling and timed wait-signal remain)": [
+      "src/libc/mach/semaphore.rs"
+    ],
+    "partial (page-granular allocation, partial deallocation and read-overwrite; remap and protection remain)": [
+      "src/libc/mach/vm_map.rs"
+    ],
+    "ported: libc batch (bogus C++ symbol exports left out)": [
+      "src/libc/math.rs"
+    ],
+    "partial (latest Hyper dup/dup2/F_DUPFD for files and sockets; standard descriptors and other declarations remain)": [
+      "src/libc/posix_io.rs"
+    ],
+    "ported: libc batch (UF allocators kept; abort/_exit without Hyper's termination machinery)": [
+      "src/libc/stdlib.rs"
+    ],
+    "partial: ES2/ES3, GL host-pointer hardening, and Geometry Dash audio buffer lifetime": [
+      "src/mem.rs"
+    ]
+  }
+}

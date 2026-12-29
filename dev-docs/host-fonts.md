@@ -12,26 +12,6 @@ Fonts that an App/IPA itself bundles are still loaded exactly as before and keep
 their priority. What the guest *sees* (font names, default weight, fallback
 order) is still decided by `runtime_os`; the host only supplies the glyphs.
 
-## Files
-
-| File | Role |
-| --- | --- |
-| `src/host_fonts.rs` (new) | Shared request/match types, run resolution, font cache, platform providers |
-| `src/font_policy.rs` (new) | Guest language tags, `plan_for_text()` (app fonts first, then host fonts) |
-| `src/font.rs` | `FontPlan` (ordered stack), `from_host_bytes`, `can_draw()`, line breaking and drawing use the same stack |
-| `src/frameworks/uikit/ui_font.rs` | `UIFont` resolves app fonts first, then the host |
-| `src/frameworks/core_text.rs` | Multi-font runs + alias glyphs (the old single-bit fallback is gone) |
-| `src/frameworks/core_graphics/cg_font.rs`, `cg_context.rs` | Host fonts and app fonts registered by PostScript/family name |
-| `src/arm64_session.rs` | Uses `plan_for_text()` for the ARM64 text path |
-| `src/fs.rs` | Only host font files that were actually matched are readable by the guest |
-| `src/bundle.rs`, `src/licenses.rs`, `src/paths.rs`, `src/lib.rs` | No bundled font resources or licences any more |
-
-Removed: `PomeHLE_fonts/` (19 files) and the `android/app/src/main/assets/PomeHLE_fonts`
-symlink; `dev-scripts/make-macos-bundle.sh`, `make-windows-bundle.sh`,
-`prepare-release.sh`, `controller-smoke-test.py`, `README.md`, `README.en.md` and
-`dev-docs/building.md` were updated. `tests/TestApp.app/LiberationMono-Regular.ttf`
-belongs to the test app itself and is kept.
-
 ## Selection rules (shared)
 
 - A character counts as **covered** only when the font has a glyph **with an

@@ -136,7 +136,7 @@ python3 dev-scripts/analyze-mhp2g-lobby-log.py --self-test
 python3 dev-scripts/analyze-mhp2g-lobby-log.py HOST_LOG CLIENT_LOG > lobby-summary.json
 ```
 
-[analyze-mhp2g-lobby-log.py](dev-scripts/analyze-mhp2g-lobby-log.py) 只读取日志，输出认证观察、游戏安装 match、发送 / delegate 次数、请求参数、会话事件、completion 错误、最后一个已观察 API、截断 / 损坏记录和 panic 标记。它明确将“同一大厅并互相看见”保留为待视觉验证，不根据计数生成成功结论。最后一个已观察调用也不一定是最后一个执行的调用，因为过滤与截断均存在。
+截断日志中的最后一条调用不一定是最后执行的调用。大厅互见仍需双端画面确认。
 
 本次已完成检查：
 

@@ -8,7 +8,8 @@
 use super::software_vao::VertexArrayState;
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::frameworks::core_animation::ca_eagl_layer::{
-    find_fullscreen_eagl_layer_with_overlays, get_pixels_vec_for_presenting, present_pixels,
+    describe_layer_for_diagnostics, find_fullscreen_eagl_layer_with_overlays,
+    get_pixels_vec_for_presenting, is_direct_presenting, note_direct_present, present_pixels,
 };
 use crate::frameworks::core_graphics::{CGFloat, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
@@ -269,6 +270,8 @@ mod texture_name_table_tests {
 pub(super) struct GLShadowState {
     /// Guest-visible <-> host texture name mapping (per sharegroup).
     pub(super) texture_names: Rc<RefCell<TextureNameTable>>,
+    /// An explicit guest value (including 4) overrides the legacy ES1 tight-row default.
+    pub(super) unpack_alignment_set: bool,
     /// `GL_ARRAY_BUFFER_BINDING`.
     pub(super) array_buffer: GLuint,
     /// `GL_ELEMENT_ARRAY_BUFFER_BINDING`. `None` means "unknown, ask the
@@ -313,6 +316,7 @@ impl Default for GLShadowState {
     fn default() -> Self {
         GLShadowState {
             texture_names: Rc::new(RefCell::new(TextureNameTable::new())),
+            unpack_alignment_set: false,
             array_buffer: 0,
             element_array_buffer: Some(0),
             fog_enabled: false,
@@ -588,6 +592,62 @@ pub(super) struct PresentTextureSizes {
     upscaled_framebuffer: GLuint,
     /// See [read_framebuffer] (0 if none yet).
     read_framebuffer: GLuint,
+}
+
+/// Zero-GPU-stall present branch counters for `--trace-fbo`: counts every
+/// branch on every present (no sampling gaps) and emits at most once per 2s.
+static P_TOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_SLOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_SUP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_NODRAW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_OVL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_SLOW_NB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_SLOW_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_DIR_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_SLOW_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_NODRAW_CTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_NODRAW_RB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_NOCTX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static P_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static P_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn present_probe_tick(env: &mut Environment) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !env.options.trace_fbo {
+        return;
+    }
+    let start = P_START.get_or_init(Instant::now);
+    let ms = start.elapsed().as_millis() as u64;
+    let last = P_LAST_MS.load(Relaxed);
+    if last != 0 && ms.wrapping_sub(last) < 2000 {
+        return;
+    }
+    if P_LAST_MS
+        .compare_exchange(last, ms, Relaxed, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let tree =
+        crate::frameworks::core_animation::ca_eagl_layer::window_tree_summary_for_diagnostics(env);
+    log!(
+        "[present-summary] tot={} dir={} slow={} sup={} nodraw={} noctx={} ovl={} slow_nb={} slow_max={} dir_ctx={:#x} slow_ctx={:#x} nd_ctx={:#x} nd_rb={} |{}",
+        P_TOT.load(Relaxed),
+        P_DIR.load(Relaxed),
+        P_SLOW.load(Relaxed),
+        P_SUP.load(Relaxed),
+        P_NODRAW.load(Relaxed),
+        P_NOCTX.load(Relaxed),
+        P_OVL.load(Relaxed),
+        P_SLOW_NB.load(Relaxed),
+        P_SLOW_MAX.load(Relaxed),
+        P_DIR_CTX.load(Relaxed),
+        P_SLOW_CTX.load(Relaxed),
+        P_NODRAW_CTX.load(Relaxed),
+        P_NODRAW_RB.load(Relaxed),
+        tree
+    );
 }
 
 /// Get the framebuffer object used for reading from the app's renderbuffers,
@@ -1203,6 +1263,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     let diagnostic_started = env.options.performance_test.map(|_| Instant::now());
     let mut diagnostic_slow = false;
     let mut diagnostic_readback = Duration::ZERO;
+    if env.options.trace_fbo {
+        P_TOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 
     // The presented frame should be displayed ASAP, but the next one must be
     // delayed, so this needs to be checked before returning.
@@ -1236,6 +1299,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     // current, but it would be weird if it didn't?
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
     let Some(mut gles) = super::sync_context(&mut env.framework_state.opengles, &mut env.objc, window, env.current_thread) else {
+        if env.options.trace_fbo {
+            P_NOCTX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            present_probe_tick(env);
+        }
         log_dbg!("presentRenderbuffer: no current context for thread {}", env.current_thread);
         return false;
     };
@@ -1258,6 +1325,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         .renderbuffer_drawable_bindings
         .borrow()
         .get(&renderbuffer) else {
+        if env.options.trace_fbo {
+            P_NODRAW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            P_NODRAW_CTX.store(this.to_bits() as usize, std::sync::atomic::Ordering::Relaxed);
+            P_NODRAW_RB.store(renderbuffer as usize, std::sync::atomic::Ordering::Relaxed);
+            present_probe_tick(env);
+        }
         log_dbg!("Can't present a renderbuffer {:?} not bound to a drawable!", renderbuffer);
         return false;
     };
@@ -1265,7 +1338,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     // We're presenting to the opaque CAEAGLLayer that covers the screen.
     // We can use the fast path where we skip composition and present directly.
     if drawable == fullscreen_layer {
+        P_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        P_DIR_CTX.store(this.to_bits() as usize, std::sync::atomic::Ordering::Relaxed);
+        if !overlays.is_empty() {
+            P_OVL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         crate::frameworks::core_animation::ca_eagl_layer::clear_presented_pixels(env, drawable);
+        note_direct_present(env, drawable);
         log_dbg!(
             "Layer {:?} is the fullscreen layer, presenting renderbuffer {:?} directly (fast path).",
             drawable,
@@ -1286,20 +1365,38 @@ pub const CLASSES: ClassExports = objc_classes! {
             crate::frameworks::core_animation::present_overlays(env, &overlays);
             crate::frameworks::core_animation::note_overlay_present(env, drawable, this);
         }
+        present_probe_tick(env);
     } else {
-        if fullscreen_layer != nil && overlays.is_empty() {
-            // If there's a single layer that covers the screen, and this isn't
-            // it, there's no point in presenting the output because it won't be
-            // seen. (If there are overlays, this might be one of them, e.g. a
-            // second OpenGL ES view, so it's presented the slow way.) Using a
-            // noisy log because it's a weird scenario and might indicate a
-            // bug.
+        if fullscreen_layer != nil && overlays.is_empty() && is_direct_presenting(env, fullscreen_layer) {
+            P_SUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // If there's a single layer that covers the screen and is actively
+            // being direct-presented, and this isn't it, there's no point in
+            // presenting the output because it won't be seen. (If there are
+            // overlays, this might be one of them, e.g. a second OpenGL ES
+            // view, so it's presented the slow way.) Using a noisy log because
+            // it's a weird scenario and might indicate a bug.
             log!(
                 "Layer {:?} is not the fullscreen layer {:?}, skipping presentation of renderbuffer {:?}!",
                 drawable,
                 fullscreen_layer,
                 renderbuffer,
             );
+            {
+                use std::sync::{Mutex, OnceLock};
+                static LOGGED_PAIRS: OnceLock<Mutex<Vec<(id, id)>>> = OnceLock::new();
+                let pairs = LOGGED_PAIRS.get_or_init(|| Mutex::new(Vec::new()));
+                let mut guard = pairs.lock().unwrap();
+                let pair = (drawable, fullscreen_layer);
+                if !guard.contains(&pair) && guard.len() < 8 {
+                    guard.push(pair);
+                    drop(guard);
+                    log!(
+                        "Suppressed drawable layer details: {} vs fullscreen {}",
+                        describe_layer_for_diagnostics(env, drawable),
+                        describe_layer_for_diagnostics(env, fullscreen_layer)
+                    );
+                }
+            }
             if let Some(sleep_for) = sleep_for {
                 env.sleep(sleep_for);
             }
@@ -1339,6 +1436,29 @@ pub const CLASSES: ClassExports = objc_classes! {
         if let Some(started) = readback_started {
             diagnostic_readback = started.elapsed();
         }
+        if env.options.trace_fbo {
+            use std::sync::atomic::Ordering::Relaxed;
+            P_SLOW.fetch_add(1, Relaxed);
+            P_SLOW_CTX.store(this.to_bits() as usize, Relaxed);
+            let mut max_ch = 0u8;
+            let mut nb = 0u8;
+            let mut k = 0usize;
+            while k + 2 < pixels_vec.len() {
+                let m = pixels_vec[k].max(pixels_vec[k + 1]).max(pixels_vec[k + 2]);
+                if m > max_ch {
+                    max_ch = m;
+                }
+                if m > 16 {
+                    nb = 1;
+                }
+                k += 4 * 64;
+            }
+            P_SLOW_MAX.fetch_max(max_ch as usize, Relaxed);
+            if nb != 0 {
+                P_SLOW_NB.fetch_add(1, Relaxed);
+            }
+            present_probe_tick(env);
+        }
         present_pixels(env, drawable, pixels_vec, width, height);
     }
 
@@ -1351,6 +1471,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     true
 }
+
 
 @end
 
@@ -1774,6 +1895,7 @@ unsafe fn present_renderbuffer_inner(
             rotation_matrix,
             virtual_cursor_visible_at,
             /* present_finish: */ false,
+            env.options.trace_fbo,
         );
         std::mem::drop(gles_boxed);
         if swap {
@@ -2266,6 +2388,71 @@ impl SavedEs2State {
     }
 }
 
+/// Full vertex attribute array state for one attribute index, so presenter
+/// quad setup (`VertexAttribPointer` on `aPos`/`aUV` locations) never leaks
+/// buffer bindings or pointers into guest draws that cache vertex streams.
+struct SavedVertexAttrib {
+    enabled: bool,
+    size: GLint,
+    stride: GLint,
+    type_: GLenum,
+    normalized: bool,
+    buffer: GLuint,
+    pointer: usize,
+}
+
+impl SavedVertexAttrib {
+    const ENABLED: GLenum = 0x8622;
+    const SIZE: GLenum = 0x8623;
+    const STRIDE: GLenum = 0x8624;
+    const TYPE: GLenum = 0x8625;
+    const NORMALIZED: GLenum = 0x862A;
+    const POINTER: GLenum = 0x8645;
+    const BUFFER_BINDING: GLenum = 0x889F;
+
+    unsafe fn get_int(gles: &mut dyn GLES, attr: GLuint, pname: GLenum) -> GLint {
+        let mut v: GLint = 0;
+        gles.GetVertexAttribiv(attr, pname, &mut v);
+        v
+    }
+
+    unsafe fn save(gles: &mut dyn GLES, attr: GLuint) -> Self {
+        let mut ptr: *mut crate::gles::GLvoid = std::ptr::null_mut();
+        gles.GetVertexAttribPointerv(attr, Self::POINTER, &mut ptr);
+        Self {
+            enabled: Self::get_int(gles, attr, Self::ENABLED) != 0,
+            size: Self::get_int(gles, attr, Self::SIZE),
+            stride: Self::get_int(gles, attr, Self::STRIDE),
+            type_: Self::get_int(gles, attr, Self::TYPE) as GLenum,
+            normalized: Self::get_int(gles, attr, Self::NORMALIZED) != 0,
+            buffer: Self::get_int(gles, attr, Self::BUFFER_BINDING).max(0) as GLuint,
+            pointer: ptr as usize,
+        }
+    }
+
+    unsafe fn restore(&self, gles: &mut dyn GLES, attr: GLuint) {
+        use crate::gles::gles2_raw as gles2;
+        gles.BindBuffer(gles2::ARRAY_BUFFER, self.buffer);
+        gles.VertexAttribPointer(
+            attr,
+            self.size,
+            self.type_,
+            if self.normalized {
+                gles2::TRUE
+            } else {
+                gles2::FALSE
+            },
+            self.stride as _,
+            self.pointer as *const _,
+        );
+        if self.enabled {
+            gles.EnableVertexAttribArray(attr);
+        } else {
+            gles.DisableVertexAttribArray(attr);
+        }
+    }
+}
+
 /// Present a guest renderbuffer using OpenGL ES 2.0 shaders. Saves only the
 /// minimal state touched, copies the renderbuffer into a cached texture, draws
 /// a fullscreen quad, and restores guest state.
@@ -2277,9 +2464,26 @@ unsafe fn present_renderbuffer_es2(
     rotation_matrix: crate::matrix::Matrix<2>,
     _virtual_cursor_visible_at: Option<(f32, f32, bool)>,
     present_finish: bool,
+    trace_fbo: bool,
 ) {
     use crate::gles::gles2_raw as gles2;
 
+    thread_local! {
+        static ES2_SAMPLE_AT: std::cell::RefCell<Option<std::time::Instant>> = const { std::cell::RefCell::new(None) };
+    }
+    let sample_frame = trace_fbo
+        && ES2_SAMPLE_AT.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.map(|last| last.elapsed().as_secs_f32() < 2.0)
+                .unwrap_or(false)
+            {
+                false
+            } else {
+                *t = Some(Instant::now());
+                true
+            }
+        });
+    let mut src_sample: Option<(u32, u8, u32, usize, usize)> = None;
     let mut saved = SavedEs2State::save(gles);
     let (mut width, mut height): (GLint, GLint) = (0, 0);
     gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_WIDTH, &mut width);
@@ -2378,6 +2582,34 @@ unsafe fn present_renderbuffer_es2(
             );
         }
         gles.CopyTexSubImage2D(gles2::TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        if sample_frame {
+            while gles.GetError() != 0 {}
+            let mut src_fb: GLint = 0;
+            gles.GetIntegerv(gles2::FRAMEBUFFER_BINDING, &mut src_fb);
+            let total = (width as usize) * (height as usize);
+            let mut buf = vec![0u8; total * 4];
+            gles.ReadPixels(
+                0,
+                0,
+                width,
+                height,
+                gles2::RGBA,
+                gles2::UNSIGNED_BYTE,
+                buf.as_mut_ptr() as *mut _,
+            );
+            let src_err = gles.GetError();
+            while gles.GetError() != 0 {}
+            let mut smax = 0u8;
+            let mut nb = 0usize;
+            for px in buf.chunks_exact(4) {
+                let m = px[0].max(px[1]).max(px[2]);
+                smax = smax.max(m);
+                if m > 8 {
+                    nb += 1;
+                }
+            }
+            src_sample = Some((src_fb as u32, smax, src_err, nb, total));
+        }
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| log!("GLES2 presenter: cached FBO and glCopyTexSubImage2D fast path"));
     } else {
@@ -2425,12 +2657,10 @@ unsafe fn present_renderbuffer_es2(
     };
 
     let slots = [program.a_pos as GLuint, program.a_uv as GLuint];
-    let mut attrib_was_enabled = [false; 2];
-    for (was, &attr) in attrib_was_enabled.iter_mut().zip(slots.iter()) {
-        let mut v: GLint = 0;
-        gles.GetVertexAttribiv(attr, gles2::VERTEX_ATTRIB_ARRAY_ENABLED, &mut v);
-        *was = v != 0;
-    }
+    let attrib_saved = [
+        SavedVertexAttrib::save(gles, slots[0]),
+        SavedVertexAttrib::save(gles, slots[1]),
+    ];
 
     gles.UseProgram(program.program);
     let rot_key: [f32; 4] = [
@@ -2459,12 +2689,8 @@ unsafe fn present_renderbuffer_es2(
     }
 
     gles.BindBuffer(gles2::ARRAY_BUFFER, present_objects.quad_vbo);
-    if !attrib_was_enabled[0] {
-        gles.EnableVertexAttribArray(slots[0]);
-    }
-    if !attrib_was_enabled[1] {
-        gles.EnableVertexAttribArray(slots[1]);
-    }
+    gles.EnableVertexAttribArray(slots[0]);
+    gles.EnableVertexAttribArray(slots[1]);
     gles.VertexAttribPointer(
         slots[0],
         2,
@@ -2483,13 +2709,40 @@ unsafe fn present_renderbuffer_es2(
     );
     gles.DrawArrays(gles2::TRIANGLES, 0, 6);
 
-    for (&attr, &was) in slots.iter().zip(attrib_was_enabled.iter()) {
-        if !was {
-            gles.DisableVertexAttribArray(attr);
+    if let Some((src_fb, src_max, src_err, src_nb, src_n)) = src_sample {
+        while gles.GetError() != 0 {}
+        let (ww, wh) = (target_vp[2], target_vp[3]);
+        let wtotal = (ww as usize) * (wh as usize);
+        let mut wbuf = vec![0u8; wtotal * 4];
+        gles.ReadPixels(
+            target_vp[0],
+            target_vp[1],
+            ww,
+            wh,
+            gles2::RGBA,
+            gles2::UNSIGNED_BYTE,
+            wbuf.as_mut_ptr() as *mut _,
+        );
+        let win_err = gles.GetError();
+        while gles.GetError() != 0 {}
+        let mut wmax = 0u8;
+        let mut wnb = 0usize;
+        for px in wbuf.chunks_exact(4) {
+            let m = px[0].max(px[1]).max(px[2]);
+            wmax = wmax.max(m);
+            if m > 8 {
+                wnb += 1;
+            }
         }
+        log!(
+            "[present-es2-sample] src_fb={src_fb} src_max={src_max} src_nb={src_nb}/{src_n} src_err={src_err:#x} win_fb={window_framebuffer} win_max={wmax} win_nb={wnb}/{wtotal} win_err={win_err:#x} turns_rot=[{:.2},{:.2}]",
+            rot_key[0], rot_key[1]
+        );
     }
+
+    attrib_saved[0].restore(gles, slots[0]);
+    attrib_saved[1].restore(gles, slots[1]);
     saved.restore(gles);
-    while gles.GetError() != 0 {}
 }
 
 #[derive(Copy, Clone)]
@@ -3087,9 +3340,24 @@ mod present_es2_tests {
         ) {
             self.mutations += 1;
         }
-        unsafe fn GetVertexAttribiv(&mut self, index: GLuint, _p: GLenum, params: *mut GLint) {
+        unsafe fn GetVertexAttribiv(&mut self, index: GLuint, p: GLenum, params: *mut GLint) {
             self.queries += 1;
-            *params = self.attribs_enabled[index as usize] as GLint;
+            *params = match p {
+                0x8622 => self.attribs_enabled[index as usize] as GLint, // VERTEX_ATTRIB_ARRAY_ENABLED
+                0x8623 => 2,                                             // VERTEX_ATTRIB_ARRAY_SIZE
+                0x8624 => 4,                     // VERTEX_ATTRIB_ARRAY_STRIDE
+                0x8625 => gles2::FLOAT as GLint, // VERTEX_ATTRIB_ARRAY_TYPE
+                _ => 0,
+            };
+        }
+        unsafe fn GetVertexAttribPointerv(
+            &mut self,
+            _index: GLuint,
+            _pname: GLenum,
+            pointer: *mut *mut GLvoid,
+        ) {
+            self.queries += 1;
+            *pointer = std::ptr::null_mut();
         }
         unsafe fn EnableVertexAttribArray(&mut self, index: GLuint) {
             self.mutations += 1;
@@ -3145,7 +3413,7 @@ mod present_es2_tests {
         let rot = crate::matrix::Matrix::<2>::identity();
         // Warmup frame (initializes cached objects & shader)
         unsafe {
-            present_renderbuffer_es2(&mut gles, 1, 0, (0, 0, 960, 640), rot, None, false);
+            present_renderbuffer_es2(&mut gles, 1, 0, (0, 0, 960, 640), rot, None, false, false);
         }
         assert_eq!(gles.program, 3);
         assert_eq!(gles.array_buffer, 4);
@@ -3165,7 +3433,7 @@ mod present_es2_tests {
 
         gles.reset_counts();
         unsafe {
-            present_renderbuffer_es2(&mut gles, 1, 0, (0, 0, 960, 640), rot, None, false);
+            present_renderbuffer_es2(&mut gles, 1, 0, (0, 0, 960, 640), rot, None, false, false);
         }
         let q = gles.queries;
         let m = gles.mutations;
@@ -3174,7 +3442,16 @@ mod present_es2_tests {
         let t0 = Instant::now();
         for _ in 0..50_000 {
             unsafe {
-                present_renderbuffer_es2(&mut gles, 1, 0, (0, 0, 960, 640), rot, None, false);
+                present_renderbuffer_es2(
+                    &mut gles,
+                    1,
+                    0,
+                    (0, 0, 960, 640),
+                    rot,
+                    None,
+                    false,
+                    false,
+                );
             }
         }
         let elapsed = t0.elapsed();

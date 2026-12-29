@@ -27,6 +27,11 @@
 //! Not implemented: ivars, properties, protocols, categories, tagged
 //! pointers, arm64e PAC, autorelease pools with real lifetime semantics.
 
+mod builtins;
+pub(crate) mod eagl;
+#[cfg(test)]
+pub(crate) mod fidelity_eagl;
+
 use crate::image::Image;
 use crate::mach_o64::LoadedImage64;
 use crate::mem64::Mem64;
@@ -55,7 +60,62 @@ struct GuestMethodRef {
     selector: String,
 }
 
-#[derive(Debug, Clone)]
+/// Preserve image order and duplicate selectors. Index slots, not IMPs:
+/// replacing or exchanging implementations must be visible immediately.
+#[derive(Debug, Default)]
+struct MethodList {
+    entries: Vec<Method64>,
+    first: std::sync::OnceLock<HashMap<String, usize>>,
+}
+
+impl MethodList {
+    fn push(&mut self, method: Method64) {
+        if let Some(index) = self.first.get_mut() {
+            index
+                .entry(method.name.clone())
+                .or_insert(self.entries.len());
+        }
+        self.entries.push(method);
+    }
+
+    fn position(&self, selector: &str) -> Option<usize> {
+        if self.entries.len() < 16 {
+            return self.entries.iter().position(|m| m.name == selector);
+        }
+        let index = self.first.get_or_init(|| {
+            let mut index = HashMap::with_capacity(self.entries.len());
+            for (i, method) in self.entries.iter().enumerate() {
+                index.entry(method.name.clone()).or_insert(i);
+            }
+            index
+        });
+        index.get(selector).copied()
+    }
+
+    fn get(&self, selector: &str) -> Option<&Method64> {
+        Some(&self.entries[self.position(selector)?])
+    }
+
+    fn guest_imp(&self, selector: &str) -> Option<u64> {
+        let i = self.position(selector)?;
+        // Zero IMPs are native placeholders. A duplicate may have guest code.
+        self.entries[i..]
+            .iter()
+            .find(|m| m.imp != 0 && m.name == selector)
+            .map(|m| m.imp)
+    }
+}
+
+impl From<Vec<Method64>> for MethodList {
+    fn from(entries: Vec<Method64>) -> Self {
+        Self {
+            entries,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Class64 {
     pub name: String,
     /// Guest address of the `class_t`.
@@ -64,8 +124,8 @@ pub struct Class64 {
     pub metaclass: u64,
     /// Guest address of the superclass `class_t`, if any.
     pub superclass: Option<u64>,
-    pub instance_methods: Vec<Method64>,
-    pub class_methods: Vec<Method64>,
+    instance_methods: MethodList,
+    class_methods: MethodList,
     pub instance_size: u64,
     /// The `instanceStart` recorded in `class_ro_t`, i.e. the superclass
     /// size the linker saw when it laid out this class's own ivars.
@@ -101,6 +161,9 @@ pub enum NativeMethod {
     ViewWindow,
     Noop,
     EaglInitWithApi,
+    EaglInitWithGroup,
+    EaglSharegroup,
+    EaglGetApi,
     EaglSetCurrent,
     EaglCurrent,
     EaglRenderbufferStorage,
@@ -118,7 +181,11 @@ pub enum NativeMethod {
     DisplayLinkPreferredFps,
     TimerScheduled,
     StringWithUtf8,
+    StringInitUtf8,
     StringWithContents,
+    StringWithContentsUrl,
+    StringInitContentsUrl,
+    RunLoopCurrent,
     StringPathExtension,
     StringDeleteExtension,
     StringLastPath,
@@ -253,6 +320,9 @@ pub enum NativeMethod {
     StringCompare,
     StringReplace,
     UrlHost,
+    UrlCheckResourceIsReachable,
+    ViewSetHidden,
+    ViewIsHidden,
     View,
     SetView,
     LoadNib,
@@ -338,6 +408,12 @@ pub enum NativeMethod {
     SetAddObject,
     SetRemoveObject,
     StringSubstringToIndex,
+    StringSubstringWithRange,
+    StringWithCharactersLength,
+    StringCanBeConverted,
+    StringMutableCopy,
+    StringReplaceCharactersInRange,
+    StringDeleteCharactersInRange,
     Lock,
     Unlock,
     TryLock,
@@ -413,7 +489,23 @@ pub enum NativeMethod {
     TextFieldDeleteBackward,
     TextFieldAddTarget,
     TextFieldRemoveTarget,
+    AlertViewInit,
+    AlertViewGetDelegate,
+    AlertViewSetDelegate,
+    AlertViewGetTitle,
+    AlertViewSetTitle,
+    AlertViewGetMessage,
+    AlertViewSetMessage,
+    AlertViewAddButton,
+    AlertViewButtonTitleAtIndex,
+    AlertViewNumberOfButtons,
+    AlertViewGetCancelButtonIndex,
+    AlertViewSetCancelButtonIndex,
+    AlertViewFirstOtherButtonIndex,
+    AlertViewIsVisible,
     TextFieldBoolGetter,
+    TextFieldGetSecure,
+    TextFieldSetSecure,
     TextFieldNoopSetter,
     AudioSessionSharedInstance,
     AudioSessionSampleRate,
@@ -432,6 +524,29 @@ pub enum HostEffect {
     WindowBecameVisible(u64),
     SubviewAdded { parent: u64, child: u64 },
     ApplicationCreated(u64),
+}
+
+impl Class64 {
+    fn methods(&self, meta: bool) -> &MethodList {
+        if meta {
+            &self.class_methods
+        } else {
+            &self.instance_methods
+        }
+    }
+
+    fn methods_mut(&mut self, meta: bool) -> &mut MethodList {
+        if meta {
+            &mut self.class_methods
+        } else {
+            &mut self.instance_methods
+        }
+    }
+}
+
+enum Implementation {
+    Native(NativeMethod),
+    Guest(u64),
 }
 
 /// The outcome of resolving `objc_msgSend` for one receiver/selector pair.
@@ -597,12 +712,13 @@ pub struct Objc64Runtime {
     class_by_address: HashMap<u64, String>,
     selectors: HashMap<u64, String>,
     objects: HashMap<u64, String>,
-    native: HashMap<(String, String, bool), NativeMethod>,
+    native: HashMap<String, [HashMap<String, NativeMethod>; 2]>,
     interned_selectors: HashMap<String, u64>,
     singletons: HashMap<String, u64>,
     next_alloc: u64,
     arena_end: u64,
     alloc_count: u64,
+    trace_arena: bool,
     /// Live arena blocks (payload pointer -> total block size including the
     /// 16-byte alignment padding) and segregated free lists. ObjC objects and
     /// their NSString backing bytes are reclaimed when the guest's refcount
@@ -619,8 +735,8 @@ pub struct Objc64Runtime {
     application_delegate: Option<u64>,
     /// Missing selectors, keyed by `+selector` / `-selector`, for evidence.
     unrecognized: BTreeMap<String, usize>,
-    eagl_current: Option<u64>,
-    eagl_api: u64,
+    eagl_current: HashMap<u64, u64>,
+    eagl_contexts: HashMap<u64, eagl::Context>,
     eagl_drawable_size: (u32, u32),
     /// `UIInterfaceOrientation` reported to the guest. Defaults to portrait,
     /// matching the original prototype, and is switched to landscape by the
@@ -651,6 +767,7 @@ pub struct Objc64Runtime {
     /// that could not be found or parsed, so it is only looked up once.
     strings_tables: HashMap<String, Option<HashMap<String, String>>>,
     views: HashMap<u64, u64>,
+    view_hidden: HashMap<u64, bool>,
     windows: Vec<u64>,
     enumerators: HashMap<u64, Enumerator64>,
     datas: HashMap<u64, Vec<u8>>,
@@ -669,6 +786,7 @@ pub struct Objc64Runtime {
     /// Whether the Foundation/UIKit selectors that were added after the first
     /// verified launch path answer at all. See `is_deep_foundation_method`.
     deep_foundation: bool,
+    main_thread_id: std::thread::ThreadId,
     /// Addresses of exported data symbols (Foundation string constants, etc.)
     /// bound into the guest image. Each value is a guest pointer slot holding
     /// a string object. Only populated for the deep foundation layer so the
@@ -682,6 +800,7 @@ pub struct Objc64Runtime {
     /// Per-NSThread `-threadDictionary` objects.
     thread_dictionaries: HashMap<u64, u64>,
     text_fields: HashMap<u64, TextField64>,
+    alert_views: HashMap<u64, AlertView64>,
     /// The UITextField currently accepting keyboard input, if any.
     pub text_input_responder: u64,
     /// NSNotificationCenter selector observers: (observer, selector, name,
@@ -707,6 +826,29 @@ struct TextField64 {
     targets: Vec<(u64, u64, u64)>,
 }
 
+#[derive(Clone)]
+struct AlertView64 {
+    title: u64,
+    message: u64,
+    delegate: u64,
+    button_titles: Vec<u64>,
+    cancel_button_index: i64,
+    visible: bool,
+}
+
+impl Default for AlertView64 {
+    fn default() -> Self {
+        Self {
+            title: 0,
+            message: 0,
+            delegate: 0,
+            button_titles: Vec::new(),
+            cancel_button_index: -1,
+            visible: false,
+        }
+    }
+}
+
 /// The selectors that were implemented after the first verified launch path.
 /// Each one is correct on its own, but together they let an app's crash
 /// reporting SDK finish initialising, and that path asserts and then stalls
@@ -716,7 +858,6 @@ fn is_deep_foundation_method(method: NativeMethod) -> bool {
     matches!(
         method,
         NativeMethod::One
-            | NativeMethod::ThreadIsMainThread
             | NativeMethod::DeviceSetBatteryMonitoring
             | NativeMethod::DeviceIsBatteryMonitoring
             | NativeMethod::DeviceBatteryState
@@ -985,19 +1126,6 @@ fn load_strings_table(bundle: &str, table: &str) -> Option<HashMap<String, Strin
     None
 }
 
-/// One `printf`-style conversion specifier.
-struct FormatSpec {
-    left_align: bool,
-    zero_pad: bool,
-    plus: bool,
-    space: bool,
-    alternate: bool,
-    width: Option<usize>,
-    precision: Option<usize>,
-    long: bool,
-    conversion: char,
-}
-
 /// `-[NSUserDefaults setDouble:forKey:]`. The value arrives in `d0`, so the
 /// session calls this with the decoded double instead of through `args`.
 pub fn defaults_set_double(
@@ -1059,6 +1187,7 @@ impl Objc64Runtime {
             next_alloc: OBJC64_ARENA_BASE,
             arena_end: OBJC64_ARENA_BASE + OBJC64_ARENA_SIZE,
             alloc_count: 0,
+            trace_arena: std::env::var_os("POMEHLE_ARM64_OBJC_ARENA_TRACE").is_some(),
             arena_sizes: HashMap::new(),
             arena_free_bins: vec![Vec::new(); 17],
             arena_free_large: Vec::new(),
@@ -1067,8 +1196,8 @@ impl Objc64Runtime {
             effects: Vec::new(),
             application_delegate: None,
             unrecognized: BTreeMap::new(),
-            eagl_current: None,
-            eagl_api: 0,
+            eagl_current: HashMap::new(),
+            eagl_contexts: HashMap::new(),
             eagl_drawable_size: (320, 480),
             status_bar_orientation: 1,
             eagl_presents: 0,
@@ -1093,6 +1222,7 @@ impl Objc64Runtime {
             bundle_paths: HashMap::new(),
             strings_tables: HashMap::new(),
             views: HashMap::new(),
+            view_hidden: HashMap::new(),
             windows: Vec::new(),
             enumerators: HashMap::new(),
             datas: HashMap::new(),
@@ -1108,12 +1238,14 @@ impl Objc64Runtime {
             data_pointers: HashMap::new(),
             fast_enum_mutations: 0,
             deep_foundation: std::env::var("POMEHLE_ARM64_DEEP_FOUNDATION").as_deref() == Ok("1"),
+            main_thread_id: std::thread::current().id(),
             data_symbols: HashMap::new(),
             guest_methods: HashMap::new(),
             method_cache: HashMap::new(),
             class_name_cstrings: HashMap::new(),
             thread_dictionaries: HashMap::new(),
             text_fields: HashMap::new(),
+            alert_views: HashMap::new(),
             text_input_responder: 0,
             notification_observers: Vec::new(),
             string_cache: HashMap::new(),
@@ -1143,9 +1275,7 @@ impl Objc64Runtime {
         let payload = block + 16;
         self.arena_sizes.insert(payload, total);
         self.alloc_count = self.alloc_count.wrapping_add(1);
-        if std::env::var_os("POMEHLE_ARM64_OBJC_ARENA_TRACE").is_some()
-            && (self.alloc_count <= 32 || self.alloc_count % 8192 == 0)
-        {
+        if (self.alloc_count <= 32 || self.alloc_count % 8192 == 0) && self.trace_arena {
             let loc = std::panic::Location::caller();
             eprintln!(
                 "[objc-arena] n={} off={:#x} size={} caller={}:{}",
@@ -1258,7 +1388,21 @@ impl Objc64Runtime {
             *count -= 1;
             return;
         }
-        // Only recycle plain string objects for now. Views, layers, windows
+        // Current bindings own contexts, and contexts own their sharegroup.
+        // Neither uses the NSString backing pointer at object + 16.
+        if matches!(
+            self.objects.get(&object).map(String::as_str),
+            Some("EAGLContext" | "EAGLSharegroup")
+        ) {
+            self.refcounts.remove(&object);
+            self.objects.remove(&object);
+            if let Some(context) = self.eagl_contexts.remove(&object) {
+                self.release_object(mem, context.sharegroup);
+            }
+            self.free_block(object);
+            return;
+        }
+        // Other than EAGL, only recycle plain string objects. Views, layers, windows
         // and collection objects may still be referenced by the HLE's own
         // side tables (layer aliases, view/window lists, dictionaries), and
         // freeing them on a guest `release` broke Unity's startup.
@@ -1309,8 +1453,8 @@ impl Objc64Runtime {
             address: class_address,
             metaclass: metaclass_address,
             superclass: super_address,
-            instance_methods: Vec::new(),
-            class_methods: Vec::new(),
+            instance_methods: MethodList::default(),
+            class_methods: MethodList::default(),
             instance_size,
             instance_start: instance_size,
             ivar_offsets: Vec::new(),
@@ -1371,8 +1515,7 @@ impl Objc64Runtime {
                         imp: 0,
                     });
                 }
-                self.native
-                    .insert((name.to_string(), selector.to_string(), is_class), method);
+                self.bind_native(name, selector, is_class, method);
             }
             for selector in ["class", "self"] {
                 class.class_methods.push(Method64 {
@@ -1380,27 +1523,19 @@ impl Objc64Runtime {
                     types: String::new(),
                     imp: 0,
                 });
-                self.native.insert(
-                    (name.to_string(), selector.to_string(), true),
-                    NativeMethod::ClassMethod,
-                );
+                self.bind_native(name, selector, true, NativeMethod::ClassMethod);
             }
-            if self.deep_foundation {
-                for selector in [
-                    "addObserver:forKeyPath:options:context:",
-                    "removeObserver:forKeyPath:",
-                    "removeObserver:forKeyPath:context:",
-                ] {
-                    class.instance_methods.push(Method64 {
-                        name: selector.to_string(),
-                        types: String::new(),
-                        imp: 0,
-                    });
-                    self.native.insert(
-                        (name.to_string(), selector.to_string(), false),
-                        NativeMethod::Noop,
-                    );
-                }
+            for selector in [
+                "addObserver:forKeyPath:options:context:",
+                "removeObserver:forKeyPath:",
+                "removeObserver:forKeyPath:context:",
+            ] {
+                class.instance_methods.push(Method64 {
+                    name: selector.to_string(),
+                    types: String::new(),
+                    imp: 0,
+                });
+                self.bind_native(name, selector, false, NativeMethod::Noop);
             }
         }
         self.class_by_address
@@ -1409,1877 +1544,27 @@ impl Objc64Runtime {
             .insert(metaclass_address, name.to_string());
         self.classes.insert(name.to_string(), class);
 
-        match name {
-            "NSAutoreleasePool" => {
-                self.install_native(name, "drain", false, NativeMethod::Drain);
-            }
-            "UIView" => {
-                self.install_native(name, "initWithFrame:", false, NativeMethod::InitWithFrame);
-                self.install_native(name, "setFrame:", false, NativeMethod::SetFrame);
-                self.install_native(name, "setBounds:", false, NativeMethod::SetFrame);
-                self.install_native(name, "addSubview:", false, NativeMethod::AddSubview);
-                self.install_native(name, "layer", false, NativeMethod::Layer);
-                self.install_native(name, "window", false, NativeMethod::ViewWindow);
-                self.install_native(name, "bounds", false, NativeMethod::Noop);
-                self.install_native(name, "frame", false, NativeMethod::Noop);
-                self.install_native(name, "contentScaleFactor", false, NativeMethod::Noop);
-                self.install_native(
-                    name,
-                    "setContentScaleFactor:",
-                    false,
-                    NativeMethod::SetFrame,
-                );
-                self.install_native(name, "setOpaque:", false, NativeMethod::SetFrame);
-                self.install_native(name, "isOpaque", false, NativeMethod::Noop);
-                self.install_native(name, "setMultipleTouchEnabled:", false, NativeMethod::Noop);
-                self.install_native(
-                    name,
-                    "setUserInteractionEnabled:",
-                    false,
-                    NativeMethod::Noop,
-                );
-                self.install_native(name, "setNeedsDisplay", false, NativeMethod::Noop);
-            }
-            "UIViewController" => {
-                self.install_native(name, "view", false, NativeMethod::View);
-                self.install_native(name, "setView:", false, NativeMethod::SetView);
-                self.install_native(name, "window", false, NativeMethod::ViewWindow);
-                self.install_native(
-                    name,
-                    "attemptRotationToDeviceOrientation",
-                    true,
-                    NativeMethod::Noop,
-                );
-                self.install_native(name, "initWithNibName:bundle:", false, NativeMethod::Noop);
-                self.install_native(
-                    name,
-                    "shouldAutorotateToInterfaceOrientation:",
-                    false,
-                    NativeMethod::ShouldAutorotate,
-                );
-            }
-            "EAGLContext" => {
-                self.install_native(name, "initWithAPI:", false, NativeMethod::EaglInitWithApi);
-                self.install_native(
-                    name,
-                    "initWithAPI:sharegroup:",
-                    false,
-                    NativeMethod::EaglInitWithApi,
-                );
-                self.install_native(
-                    name,
-                    "setCurrentContext:",
-                    true,
-                    NativeMethod::EaglSetCurrent,
-                );
-                self.install_native(name, "currentContext", true, NativeMethod::EaglCurrent);
-                self.install_native(
-                    name,
-                    "renderbufferStorage:fromDrawable:",
-                    false,
-                    NativeMethod::EaglRenderbufferStorage,
-                );
-                self.install_native(
-                    name,
-                    "presentRenderbuffer:",
-                    false,
-                    NativeMethod::EaglPresent,
-                );
-                self.install_native(name, "sharegroup", false, NativeMethod::Noop);
-            }
-            "CAEAGLLayer" => {
-                for selector in [
-                    "setOpaque:",
-                    "isOpaque",
-                    "setDrawableProperties:",
-                    "drawableProperties",
-                    "setContentsScale:",
-                    "contentsScale",
-                    "setBounds:",
-                    "bounds",
-                    "setFrame:",
-                    "frame",
-                    "setNeedsDisplay",
-                    "display",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::Noop);
-                }
-            }
-            "UIScreen" => {
-                self.install_native(name, "mainScreen", true, NativeMethod::ScreenMain);
-                self.install_native(name, "screens", true, NativeMethod::ScreenScreens);
-                for selector in ["bounds", "applicationFrame", "scale"] {
-                    self.install_native(name, selector, false, NativeMethod::Noop);
-                }
-                self.install_native(
-                    name,
-                    "maximumFramesPerSecond",
-                    false,
-                    NativeMethod::ScreenMaxFps,
-                );
-            }
-            "CADisplayLink" => {
-                self.install_native(
-                    name,
-                    "displayLinkWithTarget:selector:",
-                    true,
-                    NativeMethod::DisplayLinkCreate,
-                );
-                self.install_native(
-                    name,
-                    "addToRunLoop:forMode:",
-                    false,
-                    NativeMethod::DisplayLinkAddToRunLoop,
-                );
-                self.install_native(
-                    name,
-                    "removeFromRunLoop:forMode:",
-                    false,
-                    NativeMethod::DisplayLinkRemoveFromRunLoop,
-                );
-                self.install_native(
-                    name,
-                    "invalidate",
-                    false,
-                    NativeMethod::DisplayLinkInvalidate,
-                );
-                self.install_native(
-                    name,
-                    "setPaused:",
-                    false,
-                    NativeMethod::DisplayLinkSetPaused,
-                );
-                self.install_native(name, "isPaused", false, NativeMethod::DisplayLinkPaused);
-                self.install_native(
-                    name,
-                    "setPreferredFramesPerSecond:",
-                    false,
-                    NativeMethod::DisplayLinkSetPreferredFps,
-                );
-                self.install_native(
-                    name,
-                    "preferredFramesPerSecond",
-                    false,
-                    NativeMethod::DisplayLinkPreferredFps,
-                );
-                for selector in ["setFrameInterval:", "removeFromRunLoop:forMode:"] {
-                    self.install_native(name, selector, false, NativeMethod::Noop);
-                }
-            }
-            "NSTimer" => {
-                self.install_native(
-                    name,
-                    "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
-                    true,
-                    NativeMethod::TimerScheduled,
-                );
-                self.install_native(name, "invalidate", false, NativeMethod::Noop);
-            }
-            "NSUUID" => {
-                self.install_native(name, "UUID", true, NativeMethod::UuidNew);
-                self.install_native(name, "UUIDString", false, NativeMethod::UuidString);
-            }
-            "NSTimeZone" => {
-                self.install_native(name, "localTimeZone", true, NativeMethod::TimeZoneLocal);
-                self.install_native(name, "name", false, NativeMethod::TimeZoneName);
-                self.install_native(name, "description", false, NativeMethod::TimeZoneName);
-                self.install_native(name, "secondsFromGMT", false, NativeMethod::Zero);
-                self.install_native(
-                    name,
-                    "timeZoneForSecondsFromGMT:",
-                    true,
-                    NativeMethod::TimeZoneLocal,
-                );
-            }
-            "NSThread" => {
-                self.install_native(name, "sleepForTimeInterval:", true, NativeMethod::Noop);
-                self.install_native(name, "mainThread", true, NativeMethod::MainThread);
-                if self.deep_foundation {
-                    self.install_native(name, "currentThread", true, NativeMethod::ThreadCurrent);
-                }
-                self.install_native(name, "isMainThread", true, NativeMethod::ThreadIsMainThread);
-                self.install_native(
-                    name,
-                    "threadDictionary",
-                    false,
-                    NativeMethod::ThreadDictionary,
-                );
-                self.install_native(
-                    name,
-                    "detachNewThreadSelector:toTarget:withObject:",
-                    true,
-                    NativeMethod::Zero,
-                );
-            }
-            "UITextField" => {
-                self.install_native(name, "init", false, NativeMethod::Init);
-                self.install_native(name, "initWithFrame:", false, NativeMethod::InitWithFrame);
-                self.install_native(name, "initWithCoder:", false, NativeMethod::InitWithFrame);
-                self.install_native(name, "text", false, NativeMethod::TextFieldGetText);
-                self.install_native(name, "setText:", false, NativeMethod::TextFieldSetText);
-                self.install_native(
-                    name,
-                    "placeholder",
-                    false,
-                    NativeMethod::TextFieldGetPlaceholder,
-                );
-                self.install_native(
-                    name,
-                    "setPlaceholder:",
-                    false,
-                    NativeMethod::TextFieldSetPlaceholder,
-                );
-                self.install_native(name, "delegate", false, NativeMethod::TextFieldGetDelegate);
-                self.install_native(
-                    name,
-                    "setDelegate:",
-                    false,
-                    NativeMethod::TextFieldSetDelegate,
-                );
-                self.install_native(name, "isEditing", false, NativeMethod::TextFieldIsEditing);
-                self.install_native(
-                    name,
-                    "isFirstResponder",
-                    false,
-                    NativeMethod::TextFieldIsFirstResponder,
-                );
-                self.install_native(
-                    name,
-                    "canBecomeFirstResponder",
-                    false,
-                    NativeMethod::TextFieldCanBecomeFirstResponder,
-                );
-                self.install_native(
-                    name,
-                    "becomeFirstResponder",
-                    false,
-                    NativeMethod::TextFieldBecomeFirstResponder,
-                );
-                self.install_native(
-                    name,
-                    "resignFirstResponder",
-                    false,
-                    NativeMethod::TextFieldResignFirstResponder,
-                );
-                self.install_native(
-                    name,
-                    "insertText:",
-                    false,
-                    NativeMethod::TextFieldInsertText,
-                );
-                self.install_native(
-                    name,
-                    "deleteBackward",
-                    false,
-                    NativeMethod::TextFieldDeleteBackward,
-                );
-                self.install_native(
-                    name,
-                    "addTarget:action:forControlEvents:",
-                    false,
-                    NativeMethod::TextFieldAddTarget,
-                );
-                self.install_native(
-                    name,
-                    "removeTarget:action:forControlEvents:",
-                    false,
-                    NativeMethod::TextFieldRemoveTarget,
-                );
-                for selector in [
-                    "enabled",
-                    "isEnabled",
-                    "hasText",
-                    "secureTextEntry",
-                    "isSecureTextEntry",
-                    "textAlignment",
-                    "keyboardType",
-                    "returnKeyType",
-                    "autocapitalizationType",
-                    "autocorrectionType",
-                    "spellCheckingType",
-                    "borderStyle",
-                    "clearButtonMode",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::TextFieldBoolGetter);
-                }
-                for selector in [
-                    "setEnabled:",
-                    "setSecureTextEntry:",
-                    "setTextAlignment:",
-                    "setTextColor:",
-                    "setBackgroundColor:",
-                    "setFont:",
-                    "setKeyboardType:",
-                    "setReturnKeyType:",
-                    "setAutocapitalizationType:",
-                    "setAutocorrectionType:",
-                    "setSpellCheckingType:",
-                    "setBorderStyle:",
-                    "setClearButtonMode:",
-                    "setMinimumFontSize:",
-                    "setAdjustsFontSizeToFitWidth:",
-                    "setClearsOnBeginEditing:",
-                    "setEnablesReturnKeyAutomatically:",
-                    "setContentVerticalAlignment:",
-                    "setAttributedPlaceholder:",
-                    "setAttributedText:",
-                    "setInputAccessoryView:",
-                    "setInputView:",
-                    "setLeftView:",
-                    "setLeftViewMode:",
-                    "setRightView:",
-                    "setRightViewMode:",
-                    "setTypingAttributes:",
-                    "setTextContentType:",
-                    "setSmartQuotesType:",
-                    "setSmartDashesType:",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::TextFieldNoopSetter);
-                }
-            }
-            "UIWindow" => {
-                self.install_native(
-                    name,
-                    "makeKeyAndVisible",
-                    false,
-                    NativeMethod::MakeKeyAndVisible,
-                );
-                self.install_native(
-                    name,
-                    "makeKeyWindow",
-                    false,
-                    NativeMethod::MakeKeyAndVisible,
-                );
-                self.install_native(
-                    name,
-                    "setRootViewController:",
-                    false,
-                    NativeMethod::SetRootViewController,
-                );
-                self.install_native(name, "rootViewController", false, NativeMethod::View);
-            }
-            "UIApplication" => {
-                // UIApplicationStateActive.
-                self.install_native(
-                    name,
-                    "applicationState",
-                    false,
-                    NativeMethod::ApplicationState,
-                );
-                self.install_native(
-                    name,
-                    "sharedApplication",
-                    true,
-                    NativeMethod::SharedApplication,
-                );
-                self.install_native(name, "delegate", false, NativeMethod::ApplicationDelegate);
-                self.install_native(name, "keyWindow", false, NativeMethod::KeyWindow);
-                self.install_native(name, "windows", false, NativeMethod::Windows);
-                self.install_native(name, "isStatusBarHidden", false, NativeMethod::Zero);
-                self.install_native(
-                    name,
-                    "isIgnoringInteractionEvents",
-                    false,
-                    NativeMethod::Zero,
-                );
-                self.install_native(
-                    name,
-                    "statusBarOrientation",
-                    false,
-                    NativeMethod::StatusBarOrientation,
-                );
-                self.install_native(name, "setStatusBarOrientation:", false, NativeMethod::Noop);
-                self.install_native(
-                    name,
-                    "setStatusBarHidden:animated:",
-                    false,
-                    NativeMethod::Noop,
-                );
-                self.install_native(name, "setStatusBarHidden:", false, NativeMethod::Noop);
-                self.install_native(name, "setStatusBarStyle:", false, NativeMethod::Noop);
-                self.install_native(name, "setIdleTimerDisabled:", false, NativeMethod::Noop);
-                self.install_native(
-                    name,
-                    "setApplicationIconBadgeNumber:",
-                    false,
-                    NativeMethod::Noop,
-                );
-                self.install_native(
-                    name,
-                    "registerForRemoteNotificationTypes:",
-                    false,
-                    NativeMethod::Zero,
-                );
-                self.install_native(
-                    name,
-                    "unregisterForRemoteNotifications",
-                    false,
-                    NativeMethod::Noop,
-                );
-            }
-            "NSString" => {
-                self.install_native(name, "string", true, NativeMethod::StringEmpty);
-                self.install_native(
-                    name,
-                    "stringByAddingPercentEncodingWithAllowedCharacters:",
-                    false,
-                    NativeMethod::StringPercentEncoded,
-                );
-                self.install_native(
-                    name,
-                    "stringByTrimmingCharactersInSet:",
-                    false,
-                    NativeMethod::StringTrimCharactersInSet,
-                );
-                self.install_native(
-                    name,
-                    "stringWithUTF8String:",
-                    true,
-                    NativeMethod::StringWithUtf8,
-                );
-                self.install_native(name, "stringWithFormat:", true, NativeMethod::StringFormat);
-                self.install_native(
-                    name,
-                    "initWithFormat:",
-                    false,
-                    NativeMethod::StringInitFormat,
-                );
-                self.install_native(
-                    name,
-                    "stringWithContentsOfFile:",
-                    true,
-                    NativeMethod::StringWithContents,
-                );
-                self.install_native(
-                    name,
-                    "stringWithContentsOfFile:encoding:error:",
-                    true,
-                    NativeMethod::StringWithContents,
-                );
-                self.install_native(
-                    name,
-                    "initWithContentsOfFile:encoding:error:",
-                    false,
-                    NativeMethod::StringWithContents,
-                );
-                self.install_native(
-                    name,
-                    "pathExtension",
-                    false,
-                    NativeMethod::StringPathExtension,
-                );
-                self.install_native(
-                    name,
-                    "stringByDeletingPathExtension",
-                    false,
-                    NativeMethod::StringDeleteExtension,
-                );
-                self.install_native(
-                    name,
-                    "lastPathComponent",
-                    false,
-                    NativeMethod::StringLastPath,
-                );
-                self.install_native(
-                    name,
-                    "stringByDeletingLastPathComponent",
-                    false,
-                    NativeMethod::StringDeleteLastPath,
-                );
-                self.install_native(
-                    name,
-                    "stringByAppendingPathExtension:",
-                    false,
-                    NativeMethod::StringAppendExtension,
-                );
-                self.install_native(
-                    name,
-                    "initWithBytes:length:encoding:",
-                    false,
-                    NativeMethod::StringInitBytes,
-                );
-                self.install_native(
-                    name,
-                    "initWithBytesNoCopy:length:encoding:freeWhenDone:",
-                    false,
-                    NativeMethod::StringInitBytes,
-                );
-                self.install_native(
-                    name,
-                    "initWithString:",
-                    false,
-                    NativeMethod::StringInitString,
-                );
-                self.install_native(
-                    name,
-                    "initWithData:encoding:",
-                    false,
-                    NativeMethod::StringInitDataEncoding,
-                );
-                self.install_native(
-                    name,
-                    "getBytes:maxLength:usedLength:encoding:options:range:remainingRange:",
-                    false,
-                    NativeMethod::StringGetBytes,
-                );
-                self.install_native(name, "length", false, NativeMethod::StringLength);
-                if self.deep_foundation {
-                    self.install_native(
-                        name,
-                        "stringByStandardizingPath",
-                        false,
-                        NativeMethod::StringStandardizingPath,
-                    );
-                }
-                self.install_native(name, "UTF8String", false, NativeMethod::StringUtf8Ptr);
-                self.install_native(name, "cString", false, NativeMethod::StringUtf8Ptr);
-                self.install_native(
-                    name,
-                    "fileSystemRepresentation",
-                    false,
-                    NativeMethod::StringUtf8Ptr,
-                );
-                self.install_native(
-                    name,
-                    "cStringUsingEncoding:",
-                    false,
-                    NativeMethod::StringUtf8Ptr,
-                );
-                self.install_native(name, "isEqualToString:", false, NativeMethod::StringEquals);
-                self.install_native(name, "isEqual:", false, NativeMethod::StringEquals);
-                self.install_native(
-                    name,
-                    "lowercaseString",
-                    false,
-                    NativeMethod::StringLowercase,
-                );
-                self.install_native(
-                    name,
-                    "uppercaseString",
-                    false,
-                    NativeMethod::StringUppercase,
-                );
-                self.install_native(
-                    name,
-                    "getCString:maxLength:encoding:",
-                    false,
-                    NativeMethod::StringGetCString,
-                );
-                self.install_native(
-                    name,
-                    "stringByAppendingPathComponent:",
-                    false,
-                    NativeMethod::StringAppendPath,
-                );
-                self.install_native(
-                    name,
-                    "stringByAppendingString:",
-                    false,
-                    NativeMethod::StringAppend,
-                );
-                self.install_native(
-                    name,
-                    "stringByAppendingFormat:",
-                    false,
-                    NativeMethod::StringAppendFormat,
-                );
-                self.install_native(name, "hasPrefix:", false, NativeMethod::StringHasPrefix);
-                self.install_native(name, "hasSuffix:", false, NativeMethod::StringHasPrefix);
-                self.install_native(
-                    name,
-                    "componentsSeparatedByString:",
-                    false,
-                    NativeMethod::StringComponents,
-                );
-                self.install_native(name, "compare:", false, NativeMethod::StringCompare);
-                self.install_native(name, "compare:options:", false, NativeMethod::StringCompare);
-                self.install_native(
-                    name,
-                    "caseInsensitiveCompare:",
-                    false,
-                    NativeMethod::StringCompare,
-                );
-                self.install_native(
-                    name,
-                    "stringByReplacingOccurrencesOfString:withString:",
-                    false,
-                    NativeMethod::StringReplace,
-                );
-                self.install_native(name, "copy", false, NativeMethod::StringCopy);
-                self.install_native(name, "mutableCopy", false, NativeMethod::StringCopy);
-                self.install_native(
-                    name,
-                    "dataUsingEncoding:",
-                    false,
-                    NativeMethod::StringDataUsingEncoding,
-                );
-                self.install_native(
-                    name,
-                    "lengthOfBytesUsingEncoding:",
-                    false,
-                    NativeMethod::StringLengthOfBytes,
-                );
-                self.install_native(
-                    name,
-                    "stringWithCString:encoding:",
-                    true,
-                    NativeMethod::StringWithCStringEncoding,
-                );
-                self.install_native(
-                    name,
-                    "stringWithString:",
-                    true,
-                    NativeMethod::StringWithString,
-                );
-                self.install_native(name, "hash", false, NativeMethod::Hash);
-                self.install_native(
-                    name,
-                    "characterAtIndex:",
-                    false,
-                    NativeMethod::StringCharacterAtIndex,
-                );
-                self.install_native(
-                    name,
-                    "substringFromIndex:",
-                    false,
-                    NativeMethod::StringSubstringFromIndex,
-                );
-                self.install_native(
-                    name,
-                    "substringToIndex:",
-                    false,
-                    NativeMethod::StringSubstringToIndex,
-                );
-                self.install_native(name, "intValue", false, NativeMethod::StringIntValue);
-                self.install_native(name, "integerValue", false, NativeMethod::StringIntValue);
-                self.install_native(name, "floatValue", false, NativeMethod::StringFloatValue);
-                self.install_native(name, "doubleValue", false, NativeMethod::StringDoubleValue);
-                self.install_native(name, "longLongValue", false, NativeMethod::StringIntValue);
-                self.install_native(
-                    name,
-                    "unsignedIntValue",
-                    false,
-                    NativeMethod::StringIntValue,
-                );
-                self.install_native(name, "description", false, NativeMethod::StringDescription);
-            }
-            "NSNumber" => {
-                for selector in [
-                    "numberWithBool:",
-                    "numberWithUnsignedLongLong:",
-                    "numberWithUnsignedInteger:",
-                    "numberWithUnsignedLong:",
-                    "numberWithUnsignedInt:",
-                    "numberWithInt:",
-                    "numberWithInteger:",
-                    "numberWithLong:",
-                    "numberWithLongLong:",
-                ] {
-                    let method = match selector {
-                        "numberWithBool:" => NativeMethod::NumberBool,
-                        "numberWithInt:" => NativeMethod::NumberInt,
-                        "numberWithUnsignedInt:" => NativeMethod::NumberU32,
-                        _ => NativeMethod::NumberU64,
-                    };
-                    self.install_native(name, selector, true, method);
-                }
-                self.install_native(name, "boolValue", false, NativeMethod::NumberBoolValue);
-                self.install_native(
-                    name,
-                    "unsignedLongLongValue",
-                    false,
-                    NativeMethod::NumberU64Value,
-                );
-                self.install_native(
-                    name,
-                    "unsignedIntegerValue",
-                    false,
-                    NativeMethod::NumberU64Value,
-                );
-                self.install_native(name, "intValue", false, NativeMethod::NumberIntValue);
-                self.install_native(name, "integerValue", false, NativeMethod::NumberIntValue);
-                self.install_native(name, "floatValue", false, NativeMethod::NumberFloatValue);
-                self.install_native(name, "doubleValue", false, NativeMethod::NumberDoubleValue);
-                // The narrower accessors all read the same stored value; the
-                // guest only ever sees the low bits it asked for.
-                for selector in [
-                    "unsignedIntValue",
-                    "unsignedLongValue",
-                    "unsignedCharValue",
-                    "unsignedShortValue",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::NumberU64Value);
-                }
-                for selector in ["longValue", "longLongValue", "charValue", "shortValue"] {
-                    self.install_native(name, selector, false, NativeMethod::NumberIntValue);
-                }
-                self.install_native(name, "stringValue", false, NativeMethod::NumberDescription);
-                self.install_native(name, "compare:", false, NativeMethod::NumberCompare);
-                self.install_native(name, "isEqualToNumber:", false, NativeMethod::NumberIsEqual);
-                self.install_native(
-                    name,
-                    "initWithUnsignedInt:",
-                    false,
-                    NativeMethod::NumberInitU32,
-                );
-                self.install_native(name, "initWithInt:", false, NativeMethod::NumberInitInt);
-                for selector in [
-                    "initWithInteger:",
-                    "initWithUnsignedInteger:",
-                    "initWithLong:",
-                    "initWithLongLong:",
-                    "initWithUnsignedLongLong:",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::NumberInitU64);
-                }
-                self.install_native(name, "initWithBool:", false, NativeMethod::NumberInitU64);
-                self.install_native(name, "description", false, NativeMethod::NumberDescription);
-            }
-            "NSDictionary" | "NSMutableDictionary" => {
-                self.install_native(
-                    name,
-                    "dictionaryWithObjectsAndKeys:",
-                    true,
-                    NativeMethod::DictWithObjects,
-                );
-                self.install_native(
-                    name,
-                    "initWithObjectsAndKeys:",
-                    false,
-                    NativeMethod::DictWithObjects,
-                );
-                self.install_native(
-                    name,
-                    "dictionaryWithObjects:forKeys:count:",
-                    true,
-                    NativeMethod::DictWithObjectsArrays,
-                );
-                self.install_native(
-                    name,
-                    "addEntriesFromDictionary:",
-                    false,
-                    NativeMethod::DictAddEntries,
-                );
-                self.install_native(
-                    name,
-                    "dictionaryWithDictionary:",
-                    true,
-                    NativeMethod::DictWithDictionary,
-                );
-                self.install_native(
-                    name,
-                    "setSafeObject:forKey:",
-                    false,
-                    NativeMethod::DictSetSafe,
-                );
-                self.install_native(name, "copy", false, NativeMethod::DictCopy);
-                self.install_native(name, "mutableCopy", false, NativeMethod::DictCopy);
-                if self.deep_foundation {
-                    self.install_native(
-                        name,
-                        "setValuesForKeysWithDictionary:",
-                        false,
-                        NativeMethod::DictSetValues,
-                    );
-                }
-                self.install_native(name, "dictionary", true, NativeMethod::DictEmpty);
-                self.install_native(
-                    name,
-                    "dictionaryWithContentsOfFile:",
-                    true,
-                    NativeMethod::DictWithContentsOfFile,
-                );
-                self.install_native(
-                    name,
-                    "initWithContentsOfFile:",
-                    false,
-                    NativeMethod::DictWithContentsOfFile,
-                );
-                self.install_native(name, "objectForKey:", false, NativeMethod::DictGet);
-                self.install_native(name, "valueForKey:", false, NativeMethod::DictGet);
-                self.install_native(
-                    name,
-                    "objectForKeyedSubscript:",
-                    false,
-                    NativeMethod::DictGet,
-                );
-                self.install_native(name, "setObject:forKey:", false, NativeMethod::DictSet);
-                self.install_native(name, "setValue:forKey:", false, NativeMethod::DictSet);
-                self.install_native(
-                    name,
-                    "setObject:forKeyedSubscript:",
-                    false,
-                    NativeMethod::DictSet,
-                );
-                self.install_native(name, "count", false, NativeMethod::DictCount);
-                self.install_native(name, "fileSize", false, NativeMethod::DictFileSize);
-                self.install_native(name, "allKeys", false, NativeMethod::DictAllKeys);
-                self.install_native(name, "removeObjectForKey:", false, NativeMethod::DictRemove);
-                self.install_native(name, "removeAllObjects", false, NativeMethod::DictRemoveAll);
-                self.install_native(
-                    name,
-                    "dictionaryWithObject:forKey:",
-                    true,
-                    NativeMethod::DictWithObjectForKey,
-                );
-                self.install_native(
-                    name,
-                    "dictionaryWithCapacity:",
-                    true,
-                    NativeMethod::DictEmpty,
-                );
-                self.install_native(name, "initWithCapacity:", false, NativeMethod::DictEmpty);
-                self.install_native(name, "initWithDictionary:", false, NativeMethod::DictEmpty);
-                self.install_native(
-                    name,
-                    "initWithObjects:forKeys:",
-                    false,
-                    NativeMethod::DictInitWithObjectsForKeys,
-                );
-                self.install_native(
-                    name,
-                    "initWithDictionary:copyItems:",
-                    false,
-                    NativeMethod::DictInitWithDictionary,
-                );
-                self.install_native(name, "resourceId", false, NativeMethod::Zero);
-                self.install_native(
-                    name,
-                    "objectEnumerator",
-                    false,
-                    NativeMethod::ObjectEnumerator,
-                );
-                self.install_native(name, "keyEnumerator", false, NativeMethod::KeyEnumerator);
-                self.install_native(
-                    name,
-                    "countByEnumeratingWithState:objects:count:",
-                    false,
-                    NativeMethod::FastEnumerate,
-                );
-            }
-            "NSSet" | "NSMutableSet" => {
-                self.install_native(name, "setWithObjects:", true, NativeMethod::SetWithObjects);
-                self.install_native(name, "addObject:", false, NativeMethod::SetAddObject);
-                self.install_native(name, "removeObject:", false, NativeMethod::SetRemoveObject);
-                self.install_native(
-                    name,
-                    "removeAllObjects",
-                    false,
-                    NativeMethod::ArrayRemoveAll,
-                );
-                self.install_native(name, "count", false, NativeMethod::SetCount);
-                self.install_native(name, "anyObject", false, NativeMethod::SetAnyObject);
-                self.install_native(name, "allObjects", false, NativeMethod::SetAllObjects);
-                self.install_native(
-                    name,
-                    "containsObject:",
-                    false,
-                    NativeMethod::SetContainsObject,
-                );
-                self.install_native(
-                    name,
-                    "objectEnumerator",
-                    false,
-                    NativeMethod::ObjectEnumerator,
-                );
-                self.install_native(
-                    name,
-                    "countByEnumeratingWithState:objects:count:",
-                    false,
-                    NativeMethod::FastEnumerate,
-                );
-            }
-            "UIEvent" => {
-                self.install_native(name, "allTouches", false, NativeMethod::EventAllTouches);
-            }
-            "UITouch" => {
-                self.install_native(name, "phase", false, NativeMethod::TouchPhase);
-                self.install_native(name, "tapCount", false, NativeMethod::TouchTapCount);
-                self.install_native(name, "view", false, NativeMethod::TouchView);
-            }
-            "NSArray" | "NSMutableArray" => {
-                self.install_native(name, "array", true, NativeMethod::ArrayEmpty);
-                self.install_native(name, "arrayWithCapacity:", true, NativeMethod::ArrayEmpty);
-                self.install_native(
-                    name,
-                    "arrayWithContentsOfFile:",
-                    true,
-                    NativeMethod::ArrayWithContentsOfFile,
-                );
-                self.install_native(
-                    name,
-                    "initWithContentsOfFile:",
-                    false,
-                    NativeMethod::ArrayWithContentsOfFile,
-                );
-                self.install_native(name, "arrayWithObjects:", true, NativeMethod::ArrayAdd);
-                self.install_native(name, "arrayWithObject:", true, NativeMethod::ArrayAdd);
-                self.install_native(name, "count", false, NativeMethod::ArrayCount);
-                self.install_native(name, "objectAtIndex:", false, NativeMethod::ArrayObjectAt);
-                self.install_native(name, "addObject:", false, NativeMethod::ArrayAdd);
-                self.install_native(name, "lastObject", false, NativeMethod::ArrayLastObject);
-                self.install_native(
-                    name,
-                    "removeLastObject",
-                    false,
-                    NativeMethod::ArrayRemoveLastObject,
-                );
-                self.install_native(
-                    name,
-                    "removeAllObjects",
-                    false,
-                    NativeMethod::ArrayRemoveAll,
-                );
-                self.install_native(name, "initWithCapacity:", false, NativeMethod::ArrayEmpty);
-                self.install_native(name, "copy", false, NativeMethod::ArrayCopy);
-                self.install_native(name, "mutableCopy", false, NativeMethod::ArrayCopy);
-                self.install_native(
-                    name,
-                    "makeObjectsPerformSelector:",
-                    false,
-                    NativeMethod::Zero,
-                );
-                self.install_native(name, "resourceId", false, NativeMethod::Zero);
-                self.install_native(
-                    name,
-                    "objectEnumerator",
-                    false,
-                    NativeMethod::ObjectEnumerator,
-                );
-                self.install_native(
-                    name,
-                    "countByEnumeratingWithState:objects:count:",
-                    false,
-                    NativeMethod::FastEnumerate,
-                );
-                self.install_native(name, "containsObject:", false, NativeMethod::ContainsObject);
-                self.install_native(name, "sortUsingSelector:", false, NativeMethod::Zero);
-                // Mutating array API. Fieldrunners removes dead enemies,
-                // finished projectiles and sold towers every frame, and its
-                // enemies read their own path nodes through
-                // `-unsignedIntValue`, so both halves have to exist before the
-                // first wave can walk.
-                self.install_native(
-                    name,
-                    "removeObjectAtIndex:",
-                    false,
-                    NativeMethod::ArrayRemoveAtIndex,
-                );
-                self.install_native(
-                    name,
-                    "removeObject:",
-                    false,
-                    NativeMethod::ArrayRemoveObject,
-                );
-                self.install_native(
-                    name,
-                    "insertObject:atIndex:",
-                    false,
-                    NativeMethod::ArrayInsertAtIndex,
-                );
-                self.install_native(
-                    name,
-                    "replaceObjectAtIndex:withObject:",
-                    false,
-                    NativeMethod::ArrayReplaceAtIndex,
-                );
-                self.install_native(
-                    name,
-                    "indexOfObject:",
-                    false,
-                    NativeMethod::ArrayIndexOfObject,
-                );
-                self.install_native(
-                    name,
-                    "exchangeObjectAtIndex:withObjectAtIndex:",
-                    false,
-                    NativeMethod::ArrayExchange,
-                );
-                self.install_native(
-                    name,
-                    "addObjectsFromArray:",
-                    false,
-                    NativeMethod::ArrayAddObjectsFromArray,
-                );
-                self.install_native(
-                    name,
-                    "removeObjectsInArray:",
-                    false,
-                    NativeMethod::ArrayRemoveObjectsInArray,
-                );
-                self.install_native(name, "firstObject", false, NativeMethod::ArrayFirstObject);
-                self.install_native(
-                    name,
-                    "objectAtIndexedSubscript:",
-                    false,
-                    NativeMethod::ArrayObjectAtIndexedSubscript,
-                );
-                self.install_native(name, "arrayWithArray:", true, NativeMethod::ArrayWithArray);
-                self.install_native(
-                    name,
-                    "arrayWithObjects:count:",
-                    true,
-                    NativeMethod::ArrayWithObjectsCount,
-                );
-                self.install_native(
-                    name,
-                    "enumerateObjectsUsingBlock:",
-                    false,
-                    NativeMethod::ArrayEnumerateUsingBlock,
-                );
-            }
-            "CXMLDocument" => {
-                self.install_native(
-                    name,
-                    "initWithContentsOfURL:options:error:",
-                    false,
-                    NativeMethod::XmlInit,
-                );
-                self.install_native(
-                    name,
-                    "initWithData:options:error:",
-                    false,
-                    NativeMethod::XmlInit,
-                );
-                self.install_native(
-                    name,
-                    "initWithXMLString:options:error:",
-                    false,
-                    NativeMethod::XmlInit,
-                );
-                self.install_native(name, "rootElement", false, NativeMethod::XmlRoot);
-            }
-            "CXMLElement" | "CXMLNode" => {
-                self.install_native(name, "name", false, NativeMethod::XmlName);
-                self.install_native(name, "attributes", false, NativeMethod::XmlAttributes);
-                self.install_native(name, "childCount", false, NativeMethod::XmlChildCount);
-                self.install_native(name, "childAtIndex:", false, NativeMethod::XmlChildAt);
-                self.install_native(name, "children", false, NativeMethod::XmlChildren);
-                self.install_native(
-                    name,
-                    "elementsForName:",
-                    false,
-                    NativeMethod::XmlElementsForName,
-                );
-                self.install_native(
-                    name,
-                    "attributeForName:",
-                    false,
-                    NativeMethod::XmlAttributeForName,
-                );
-                self.install_native(name, "stringValue", false, NativeMethod::XmlStringValue);
-            }
-            "UIImage" => {
-                self.install_native(
-                    name,
-                    "imageWithContentsOfFile:",
-                    true,
-                    NativeMethod::ImageWithContents,
-                );
-                self.install_native(
-                    name,
-                    "imageWithCGImage:",
-                    true,
-                    NativeMethod::ImageWithCgImage,
-                );
-                self.install_native(name, "CGImage", false, NativeMethod::ImageCgImage);
-                self.install_native(name, "size", false, NativeMethod::ImageSize);
-            }
-            "NSBundle" => {
-                self.install_native(
-                    name,
-                    "preferredLocalizations",
-                    false,
-                    NativeMethod::BundlePreferredLocalizations,
-                );
-                self.install_native(
-                    name,
-                    "localizations",
-                    false,
-                    NativeMethod::BundleLocalizations,
-                );
-                for sel in [
-                    "preferredLocalizationsFromArray:",
-                    "preferredLocalizationsFromArray:forPreferences:",
-                ] {
-                    self.install_native(name, sel, true, NativeMethod::BundleMatchLanguages);
-                }
-                self.install_native(name, "mainBundle", true, NativeMethod::BundleMain);
-                self.install_native(name, "bundleWithPath:", true, NativeMethod::BundleMain);
-                self.install_native(name, "bundleForClass:", true, NativeMethod::BundleMain);
-                self.install_native(name, "bundlePath", false, NativeMethod::BundlePath);
-                // Real loading is interposed by Arm64Session, which owns the
-                // multi-image dyld state. The native fallbacks answer NO/nil
-                // rather than pretending a framework was loaded.
-                self.install_native(name, "isLoaded", false, NativeMethod::Zero);
-                self.install_native(name, "load", false, NativeMethod::Zero);
-                self.install_native(name, "principalClass", false, NativeMethod::Zero);
-                self.install_native(name, "resourcePath", false, NativeMethod::BundlePath);
-                self.install_native(
-                    name,
-                    "pathForResource:ofType:",
-                    false,
-                    NativeMethod::BundleResourcePath,
-                );
-                self.install_native(
-                    name,
-                    "pathForResource:ofType:inDirectory:",
-                    false,
-                    NativeMethod::BundleResourcePath,
-                );
-                self.install_native(
-                    name,
-                    "pathForResource:ofType:inDirectory:forLocalization:",
-                    false,
-                    NativeMethod::BundleResourcePath,
-                );
-                self.install_native(
-                    name,
-                    "localizedStringForKey:value:table:",
-                    false,
-                    NativeMethod::BundleLocalizedString,
-                );
-                self.install_native(name, "infoDictionary", false, NativeMethod::InfoDictionary);
-                self.install_native(
-                    name,
-                    "loadNibNamed:owner:options:",
-                    false,
-                    NativeMethod::LoadNib,
-                );
-            }
-            "NSUserDefaults" => {
-                self.install_native(
-                    name,
-                    "standardUserDefaults",
-                    true,
-                    NativeMethod::DefaultsStandard,
-                );
-                self.install_native(name, "stringForKey:", false, NativeMethod::DefaultsGet);
-                self.install_native(name, "objectForKey:", false, NativeMethod::DefaultsGet);
-                for selector in [
-                    "dictionaryForKey:",
-                    "arrayForKey:",
-                    "stringArrayForKey:",
-                    "dataForKey:",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::DefaultsGet);
-                }
-                self.install_native(name, "removeObjectForKey:", false, NativeMethod::DictRemove);
-                self.install_native(
-                    name,
-                    "dictionaryRepresentation",
-                    false,
-                    NativeMethod::DefaultsRepresentation,
-                );
-                // Key-value coding on defaults is a plain key lookup.
-                self.install_native(name, "valueForKey:", false, NativeMethod::DefaultsGet);
-                self.install_native(name, "boolForKey:", false, NativeMethod::DefaultsBool);
-                self.install_native(name, "integerForKey:", false, NativeMethod::DefaultsInteger);
-                self.install_native(name, "setObject:forKey:", false, NativeMethod::DefaultsSet);
-                self.install_native(name, "setInteger:forKey:", false, NativeMethod::SetInteger);
-                self.install_native(name, "setBool:forKey:", false, NativeMethod::SetInteger);
-                self.install_native(name, "floatForKey:", false, NativeMethod::NumberU64Value);
-                self.install_native(
-                    name,
-                    "registerDefaults:",
-                    false,
-                    NativeMethod::DefaultsRegister,
-                );
-                self.install_native(name, "synchronize", false, NativeMethod::DefaultsSync);
-            }
-            "NSProcessInfo" => {
-                self.install_native(name, "processInfo", true, NativeMethod::ProcessInfo);
-                self.install_native(
-                    name,
-                    "processIdentifier",
-                    false,
-                    NativeMethod::ProcessIdentifier,
-                );
-                self.install_native(name, "environment", false, NativeMethod::ProcessEnvironment);
-                self.install_native(name, "arguments", false, NativeMethod::ProcessArguments);
-                self.install_native(name, "processName", false, NativeMethod::ProcessName);
-                self.install_native(
-                    name,
-                    "physicalMemory",
-                    false,
-                    NativeMethod::ProcessPhysicalMemory,
-                );
-            }
-            "CMMotionManager" => {
-                self.install_native(name, "gyroData", false, NativeMethod::Zero);
-                self.install_native(name, "deviceMotion", false, NativeMethod::Zero);
-                self.install_native(name, "accelerometerData", false, NativeMethod::Zero);
-            }
-            "GCController" => {
-                self.install_native(name, "controllers", true, NativeMethod::Zero);
-            }
-            "AVAudioSession" => {
-                self.install_native(
-                    name,
-                    "sharedInstance",
-                    true,
-                    NativeMethod::AudioSessionSharedInstance,
-                );
-                self.install_native(
-                    name,
-                    "sampleRate",
-                    false,
-                    NativeMethod::AudioSessionSampleRate,
-                );
-                self.install_native(
-                    name,
-                    "preferredSampleRate",
-                    false,
-                    NativeMethod::AudioSessionPreferredSampleRate,
-                );
-                self.install_native(
-                    name,
-                    "outputLatency",
-                    false,
-                    NativeMethod::AudioSessionOutputLatency,
-                );
-                self.install_native(
-                    name,
-                    "inputLatency",
-                    false,
-                    NativeMethod::AudioSessionOutputLatency,
-                );
-                self.install_native(
-                    name,
-                    "ioBufferDuration",
-                    false,
-                    NativeMethod::AudioSessionIOBufferDuration,
-                );
-                for selector in [
-                    "setActive:error:",
-                    "setActive:withOptions:error:",
-                    "setCategory:error:",
-                    "setCategory:withOptions:error:",
-                    "setMode:error:",
-                    "setPreferredSampleRate:error:",
-                    "setPreferredIOBufferDuration:error:",
-                    "setPreferredOutputNumberOfChannels:error:",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::AudioSessionYes);
-                }
-                self.install_native(
-                    name,
-                    "outputVolume",
-                    false,
-                    NativeMethod::AudioSessionOutputVolume,
-                );
-                for selector in [
-                    "addObserver:forKeyPath:options:context:",
-                    "removeObserver:forKeyPath:context:",
-                    "removeObserver:forKeyPath:",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::Noop);
-                }
-                for selector in [
-                    "isOtherAudioPlaying",
-                    "isInputAvailable",
-                    "secondaryAudioShouldBeSilencedHint",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::Zero);
-                }
-            }
-            "NSFileHandle" => {
-                for (selector, read, write) in [
-                    ("fileHandleForReadingAtPath:", true, false),
-                    ("fileHandleForWritingAtPath:", false, true),
-                    ("fileHandleForUpdatingAtPath:", true, true),
-                ] {
-                    self.install_native(
-                        name,
-                        selector,
-                        true,
-                        NativeMethod::HandleOpen { read, write },
-                    );
-                }
-                for (selector, method) in [
-                    ("readDataOfLength:", NativeMethod::HandleRead),
-                    ("writeData:", NativeMethod::HandleWrite),
-                    ("seekToFileOffset:", NativeMethod::HandleSeek),
-                    ("seekToEndOfFile", NativeMethod::HandleEnd),
-                    ("offsetInFile", NativeMethod::HandleOffset),
-                    ("truncateFileAtOffset:", NativeMethod::HandleTruncate),
-                    ("closeFile", NativeMethod::HandleClose),
-                    ("synchronizeFile", NativeMethod::HandleSync),
-                ] {
-                    self.install_native(name, selector, false, method);
-                }
-            }
-            "NSFileManager" => {
-                self.install_native(name, "defaultManager", true, NativeMethod::FileManager);
-                self.install_native(name, "fileExistsAtPath:", false, NativeMethod::FileExists);
-                self.install_native(
-                    name,
-                    "fileAttributesAtPath:traverseLink:",
-                    false,
-                    NativeMethod::FileAttributes,
-                );
-                self.install_native(
-                    name,
-                    "attributesOfItemAtPath:error:",
-                    false,
-                    NativeMethod::FileAttributes,
-                );
-                self.install_native(name, "contentsAtPath:", false, NativeMethod::FileContents);
-                self.install_native(
-                    name,
-                    "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:",
-                    false,
-                    NativeMethod::FileManagerContentsOfURL,
-                );
-                self.install_native(
-                    name,
-                    "createDirectoryAtPath:withIntermediateDirectories:attributes:error:",
-                    false,
-                    NativeMethod::FileCreateDirectory,
-                );
-                self.install_native(
-                    name,
-                    "createFileAtPath:contents:attributes:",
-                    false,
-                    NativeMethod::CreateFile,
-                );
-                self.install_native(
-                    name,
-                    "removeItemAtPath:error:",
-                    false,
-                    NativeMethod::FileRemoveItem,
-                );
-            }
-            "NSURL" => {
-                self.install_native(name, "fileURLWithPath:", true, NativeMethod::UrlFile);
-                self.install_native(
-                    name,
-                    "fileURLWithPath:isDirectory:",
-                    true,
-                    NativeMethod::UrlFile,
-                );
-                self.install_native(name, "URLWithString:", true, NativeMethod::UrlWithString);
-                self.install_native(name, "path", false, NativeMethod::BundlePath);
-                self.install_native(name, "absoluteString", false, NativeMethod::BundlePath);
-                self.install_native(name, "host", false, NativeMethod::UrlHost);
-            }
-            "NSDate" => {
-                self.install_native(name, "date", true, NativeMethod::DateNow);
-                self.install_native(
-                    name,
-                    "dateWithTimeIntervalSinceNow:",
-                    true,
-                    NativeMethod::DateWithTimeIntervalSinceNow,
-                );
-                self.install_native(
-                    name,
-                    "dateWithTimeIntervalSince1970:",
-                    true,
-                    NativeMethod::DateWithTimeIntervalSince1970,
-                );
-                self.install_native(
-                    name,
-                    "timeIntervalSince1970",
-                    false,
-                    NativeMethod::DateInterval,
-                );
-                self.install_native(
-                    name,
-                    "timeIntervalSinceDate:",
-                    false,
-                    NativeMethod::TimeIntervalSinceDate,
-                );
-                self.install_native(name, "distantPast", true, NativeMethod::DateDistantPast);
-                self.install_native(
-                    name,
-                    "timeIntervalSinceReferenceDate",
-                    false,
-                    NativeMethod::DateIntervalSinceReferenceDate,
-                );
-                self.install_native(name, "copy", false, NativeMethod::DateCopy);
-            }
-            "NSNotificationCenter" => {
-                self.install_native(
-                    name,
-                    "defaultCenter",
-                    true,
-                    NativeMethod::NotificationCenter,
-                );
-                self.install_native(
-                    name,
-                    "addObserver:selector:name:object:",
-                    false,
-                    NativeMethod::NotificationAdd,
-                );
-                self.install_native(
-                    name,
-                    "removeObserver:",
-                    false,
-                    NativeMethod::NotificationRemove,
-                );
-                self.install_native(
-                    name,
-                    "addObserverForName:object:queue:usingBlock:",
-                    false,
-                    NativeMethod::NotificationAddObserverBlock,
-                );
-                self.install_native(
-                    name,
-                    "postNotificationName:object:userInfo:",
-                    false,
-                    NativeMethod::PostNotification,
-                );
-                self.install_native(
-                    name,
-                    "postNotificationName:object:",
-                    false,
-                    NativeMethod::PostNotification,
-                );
-            }
-            "UIDevice" => {
-                self.install_native(name, "currentDevice", true, NativeMethod::DeviceCurrent);
-                self.install_native(
-                    name,
-                    "systemVersion",
-                    false,
-                    NativeMethod::DeviceSystemVersion,
-                );
-                self.install_native(name, "model", false, NativeMethod::DeviceModel);
-                for selector in [
-                    "orientation",
-                    "isGeneratingDeviceOrientationNotifications",
-                    "beginGeneratingDeviceOrientationNotifications",
-                    "endGeneratingDeviceOrientationNotifications",
-                ] {
-                    self.install_native(name, selector, false, NativeMethod::ReturnZero);
-                }
-                self.install_native(name, "systemName", false, NativeMethod::SystemName);
-                self.install_native(
-                    name,
-                    "userInterfaceIdiom",
-                    false,
-                    NativeMethod::NumberU64Value,
-                );
-                self.install_native(
-                    name,
-                    "setBatteryMonitoringEnabled:",
-                    false,
-                    NativeMethod::DeviceSetBatteryMonitoring,
-                );
-                self.install_native(
-                    name,
-                    "isBatteryMonitoringEnabled",
-                    false,
-                    NativeMethod::DeviceIsBatteryMonitoring,
-                );
-                self.install_native(
-                    name,
-                    "batteryState",
-                    false,
-                    NativeMethod::DeviceBatteryState,
-                );
-            }
-            "NSKeyedUnarchiver" => {
-                self.install_native(
-                    name,
-                    "unarchiveObjectWithData:",
-                    true,
-                    NativeMethod::KeyedUnarchive,
-                );
-                self.install_native(
-                    name,
-                    "unarchiveObjectWithFile:",
-                    true,
-                    NativeMethod::KeyedUnarchive,
-                );
-            }
-            "NSKeyedArchiver" => {
-                self.install_native(
-                    name,
-                    "archivedDataWithRootObject:",
-                    true,
-                    NativeMethod::KeyedArchive,
-                );
-                self.install_native(
-                    name,
-                    "archiveRootObject:toFile:",
-                    true,
-                    NativeMethod::KeyedArchive,
-                );
-            }
-            "NSNull" => {
-                self.install_native(name, "null", true, NativeMethod::Null);
-            }
-            "NSError" => {
-                self.install_native(
-                    name,
-                    "errorWithDomain:code:userInfo:",
-                    true,
-                    NativeMethod::Zero,
-                );
-                self.install_native(name, "domain", false, NativeMethod::Zero);
-                self.install_native(name, "userInfo", false, NativeMethod::Zero);
-                self.install_native(name, "code", false, NativeMethod::Zero);
-            }
-            "UIUserNotificationSettings" => {
-                self.install_native(
-                    name,
-                    "settingsForTypes:categories:",
-                    true,
-                    NativeMethod::Zero,
-                );
-            }
-            "UINavigationController" => {
-                self.install_native(
-                    name,
-                    "initWithRootViewController:",
-                    false,
-                    NativeMethod::Noop,
-                );
-                self.install_native(
-                    name,
-                    "initWithNavigationBarClass:toolbarClass:",
-                    false,
-                    NativeMethod::Noop,
-                );
-                self.install_native(
-                    name,
-                    "pushViewController:animated:",
-                    false,
-                    NativeMethod::Noop,
-                );
-                self.install_native(name, "navigationBar", false, NativeMethod::View);
-                self.install_native(
-                    name,
-                    "setNavigationBarHidden:animated:",
-                    false,
-                    NativeMethod::Noop,
-                );
-            }
-            "NSLocale" => {
-                self.install_native(name, "currentLocale", true, NativeMethod::CurrentLocale);
-                self.install_native(
-                    name,
-                    "localeIdentifier",
-                    false,
-                    NativeMethod::LocaleIdentifier,
-                );
-                self.install_native(
-                    name,
-                    "preferredLanguages",
-                    true,
-                    NativeMethod::LocalePreferredLanguages,
-                );
-                self.install_native(
-                    name,
-                    "objectForKey:",
-                    false,
-                    NativeMethod::LocaleObjectForKey,
-                );
-                self.install_native(name, "initWithLocaleIdentifier:", false, NativeMethod::Init);
-            }
-            "NSData" => {
-                self.install_native(name, "data", true, NativeMethod::DataEmpty);
-                self.install_native(name, "dataWithLength:", true, NativeMethod::DataWithLength);
-                self.install_native(name, "mutableBytes", false, NativeMethod::DataMutableBytes);
-                self.install_native(name, "dataWithData:", true, NativeMethod::DataWithData);
-                self.install_native(name, "initWithData:", false, NativeMethod::DataWithData);
-                self.install_native(
-                    name,
-                    "initWithBytes:length:",
-                    false,
-                    NativeMethod::DataWithBytesLength,
-                );
-                self.install_native(
-                    name,
-                    "dataWithBytes:length:",
-                    true,
-                    NativeMethod::DataWithBytesLength,
-                );
-                self.install_native(
-                    name,
-                    "dataWithBytesNoCopy:length:",
-                    true,
-                    NativeMethod::DataWithBytesLength,
-                );
-                self.install_native(
-                    name,
-                    "dataWithBytesNoCopy:length:freeWhenDone:",
-                    true,
-                    NativeMethod::DataWithBytesLength,
-                );
-                self.install_native(
-                    name,
-                    "dataWithContentsOfFile:",
-                    true,
-                    NativeMethod::DataWithContents,
-                );
-                self.install_native(
-                    name,
-                    "initWithContentsOfFile:",
-                    false,
-                    NativeMethod::DataWithContents,
-                );
-                self.install_native(
-                    name,
-                    "initWithContentsOfFile:options:error:",
-                    false,
-                    NativeMethod::DataWithContents,
-                );
-                self.install_native(
-                    name,
-                    "dataWithContentsOfURL:options:error:",
-                    true,
-                    NativeMethod::DataWithUrl,
-                );
-                self.install_native(
-                    name,
-                    "dataWithContentsOfURL:",
-                    true,
-                    NativeMethod::DataWithUrl,
-                );
-                self.install_native(name, "length", false, NativeMethod::DataLength);
-                self.install_native(name, "bytes", false, NativeMethod::DataBytes);
-                self.install_native(name, "getBytes:", false, NativeMethod::DataGetAllBytes);
-                self.install_native(name, "getBytes:length:", false, NativeMethod::DataGetBytes);
-                self.install_native(
-                    name,
-                    "getBytes:range:",
-                    false,
-                    NativeMethod::DataGetBytesRange,
-                );
-                self.install_native(
-                    name,
-                    "writeToFile:atomically:",
-                    false,
-                    NativeMethod::DataWriteToFile,
-                );
-                self.install_native(
-                    name,
-                    "writeToFile:options:error:",
-                    false,
-                    NativeMethod::DataWriteToFile,
-                );
-            }
-            "NSMutableString" => {
-                self.install_native(name, "string", true, NativeMethod::StringEmpty);
-                self.install_native(name, "stringWithCapacity:", true, NativeMethod::StringEmpty);
-                self.install_native(
-                    name,
-                    "stringWithString:",
-                    true,
-                    NativeMethod::StringWithString,
-                );
-                self.install_native(
-                    name,
-                    "initWithCapacity:",
-                    false,
-                    NativeMethod::StringInitEmpty,
-                );
-                self.install_native(name, "appendString:", false, NativeMethod::StringAppendTo);
-                self.install_native(
-                    name,
-                    "appendFormat:",
-                    false,
-                    NativeMethod::StringAppendFormatTo,
-                );
-                self.install_native(name, "setString:", false, NativeMethod::StringSet);
-                self.install_native(
-                    name,
-                    "insertString:atIndex:",
-                    false,
-                    NativeMethod::StringInsertAt,
-                );
-            }
-            "NSMutableData" => {
-                self.install_native(name, "data", true, NativeMethod::DataEmpty);
-                self.install_native(name, "dataWithLength:", true, NativeMethod::DataWithLength);
-                self.install_native(name, "mutableBytes", false, NativeMethod::DataMutableBytes);
-                self.install_native(name, "initWithCapacity:", false, NativeMethod::DataEmpty);
-                self.install_native(name, "initWithData:", false, NativeMethod::DataWithData);
-                self.install_native(name, "setLength:", false, NativeMethod::DataSetLength);
-                self.install_native(
-                    name,
-                    "appendBytes:length:",
-                    false,
-                    NativeMethod::DataAppendBytes,
-                );
-                self.install_native(name, "appendData:", false, NativeMethod::DataAppendData);
-            }
-            "NSEnumerator" => {
-                self.install_native(name, "nextObject", false, NativeMethod::NextObject);
-            }
-            "NSLock" => {
-                self.install_native(name, "lock", false, NativeMethod::Lock);
-                self.install_native(name, "unlock", false, NativeMethod::Unlock);
-                self.install_native(name, "tryLock", false, NativeMethod::TryLock);
-            }
-            "NSScanner" => {
-                self.install_native(
-                    name,
-                    "scannerWithString:",
-                    true,
-                    NativeMethod::ScannerWithString,
-                );
-                self.install_native(
-                    name,
-                    "scanUpToString:intoString:",
-                    false,
-                    NativeMethod::ScannerScanUpToString,
-                );
-                self.install_native(
-                    name,
-                    "scanString:intoString:",
-                    false,
-                    NativeMethod::ScannerScanString,
-                );
-                self.install_native(
-                    name,
-                    "scanUpToCharactersFromSet:intoString:",
-                    false,
-                    NativeMethod::ScannerScanUpToCharacters,
-                );
-                self.install_native(
-                    name,
-                    "scanCharactersFromSet:intoString:",
-                    false,
-                    NativeMethod::ScannerScanCharacters,
-                );
-                self.install_native(name, "scanFloat:", false, NativeMethod::ScannerScanFloat);
-                self.install_native(name, "scanDouble:", false, NativeMethod::ScannerScanDouble);
-                self.install_native(name, "scanInt:", false, NativeMethod::ScannerScanInt);
-                self.install_native(
-                    name,
-                    "scanInteger:",
-                    false,
-                    NativeMethod::ScannerScanInteger,
-                );
-                self.install_native(name, "scanHexInt:", false, NativeMethod::ScannerScanHexInt);
-                self.install_native(name, "scanIsAtEnd", false, NativeMethod::ScannerIsAtEnd);
-                self.install_native(name, "isAtEnd", false, NativeMethod::ScannerIsAtEnd);
-                self.install_native(
-                    name,
-                    "setCharactersToBeSkipped:",
-                    false,
-                    NativeMethod::ScannerSetCharactersToBeSkipped,
-                );
-                self.install_native(
-                    name,
-                    "charactersToBeSkipped",
-                    false,
-                    NativeMethod::ScannerCharactersToBeSkipped,
-                );
-                self.install_native(
-                    name,
-                    "setScanLocation:",
-                    false,
-                    NativeMethod::ScannerSetScanLocation,
-                );
-                self.install_native(
-                    name,
-                    "scanLocation",
-                    false,
-                    NativeMethod::ScannerScanLocation,
-                );
-            }
-            "UIColor" => {
-                // Colours are only ever handed to drawing calls that this
-                // runtime ignores, so one shared instance is enough.
-                self.install_native(
-                    name,
-                    "colorWithRed:green:blue:alpha:",
-                    true,
-                    NativeMethod::ColorWithRGBA,
-                );
-            }
-            "NSOperationQueue" => {
-                self.install_native(name, "mainQueue", true, NativeMethod::OperationQueueMain);
-            }
-            "NSDateFormatter" => {
-                // The formatter itself is never asked for a date; the setters
-                // only have to exist so the setup code can run.
-                for selector in ["setLocale:", "setDateFormat:", "setTimeZone:"] {
-                    self.install_native(name, selector, false, NativeMethod::Noop);
-                }
-                self.install_native(
-                    name,
-                    "stringFromDate:",
-                    false,
-                    NativeMethod::DateFormatterStringFromDate,
-                );
-            }
-            "NSJSONSerialization" => {
-                self.install_native(
-                    name,
-                    "isValidJSONObject:",
-                    true,
-                    NativeMethod::JsonIsValidObject,
-                );
-                self.install_native(
-                    name,
-                    "dataWithJSONObject:options:error:",
-                    true,
-                    NativeMethod::JsonDataWithObject,
-                );
-            }
-            "UIFont" => {
-                self.install_native(name, "fontName", false, NativeMethod::FontName);
-                self.install_native(name, "pointSize", false, NativeMethod::FontPointSize);
-            }
-            "NSCharacterSet" => {
-                self.install_native(
-                    name,
-                    "isSupersetOfSet:",
-                    false,
-                    NativeMethod::CharSetIsSupersetOfSet,
-                );
-                self.install_native(
-                    name,
-                    "whitespaceAndNewlineCharacterSet",
-                    true,
-                    NativeMethod::CharacterSetWhitespaceAndNewline,
-                );
-                self.install_native(
-                    name,
-                    "whitespaceCharacterSet",
-                    true,
-                    NativeMethod::CharacterSetWhitespace,
-                );
-                self.install_native(
-                    name,
-                    "newlineCharacterSet",
-                    true,
-                    NativeMethod::CharacterSetNewline,
-                );
-                self.install_native(
-                    name,
-                    "letterCharacterSet",
-                    true,
-                    NativeMethod::CharacterSetLetter,
-                );
-                self.install_native(
-                    name,
-                    "characterSetWithCharactersInString:",
-                    true,
-                    NativeMethod::CharacterSetWithCharactersInString,
-                );
-                self.install_native(
-                    name,
-                    "characterSetWithRange:",
-                    true,
-                    NativeMethod::CharacterSetWithRange,
-                );
-                self.install_native(
-                    name,
-                    "characterIsMember:",
-                    false,
-                    NativeMethod::CharacterSetCharacterIsMember,
-                );
-                self.install_native(name, "invertedSet", false, NativeMethod::SelfMethod);
-            }
-            _ => {}
+        use builtins::Kind::*;
+        for &(kind, selector, method) in builtins::methods(name) {
+            let is_class = match kind {
+                DeepClass | DeepInstance if !self.deep_foundation => continue,
+                Class | DeepClass => true,
+                Instance | DeepInstance => false,
+            };
+            self.install_native(name, selector, is_class, method);
         }
         Ok(class_address)
+    }
+
+    fn bind_native(&mut self, class: &str, selector: &str, meta: bool, method: NativeMethod) {
+        self.native.entry(class.to_owned()).or_default()[meta as usize]
+            .insert(selector.to_owned(), method);
+    }
+
+    fn native_method(&self, class: &str, selector: &str, meta: bool) -> Option<NativeMethod> {
+        self.native.get(class)?[meta as usize]
+            .get(selector)
+            .copied()
     }
 
     /// Attach a host implementation to a class/selector pair.
@@ -3290,21 +1575,10 @@ impl Objc64Runtime {
         is_class_method: bool,
         method: NativeMethod,
     ) {
-        self.native.insert(
-            (
-                class_name.to_string(),
-                selector.to_string(),
-                is_class_method,
-            ),
-            method,
-        );
+        self.bind_native(class_name, selector, is_class_method, method);
         if let Some(class) = self.classes.get_mut(class_name) {
-            let list = if is_class_method {
-                &mut class.class_methods
-            } else {
-                &mut class.instance_methods
-            };
-            if !list.iter().any(|existing| existing.name == selector) {
+            let list = class.methods_mut(is_class_method);
+            if list.get(selector).is_none() {
                 list.push(Method64 {
                     name: selector.to_string(),
                     types: String::new(),
@@ -3350,6 +1624,35 @@ impl Objc64Runtime {
 
     pub fn class_name_for_address(&self, address: u64) -> Option<&str> {
         self.class_by_address.get(&address).map(String::as_str)
+    }
+
+    /// Guest IMPs for `selector` defined *directly* on each class in the
+    /// inheritance chain from `class_address` upward, ordered root class first
+    /// (matching Objective-C's `.cxx_construct` / `.cxx_destruct` dispatch).
+    /// Inherited methods are never returned twice.
+    pub fn own_guest_imps_in_chain(&self, class_address: u64, selector: &str) -> Vec<u64> {
+        let mut imps = Vec::new();
+        let mut current = Some(class_address);
+        while let Some(address) = current {
+            let Some(info) = self
+                .class_by_address
+                .get(&address)
+                .and_then(|name| self.classes.get(name))
+            else {
+                break;
+            };
+            if let Some(method) = info
+                .instance_methods
+                .entries
+                .iter()
+                .find(|m| m.name == selector && m.imp != 0)
+            {
+                imps.push(method.imp);
+            }
+            current = info.superclass;
+        }
+        imps.reverse();
+        imps
     }
 
     fn class_is_subclass_of(&self, class_address: u64, parent_address: u64) -> bool {
@@ -3586,6 +1889,18 @@ impl Objc64Runtime {
                     "_UITextFieldTextDidEndEditingNotification",
                     "UITextFieldTextDidEndEditingNotification",
                 ),
+                (
+                    "_UITextViewTextDidBeginEditingNotification",
+                    "UITextViewTextDidBeginEditingNotification",
+                ),
+                (
+                    "_UITextViewTextDidChangeNotification",
+                    "UITextViewTextDidChangeNotification",
+                ),
+                (
+                    "_UITextViewTextDidEndEditingNotification",
+                    "UITextViewTextDidEndEditingNotification",
+                ),
             ] {
                 if self.data_symbols.contains_key(symbol) {
                     continue;
@@ -3765,40 +2080,41 @@ impl Objc64Runtime {
         Ok(())
     }
 
-    pub fn is_metaclass(&self, address: u64) -> bool {
-        self.class_by_address
-            .get(&address)
-            .and_then(|name| self.classes.get(name))
-            .map(|class| class.metaclass == address)
-            .unwrap_or(false)
+    fn class_at(&self, address: u64) -> Option<&Class64> {
+        let name = self.class_by_address.get(&address)?;
+        self.classes
+            .get(name.strip_suffix("(meta)").unwrap_or(name))
     }
 
-    /// Look up an IMP along the class/superclass chain. Returns
-    /// `(owner_class_address, is_metaclass_list, imp)`.
+    fn class_at_mut(&mut self, address: u64) -> Option<&mut Class64> {
+        let name = self.class_by_address.get(&address)?;
+        self.classes
+            .get_mut(name.strip_suffix("(meta)").unwrap_or(name))
+    }
+
+    pub fn is_metaclass(&self, address: u64) -> bool {
+        self.class_at(address)
+            .is_some_and(|c| c.metaclass == address)
+    }
+
+    // A malformed image can contain a cycle before class layout validation.
+    fn hierarchy<'a>(&'a self, class: &'a Class64) -> impl Iterator<Item = &'a Class64> {
+        std::iter::successors(Some(class), |c| self.class_at(c.superclass?))
+            .take(self.classes.len())
+    }
+
+    /// Introspection includes zero-IMP placeholders for host implementations.
     fn lookup_method_imp(&self, cls: u64, selector: &str) -> Option<(u64, bool, u64)> {
-        let is_meta = self.is_metaclass(cls);
-        let mut current = Some(cls);
-        while let Some(address) = current {
-            let name = self.class_by_address.get(&address)?.clone();
-            let class = self.classes.get(&name)?;
-            let methods = if is_meta {
-                &class.class_methods
-            } else {
-                &class.instance_methods
-            };
-            if let Some(method) = methods.iter().find(|method| method.name == selector) {
-                return Some((address, is_meta, method.imp));
-            }
-            current = if is_meta {
-                class.superclass.and_then(|superclass| {
-                    let super_name = self.class_by_address.get(&superclass)?;
-                    Some(self.classes.get(super_name)?.metaclass)
-                })
-            } else {
-                class.superclass
-            };
-        }
-        None
+        let start = self.class_at(cls)?;
+        let meta = start.metaclass == cls;
+        self.hierarchy(start).find_map(|class| {
+            let method = class.methods(meta).get(selector)?;
+            Some((
+                if meta { class.metaclass } else { class.address },
+                meta,
+                method.imp,
+            ))
+        })
     }
 
     fn alloc_cstring(&mut self, mem: &mut Mem64, text: &str) -> Result<u64, String> {
@@ -3810,35 +2126,15 @@ impl Objc64Runtime {
         Ok(address)
     }
 
-    fn method_imp_in_class(&self, owner: u64, class_method: bool, selector: &str) -> Option<u64> {
-        let name = self.class_by_address.get(&owner)?;
-        let class = self.classes.get(name)?;
-        let methods = if class_method {
-            &class.class_methods
-        } else {
-            &class.instance_methods
-        };
-        methods
-            .iter()
-            .find(|method| method.name == selector)
-            .map(|method| method.imp)
-    }
-
     fn set_method_imp(&mut self, owner: u64, class_method: bool, selector: &str, imp: u64) -> bool {
-        let Some(name) = self.class_by_address.get(&owner).cloned() else {
+        let Some(class) = self.class_at_mut(owner) else {
             return false;
         };
-        let Some(class) = self.classes.get_mut(&name) else {
+        let methods = class.methods_mut(class_method);
+        let Some(i) = methods.position(selector) else {
             return false;
         };
-        let methods = if class_method {
-            &mut class.class_methods
-        } else {
-            &mut class.instance_methods
-        };
-        let Some(method) = methods.iter_mut().find(|method| method.name == selector) else {
-            return false;
-        };
+        let method = &mut methods.entries[i];
         method.imp = imp;
         true
     }
@@ -3881,8 +2177,6 @@ impl Objc64Runtime {
             let _ = write_u64(mem, pointer + 16, imp);
             return Ok(Some(pointer));
         }
-        let types = self.method_imp_in_class(owner, class_method, selector_name);
-        let _ = types;
         let name_ptr = self.intern_selector(mem, selector_name)?;
         let types_ptr = self.alloc_cstring(mem, "")?;
         let pointer = self.alloc(24, 8)?;
@@ -3968,19 +2262,11 @@ impl Objc64Runtime {
         } else {
             read_cstr(mem, types).unwrap_or_default()
         };
-        let Some(class_name) = self.class_by_address.get(&cls).cloned() else {
+        let Some(class) = self.class_at_mut(cls) else {
             return Ok(false);
         };
-        let class_method = self.is_metaclass(cls);
-        let Some(class) = self.classes.get_mut(&class_name) else {
-            return Ok(false);
-        };
-        let methods = if class_method {
-            &mut class.class_methods
-        } else {
-            &mut class.instance_methods
-        };
-        if methods.iter().any(|method| method.name == name) {
+        let methods = class.methods_mut(class.metaclass == cls);
+        if methods.get(&name).is_some() {
             return Ok(false);
         }
         methods.push(Method64 {
@@ -4003,19 +2289,13 @@ impl Objc64Runtime {
             return Ok(0);
         }
         let name = read_cstr(mem, selector)?;
-        let class_method = self.is_metaclass(cls);
-        let Some(class_name) = self.class_by_address.get(&cls).cloned() else {
+        let Some(class) = self.class_at_mut(cls) else {
             return Ok(0);
         };
-        let Some(class) = self.classes.get_mut(&class_name) else {
-            return Ok(0);
-        };
-        let methods = if class_method {
-            &mut class.class_methods
-        } else {
-            &mut class.instance_methods
-        };
-        if let Some(method) = methods.iter_mut().find(|method| method.name == name) {
+        let class_method = class.metaclass == cls;
+        let methods = class.methods_mut(class_method);
+        if let Some(i) = methods.position(&name) {
+            let method = &mut methods.entries[i];
             let previous = method.imp;
             method.imp = imp;
             if types != 0 {
@@ -4133,10 +2413,7 @@ impl Objc64Runtime {
     }
 
     pub fn class_get_superclass(&self, cls: u64) -> u64 {
-        let Some(name) = self.class_by_address.get(&cls) else {
-            return 0;
-        };
-        let Some(class) = self.classes.get(name) else {
+        let Some(class) = self.class_at(cls) else {
             return 0;
         };
         if class.metaclass == cls {
@@ -4153,9 +2430,7 @@ impl Objc64Runtime {
     }
 
     pub fn class_get_instance_size(&self, cls: u64) -> u64 {
-        self.class_by_address
-            .get(&cls)
-            .and_then(|name| self.classes.get(name))
+        self.class_at(cls)
             .map(|class| class.instance_size)
             .unwrap_or(0)
     }
@@ -4234,8 +2509,8 @@ impl Objc64Runtime {
             // Unknown imported classes still inherit NSObject's alloc/new/
             // init/release; only their own API is missing.
             superclass: self.classes.get("NSObject").map(|class| class.address),
-            instance_methods: Vec::new(),
-            class_methods: Vec::new(),
+            instance_methods: MethodList::default(),
+            class_methods: MethodList::default(),
             instance_size: DEFAULT_INSTANCE_SIZE,
             instance_start: DEFAULT_INSTANCE_SIZE,
             ivar_offsets: Vec::new(),
@@ -4309,7 +2584,7 @@ impl Objc64Runtime {
         if stack.iter().any(|pending| pending == name) {
             return Err(format!("ObjC class hierarchy cycle at {name}"));
         }
-        let Some(class) = self.classes.get(name).cloned() else {
+        let Some(class) = self.classes.get(name) else {
             return Ok(DEFAULT_INSTANCE_SIZE);
         };
         // Host-provided and stub classes already have their final layout.
@@ -4340,7 +2615,10 @@ impl Objc64Runtime {
         } else {
             0
         };
-        let mut class = class;
+        let class = self
+            .classes
+            .get_mut(name)
+            .expect("layout cannot remove classes");
         let mut size = class.instance_size;
         if super_size > class.instance_start {
             let diff = super_size - class.instance_start;
@@ -4363,7 +2641,6 @@ impl Objc64Runtime {
             class.instance_start = super_size;
             size += diff;
             class.instance_size = size;
-            self.classes.insert(name.to_string(), class);
         }
         sizes.insert(name.to_string(), size);
         Ok(size)
@@ -4426,11 +2703,7 @@ impl Objc64Runtime {
     /// the class has an Objective-C `+load` method. Returns `(class_t, imp)`.
     pub fn class_method_guest_imp(&self, class_name: &str, selector: &str) -> Option<(u64, u64)> {
         let class = self.classes.get(class_name)?;
-        let method = class
-            .class_methods
-            .iter()
-            .find(|method| method.name == selector && method.imp != 0)?;
-        Some((class.address, method.imp))
+        Some((class.address, class.class_methods.guest_imp(selector)?))
     }
 
     /// Register a new NSBundle instance object for a framework/bundle path.
@@ -4509,8 +2782,8 @@ impl Objc64Runtime {
             } else {
                 Some(superclass)
             },
-            instance_methods,
-            class_methods,
+            instance_methods: instance_methods.into(),
+            class_methods: class_methods.into(),
             instance_size: instance_size.max(DEFAULT_INSTANCE_SIZE),
             instance_start,
             ivar_offsets,
@@ -4622,234 +2895,124 @@ impl Objc64Runtime {
             ));
         }
 
-        let (class_address, class_method) = if let Some(name) = self.class_by_address.get(&receiver)
-        {
-            let name = name.strip_suffix("(meta)").unwrap_or(name);
-            let address = self
-                .classes
-                .get(name)
-                .map(|c| c.address)
-                .ok_or_else(|| format!("Class name {name} has no class_t"))?;
-            (address, true)
+        let (target, is_class) = self.receiver_class(mem, receiver)?;
+        let (class_address, class_method) = forced_start.unwrap_or((target.address, is_class));
+        let start = if forced_start.is_some() {
+            self.class_at(class_address)
         } else {
-            let isa = read_u64(mem, receiver)?;
-            let name = self
-                .class_by_address
-                .get(&isa)
-                .ok_or_else(|| format!("Object at {receiver:#x} has unknown isa {isa:#x}"))?
-                .clone();
-            let address = self
-                .classes
-                .get(&name)
-                .map(|c| c.address)
-                .ok_or_else(|| format!("Class {name} has no class_t"))?;
-            (address, false)
+            Some(target)
         };
-
-        let (class_address, class_method) = forced_start.unwrap_or((class_address, class_method));
-        let receiver_class = self
-            .class_by_address
-            .get(&class_address)
-            .cloned()
-            .unwrap_or_default();
-        let mut current = Some(class_address);
-        while let Some(address) = current {
-            let class_name = self
-                .class_by_address
-                .get(&address)
-                .map(|name| name.strip_suffix("(meta)").unwrap_or(name).to_string())
-                .unwrap_or_default();
-            let Some(class) = self.classes.get(&class_name).cloned() else {
-                break;
-            };
-
-            if let Some(method) = self
-                .native
-                .get(&(class.name.clone(), selector.clone(), class_method))
-                .copied()
-                .filter(|method| self.deep_foundation || !is_deep_foundation_method(*method))
-            {
-                if debug_objc_class(&class.name) {
+        let resolved = start.and_then(|c| self.resolve(c, &selector, class_method, false));
+        let dispatch = match resolved {
+            Some((owner, Implementation::Native(method))) => {
+                if debug_objc_class(&owner.name) {
                     log!(
                         "trace {}{} receiver={receiver:#x} class={}",
                         if class_method { "+" } else { "-" },
                         selector,
-                        class.name
+                        owner.name
                     );
                 }
-                self.push_call(MessageCall {
-                    receiver,
-                    class: class.name.clone(),
-                    selector: selector.clone(),
-                    class_method,
-                });
-                return Ok((
-                    selector,
-                    Dispatch64::Native {
-                        class: class.name,
-                        method,
-                        class_address,
-                        receiver_is_class: class_method,
-                    },
-                ));
+                Dispatch64::Native {
+                    class: owner.name.clone(),
+                    method,
+                    class_address,
+                    receiver_is_class: class_method,
+                }
             }
-
-            let methods = if class_method {
-                &class.class_methods
-            } else {
-                &class.instance_methods
-            };
-            // A method-list entry with a zero IMP is this runtime's placeholder
-            // for a native method, not guest code.
-            if let Some(method) = methods
-                .iter()
-                .find(|method| method.name == selector && method.imp != 0)
-            {
-                self.push_call(MessageCall {
-                    receiver,
-                    class: class.name.clone(),
-                    selector: selector.clone(),
-                    class_method,
-                });
-                return Ok((
-                    selector,
-                    Dispatch64::Guest {
-                        class: class.name,
-                        imp: method.imp,
-                    },
-                ));
+            Some((owner, Implementation::Guest(imp))) => Dispatch64::Guest {
+                class: owner.name.clone(),
+                imp,
+            },
+            None => {
+                let class = self
+                    .class_by_address
+                    .get(&class_address)
+                    .cloned()
+                    .unwrap_or_default();
+                let key = format!("{}{}", if class_method { "+" } else { "-" }, selector);
+                let count = self.unrecognized.entry(key).or_default();
+                *count += 1;
+                if *count == 1 {
+                    log!(
+                        "objc_msgSend: unrecognized selector {}{} on {receiver:#x} ({class})",
+                        if class_method { "+" } else { "-" },
+                        selector
+                    );
+                }
+                Dispatch64::Unknown { class }
             }
-            current = class.superclass;
-        }
-
+        };
+        let class = match &dispatch {
+            Dispatch64::Native { class, .. }
+            | Dispatch64::Guest { class, .. }
+            | Dispatch64::Unknown { class } => class.clone(),
+        };
         self.push_call(MessageCall {
             receiver,
-            class: receiver_class.clone(),
+            class,
             selector: selector.clone(),
             class_method,
         });
-        let key = format!("{}{}", if class_method { "+" } else { "-" }, selector);
-        let count = self.unrecognized.entry(key).or_insert(0);
-        *count += 1;
-        if *count == 1 {
-            log!(
-                "objc_msgSend: unrecognized selector {}{} on {receiver:#x} ({receiver_class})",
-                if class_method { "+" } else { "-" },
-                selector
-            );
-        }
-        Ok((
-            selector,
-            Dispatch64::Unknown {
-                class: receiver_class,
-            },
-        ))
+        Ok((selector, dispatch))
     }
 
-    /// Does `receiver` implement `selector_name`? Used to pick the older
-    /// `applicationDidFinishLaunching:` delegate callback when an app does
-    /// not implement the iOS 4+ one.
+    fn receiver_class(&self, mem: &Mem64, receiver: u64) -> Result<(&Class64, bool), String> {
+        if let Some(name) = self.class_by_address.get(&receiver) {
+            return self
+                .classes
+                .get(name.strip_suffix("(meta)").unwrap_or(name))
+                .map(|c| (c, true))
+                .ok_or_else(|| format!("Class name {name} has no class_t"));
+        }
+        let isa = read_u64(mem, receiver)?;
+        self.class_at(isa)
+            .map(|c| (c, false))
+            .ok_or_else(|| format!("Object at {receiver:#x} has unknown isa {isa:#x}"))
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        start: &'a Class64,
+        selector: &str,
+        meta: bool,
+        stop_at_stub: bool,
+    ) -> Option<(&'a Class64, Implementation)> {
+        for class in self.hierarchy(start) {
+            if stop_at_stub && class.is_stub {
+                break;
+            }
+            if let Some(method) = self
+                .native_method(&class.name, selector, meta)
+                .filter(|method| self.deep_foundation || !is_deep_foundation_method(*method))
+            {
+                return Some((class, Implementation::Native(method)));
+            }
+            if let Some(imp) = class.methods(meta).guest_imp(selector) {
+                return Some((class, Implementation::Guest(imp)));
+            }
+        }
+        None
+    }
+
     pub fn responds_to_selector(
         &self,
         mem: &Mem64,
         receiver: u64,
-        selector_name: &str,
+        selector: &str,
     ) -> Result<bool, String> {
         if receiver == 0 {
             return Ok(false);
         }
-        let (class_address, class_method) = if let Some(name) = self.class_by_address.get(&receiver)
-        {
-            let address = self
-                .classes
-                .get(name)
-                .map(|class| class.address)
-                .ok_or_else(|| format!("Class name {name} has no class_t"))?;
-            (address, true)
-        } else {
-            let isa = read_u64(mem, receiver)?;
-            let name = self
-                .class_by_address
-                .get(&isa)
-                .ok_or_else(|| format!("Object at {receiver:#x} has unknown isa {isa:#x}"))?
-                .clone();
-            let address = self
-                .classes
-                .get(&name)
-                .map(|class| class.address)
-                .ok_or_else(|| format!("Class {name} has no class_t"))?;
-            (address, false)
-        };
-        let mut current = Some(class_address);
-        while let Some(address) = current {
-            let class_name = self
-                .class_by_address
-                .get(&address)
-                .map(|name| name.strip_suffix("(meta)").unwrap_or(name).to_string())
-                .unwrap_or_default();
-            let Some(class) = self.classes.get(&class_name) else {
-                break;
-            };
-            if class.is_stub {
-                return Ok(false);
-            }
-            if self
-                .native
-                .get(&(class.name.clone(), selector_name.to_string(), class_method))
-                .is_some_and(|method| self.deep_foundation || !is_deep_foundation_method(*method))
-            {
-                return Ok(true);
-            }
-            let methods = if class_method {
-                &class.class_methods
-            } else {
-                &class.instance_methods
-            };
-            if methods
-                .iter()
-                .any(|method| method.name == selector_name && method.imp != 0)
-            {
-                return Ok(true);
-            }
-            current = class.superclass;
-        }
-        Ok(false)
+        let (class, meta) = self.receiver_class(mem, receiver)?;
+        // A stub can inherit safe NSObject operations, but must not advertise them.
+        Ok(self.resolve(class, selector, meta, true).is_some())
     }
 
-    /// Whether instances of `class_name` (or its superclasses) implement
-    /// `selector_name`. Used by `+[NSObject instancesRespondToSelector:]`.
-    pub fn class_instances_respond_to_selector(
-        &self,
-        class_name: &str,
-        selector_name: &str,
-    ) -> bool {
-        let mut name = class_name.to_string();
-        loop {
-            let Some(class) = self.classes.get(&name) else {
-                return false;
-            };
-            if self
-                .native
-                .get(&(class.name.clone(), selector_name.to_string(), false))
-                .is_some_and(|method| self.deep_foundation || !is_deep_foundation_method(*method))
-            {
-                return true;
-            }
-            if class
-                .instance_methods
-                .iter()
-                .any(|method| method.name == selector_name && method.imp != 0)
-            {
-                return true;
-            }
-            let Some(superclass) = class.superclass else {
-                return false;
-            };
-            let Some(superclass_name) = self.class_by_address.get(&superclass).cloned() else {
-                return false;
-            };
-            name = superclass_name;
-        }
+    pub fn class_instances_respond_to_selector(&self, class_name: &str, selector: &str) -> bool {
+        self.classes
+            .get(class_name)
+            .is_some_and(|c| self.resolve(c, selector, false, false).is_some())
     }
 
     /// `objc_msgSend(receiver, selector, ...)` with native-only dispatch.
@@ -4901,7 +3064,7 @@ impl Objc64Runtime {
             .get(&class_name)
             .map(|class| class.instance_size)
             .unwrap_or(DEFAULT_INSTANCE_SIZE);
-        if std::env::var_os("POMEHLE_ARM64_OBJC_ARENA_TRACE").is_some() {
+        if self.trace_arena {
             static OBJ_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = OBJ_ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 16 || n % 4096 == 0 {
@@ -4914,8 +3077,7 @@ impl Objc64Runtime {
         // contain stale bytes (often leftover string contents); without this,
         // synthesized getters for ivars the guest never wrote (for example
         // UniWebView's `_topConstraint`) return garbage pointers.
-        let zeros = vec![0u8; instance_size as usize];
-        mem.write_bytes(instance, &zeros)
+        mem.fill_pattern(instance, &[0], instance_size)
             .ok_or("could not zero newly allocated ObjC object")?;
         write_u64(mem, instance, class_address)?;
         if self.deep_foundation {
@@ -5009,6 +3171,95 @@ impl Objc64Runtime {
             .unwrap_or_default()
     }
 
+    pub fn is_alert_view_instance(&self, mem: &Mem64, receiver: u64) -> bool {
+        if receiver == 0 || self.is_class_address(receiver) {
+            return false;
+        }
+        if self.alert_views.contains_key(&receiver) {
+            return true;
+        }
+        let Some(alert_class) = self.class_address("UIAlertView") else {
+            return false;
+        };
+        let Ok(isa) = read_u64(mem, receiver) else {
+            return false;
+        };
+        let isa = isa & 0x0000_ffff_ffff_fff8;
+        self.class_is_subclass_of(isa, alert_class)
+    }
+
+    pub fn is_text_view_instance(&self, mem: &Mem64, receiver: u64) -> bool {
+        if receiver == 0 || self.is_class_address(receiver) {
+            return false;
+        }
+        let Some(tv_class) = self.class_address("UITextView") else {
+            return false;
+        };
+        let Ok(isa) = read_u64(mem, receiver) else {
+            return false;
+        };
+        let isa = isa & 0x0000_ffff_ffff_fff8;
+        self.class_is_subclass_of(isa, tv_class)
+    }
+
+    pub fn is_text_input_instance(&self, mem: &Mem64, receiver: u64) -> bool {
+        if receiver == 0 || self.is_class_address(receiver) {
+            return false;
+        }
+        let Ok(isa) = read_u64(mem, receiver) else {
+            return false;
+        };
+        let isa = isa & 0x0000_ffff_ffff_fff8;
+        if let Some(tf_class) = self.class_address("UITextField") {
+            if self.class_is_subclass_of(isa, tf_class) {
+                return true;
+            }
+        }
+        if let Some(tv_class) = self.class_address("UITextView") {
+            if self.class_is_subclass_of(isa, tv_class) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn alert_view_delegate(&self, receiver: u64) -> u64 {
+        self.alert_views
+            .get(&receiver)
+            .map_or(0, |alert| alert.delegate)
+    }
+
+    pub fn alert_view_default_button_index(&self, receiver: u64) -> i64 {
+        self.alert_views.get(&receiver).map_or(0, |alert| {
+            if alert.cancel_button_index >= 0 {
+                alert.cancel_button_index
+            } else {
+                0
+            }
+        })
+    }
+
+    pub fn alert_view_set_visible(&mut self, receiver: u64, visible: bool) {
+        self.alert_views.entry(receiver).or_default().visible = visible;
+    }
+
+    pub fn alert_view_summary(&self, mem: &Mem64, receiver: u64) -> (String, String, usize, u64) {
+        let Some(alert) = self.alert_views.get(&receiver) else {
+            return (String::new(), String::new(), 0, 0);
+        };
+        let title = self
+            .read_string_object(mem, alert.title)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let message = self
+            .read_string_object(mem, alert.message)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        (title, message, alert.button_titles.len(), alert.delegate)
+    }
+
     pub fn notification_observers_matching(
         &self,
         mem: &Mem64,
@@ -5038,7 +3289,7 @@ impl Objc64Runtime {
     #[track_caller]
     pub fn alloc_string(&mut self, mem: &mut Mem64, text: &str) -> Result<u64, String> {
         static STRING_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if std::env::var_os("POMEHLE_ARM64_OBJC_ARENA_TRACE").is_some() {
+        if self.trace_arena {
             let n = STRING_ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 8 || n % 512 == 0 {
                 let loc = std::panic::Location::caller();
@@ -5078,7 +3329,9 @@ impl Objc64Runtime {
     ) -> Result<(), String> {
         // A cached immutable string must not stay in the cache if some guest
         // mutable-string operation rewrites this object in place.
-        if !self.string_cache.is_empty() {
+        // Only interned strings are pinned. Fresh and ordinary mutable
+        // objects cannot alias a cache entry, even after arena reuse.
+        if self.refcounts.get(&object) == Some(&u32::MAX) {
             self.string_cache.retain(|_, value| *value != object);
         }
         let bytes = text.as_bytes();
@@ -5098,8 +3351,11 @@ impl Objc64Runtime {
             return Ok(None);
         }
         let isa = read_u64(mem, object)?;
-        let class = self.class_by_address.get(&isa).cloned().unwrap_or_default();
-        if !class.contains("String") {
+        if !self
+            .class_by_address
+            .get(&isa)
+            .is_some_and(|name| name.contains("String"))
+        {
             return Ok(None);
         }
         let flags = read_u64(mem, object + 8).unwrap_or(0);
@@ -5554,267 +3810,69 @@ impl Objc64Runtime {
         Ok(dictionary)
     }
 
-    fn parse_format_spec(
-        chars: &mut std::iter::Peekable<std::str::Chars>,
+    pub(crate) fn format_object(&self, mem: &Mem64, object: u64) -> String {
+        if object == 0 {
+            "(null)".to_owned()
+        } else if let Ok(Some(text)) = self.read_string_object(mem, object) {
+            text
+        } else if let Some(number) = self.numbers.get(&object) {
+            number.to_string()
+        } else if let Some(number) = self.number_floats.get(&object) {
+            number.to_string()
+        } else {
+            "<id>".to_owned()
+        }
+    }
+
+    // Native calls consume the original Darwin stack or va_list lazily. HLE
+    // callers can also supply already-promoted words directly.
+    pub(crate) fn call_string_format(
+        &mut self,
+        mem: &mut Mem64,
+        method: NativeMethod,
+        receiver: u64,
         args: &[u64],
-        arg_index: &mut usize,
-    ) -> Option<FormatSpec> {
-        let mut spec = FormatSpec {
-            left_align: false,
-            zero_pad: false,
-            plus: false,
-            space: false,
-            alternate: false,
-            width: None,
-            precision: None,
-            long: false,
-            conversion: '?',
+        va_list: Option<u64>,
+    ) -> Result<u64, String> {
+        use crate::arm64_session::darwin_format;
+        let fmt = self
+            .read_string_object(mem, args.first().copied().unwrap_or(0))?
+            .unwrap_or_default();
+        let (bytes, count) = {
+            let stack = va_list.map(|address| darwin_format::stack_args(mem, address));
+            darwin_format::format(
+                mem,
+                fmt.as_bytes(),
+                |i| match &stack {
+                    Some(read) => read(i),
+                    None => args.get(i + 1).copied().unwrap_or(0),
+                },
+                OBJC64_ARENA_SIZE as usize - 1,
+                Some(self),
+            )
+            .ok_or("Invalid numbered NSString format")?
         };
-        while let Some(&ch) = chars.peek() {
-            match ch {
-                '-' => spec.left_align = true,
-                '+' => spec.plus = true,
-                ' ' => spec.space = true,
-                '#' => spec.alternate = true,
-                '0' => spec.zero_pad = true,
-                _ => break,
-            }
-            chars.next();
+        if count != bytes.len() {
+            return Err("ARM64 formatted NSString exceeds allocation limit".to_owned());
         }
-        let mut digits = String::new();
-        while let Some(&ch) = chars.peek() {
-            if ch.is_ascii_digit() {
-                digits.push(ch);
-                chars.next();
-            } else {
-                break;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut output = match method {
+            NativeMethod::StringAppendFormat | NativeMethod::StringAppendFormatTo => {
+                self.read_string_object(mem, receiver)?.unwrap_or_default()
             }
-        }
-        if !digits.is_empty() {
-            spec.width = digits.parse().ok();
-        } else if chars.peek() == Some(&'*') {
-            chars.next();
-            let value = args.get(*arg_index).copied().unwrap_or(0);
-            *arg_index += 1;
-            spec.width = Some(value as usize);
-        }
-        if chars.peek() == Some(&'.') {
-            chars.next();
-            let mut digits = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch.is_ascii_digit() {
-                    digits.push(ch);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            if !digits.is_empty() {
-                spec.precision = digits.parse().ok();
-            } else if chars.peek() == Some(&'*') {
-                chars.next();
-                let value = args.get(*arg_index).copied().unwrap_or(0);
-                *arg_index += 1;
-                spec.precision = Some(value as usize);
-            } else {
-                spec.precision = Some(0);
-            }
-        }
-        while let Some(&ch) = chars.peek() {
-            match ch {
-                'l' | 'q' | 'z' | 't' | 'j' => {
-                    spec.long = true;
-                    chars.next();
-                }
-                'h' => {
-                    chars.next();
-                }
-                _ => break,
-            }
-        }
-        spec.conversion = chars.next()?;
-        Some(spec)
-    }
-
-    /// Apply the width, honouring left alignment and zero padding. Zero
-    /// padding goes after any sign, as C requires.
-    fn pad_spec(text: String, spec: &FormatSpec, numeric: bool) -> String {
-        let Some(width) = spec.width else {
-            return text;
+            NativeMethod::StringInitFormat | NativeMethod::StringFormat => String::new(),
+            _ => return Err(format!("Unexpected string formatting selector: {method:?}")),
         };
-        let length = text.chars().count();
-        if length >= width {
-            return text;
-        }
-        let padding = width - length;
-        if spec.left_align {
-            return format!("{text}{}", " ".repeat(padding));
-        }
-        if spec.zero_pad && numeric {
-            let (sign, rest) = match text.chars().next() {
-                Some(ch @ ('-' | '+' | ' ')) => (ch.to_string(), text[ch.len_utf8()..].to_string()),
-                _ => (String::new(), text),
-            };
-            return format!("{sign}{}{rest}", "0".repeat(padding));
-        }
-        format!("{}{text}", " ".repeat(padding))
-    }
-
-    fn format_integer(value: u64, spec: &FormatSpec) -> String {
-        let signed = matches!(spec.conversion, 'd' | 'i');
-        let magnitude = if spec.long {
-            value
+        output.push_str(&text);
+        if matches!(
+            method,
+            NativeMethod::StringInitFormat | NativeMethod::StringAppendFormatTo
+        ) {
+            self.write_string_object(mem, receiver, &output)?;
+            Ok(receiver)
         } else {
-            value & 0xffff_ffff
-        };
-        let mut sign = String::new();
-        let mut digits = if signed {
-            let signed_value = if spec.long {
-                value as i64
-            } else {
-                (value as u32 as i32) as i64
-            };
-            sign = if signed_value < 0 {
-                "-".to_string()
-            } else if spec.plus {
-                "+".to_string()
-            } else if spec.space {
-                " ".to_string()
-            } else {
-                String::new()
-            };
-            signed_value.unsigned_abs().to_string()
-        } else {
-            match spec.conversion {
-                'x' => format!("{magnitude:x}"),
-                'X' => format!("{magnitude:X}"),
-                'o' => format!("{magnitude:o}"),
-                _ => magnitude.to_string(),
-            }
-        };
-        if !signed && spec.alternate {
-            match spec.conversion {
-                'x' => digits = format!("0x{digits}"),
-                'X' => digits = format!("0X{digits}"),
-                'o' if !digits.starts_with('0') => digits = format!("0{digits}"),
-                _ => {}
-            }
+            self.alloc_string(mem, &output)
         }
-        if let Some(precision) = spec.precision {
-            if digits.len() < precision {
-                digits = format!("{}{digits}", "0".repeat(precision - digits.len()));
-            }
-        }
-        Self::pad_spec(format!("{sign}{digits}"), spec, true)
-    }
-
-    /// C writes exponents with at least two digits and an explicit sign, which
-    /// Rust's `{:e}` does not.
-    fn c_exponent(value: f64, precision: usize) -> String {
-        let raw = format!("{value:.precision$e}");
-        let (mantissa, exponent) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
-        let (sign, digits) = match exponent.strip_prefix('-') {
-            Some(rest) => ('-', rest),
-            None => ('+', exponent),
-        };
-        format!("{mantissa}e{sign}{digits:0>2}")
-    }
-
-    fn format_float(value: f64, spec: &FormatSpec) -> String {
-        let precision = spec.precision.unwrap_or(6);
-        let mut text = match spec.conversion {
-            'f' | 'F' => format!("{value:.precision$}"),
-            'e' => Self::c_exponent(value, precision),
-            'E' => Self::c_exponent(value, precision).to_uppercase(),
-            _ => {
-                let exponent = if value == 0.0 || !value.is_finite() {
-                    0
-                } else {
-                    value.abs().log10().floor() as i32
-                };
-                if exponent < -4 || exponent >= precision.max(1) as i32 {
-                    let text = Self::c_exponent(value, precision.saturating_sub(1));
-                    if spec.conversion == 'G' {
-                        text.to_uppercase()
-                    } else {
-                        text
-                    }
-                } else {
-                    format!(
-                        "{:.*}",
-                        (precision as i32 - 1 - exponent).max(0) as usize,
-                        value
-                    )
-                }
-            }
-        };
-        if value.is_sign_positive() && !text.starts_with('-') {
-            if spec.plus {
-                text = format!("+{text}");
-            } else if spec.space {
-                text = format!(" {text}");
-            }
-        }
-        Self::pad_spec(text, spec, true)
-    }
-
-    fn format_string(&self, mem: &Mem64, format: &str, args: &[u64]) -> String {
-        let mut output = String::new();
-        let mut chars = format.chars().peekable();
-        let mut arg_index = 0usize;
-        while let Some(ch) = chars.next() {
-            if ch != '%' {
-                output.push(ch);
-                continue;
-            }
-            if chars.peek() == Some(&'%') {
-                chars.next();
-                output.push('%');
-                continue;
-            }
-            let Some(spec) = Self::parse_format_spec(&mut chars, args, &mut arg_index) else {
-                break;
-            };
-            let value = args.get(arg_index).copied().unwrap_or(0);
-            arg_index += 1;
-            let text = match spec.conversion {
-                '@' => {
-                    let text = if value == 0 {
-                        "(null)".to_string()
-                    } else if let Ok(Some(text)) = self.read_string_object(mem, value) {
-                        text
-                    } else if let Some(number) = self.numbers.get(&value) {
-                        number.to_string()
-                    } else {
-                        "<id>".to_string()
-                    };
-                    Self::pad_spec(text, &spec, false)
-                }
-                'd' | 'i' | 'u' | 'x' | 'X' | 'o' => Self::format_integer(value, &spec),
-                'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
-                    Self::format_float(f64::from_bits(value), &spec)
-                }
-                'c' => {
-                    let ch = char::from_u32(value as u32).unwrap_or('\u{fffd}');
-                    Self::pad_spec(ch.to_string(), &spec, false)
-                }
-                's' => {
-                    let mut text = if value != 0 {
-                        read_cstr(mem, value).unwrap_or_default()
-                    } else {
-                        "(null)".to_string()
-                    };
-                    if let Some(precision) = spec.precision {
-                        text = text.chars().take(precision).collect();
-                    }
-                    Self::pad_spec(text, &spec, false)
-                }
-                'p' => Self::pad_spec(format!("0x{value:x}"), &spec, false),
-                _ => String::new(),
-            };
-            output.push_str(&text);
-        }
-        output
     }
 
     fn handle_path(&self, path: &str, write: bool) -> Option<std::path::PathBuf> {
@@ -6208,6 +4266,107 @@ impl Objc64Runtime {
                 let text = self.text_field_text(receiver);
                 self.alloc_string(mem, &text)
             }
+            NativeMethod::AlertViewInit => {
+                let title = args.first().copied().unwrap_or(0);
+                let message = args.get(1).copied().unwrap_or(0);
+                let delegate = args.get(2).copied().unwrap_or(0);
+                let cancel_title = args.get(3).copied().unwrap_or(0);
+                let first_other = args.get(4).copied().unwrap_or(0);
+                let mut button_titles = Vec::new();
+                let cancel_button_index = if cancel_title != 0 {
+                    button_titles.push(cancel_title);
+                    0
+                } else {
+                    -1
+                };
+                if first_other != 0 {
+                    button_titles.push(first_other);
+                }
+                self.alert_views.insert(
+                    receiver,
+                    AlertView64 {
+                        title,
+                        message,
+                        delegate,
+                        button_titles,
+                        cancel_button_index,
+                        visible: false,
+                    },
+                );
+                Ok(receiver)
+            }
+            NativeMethod::AlertViewGetDelegate => Ok(self.alert_view_delegate(receiver)),
+            NativeMethod::AlertViewSetDelegate => {
+                let delegate = args.first().copied().unwrap_or(0);
+                self.alert_views.entry(receiver).or_default().delegate = delegate;
+                Ok(0)
+            }
+            NativeMethod::AlertViewGetTitle => {
+                Ok(self.alert_views.get(&receiver).map_or(0, |a| a.title))
+            }
+            NativeMethod::AlertViewSetTitle => {
+                let title = args.first().copied().unwrap_or(0);
+                self.alert_views.entry(receiver).or_default().title = title;
+                Ok(0)
+            }
+            NativeMethod::AlertViewGetMessage => {
+                Ok(self.alert_views.get(&receiver).map_or(0, |a| a.message))
+            }
+            NativeMethod::AlertViewSetMessage => {
+                let message = args.first().copied().unwrap_or(0);
+                self.alert_views.entry(receiver).or_default().message = message;
+                Ok(0)
+            }
+            NativeMethod::AlertViewAddButton => {
+                let title = args.first().copied().unwrap_or(0);
+                let alert = self.alert_views.entry(receiver).or_default();
+                let index = alert.button_titles.len() as u64;
+                alert.button_titles.push(title);
+                Ok(index)
+            }
+            NativeMethod::AlertViewButtonTitleAtIndex => {
+                let idx = args.first().copied().unwrap_or(0) as usize;
+                Ok(self
+                    .alert_views
+                    .get(&receiver)
+                    .and_then(|a| a.button_titles.get(idx).copied())
+                    .unwrap_or(0))
+            }
+            NativeMethod::AlertViewNumberOfButtons => Ok(self
+                .alert_views
+                .get(&receiver)
+                .map_or(0, |a| a.button_titles.len() as u64)),
+            NativeMethod::AlertViewGetCancelButtonIndex => Ok(self
+                .alert_views
+                .get(&receiver)
+                .map_or(-1i64 as u64, |a| a.cancel_button_index as u64)),
+            NativeMethod::AlertViewSetCancelButtonIndex => {
+                let idx = args.first().copied().unwrap_or(0) as i64;
+                self.alert_views
+                    .entry(receiver)
+                    .or_default()
+                    .cancel_button_index = idx;
+                Ok(0)
+            }
+            NativeMethod::AlertViewFirstOtherButtonIndex => {
+                let first_other = self.alert_views.get(&receiver).map_or(-1i64, |a| {
+                    if a.button_titles.is_empty() {
+                        -1
+                    } else if a.cancel_button_index == 0 {
+                        if a.button_titles.len() > 1 {
+                            1
+                        } else {
+                            -1
+                        }
+                    } else {
+                        0
+                    }
+                });
+                Ok(first_other as u64)
+            }
+            NativeMethod::AlertViewIsVisible => {
+                Ok(self.alert_views.get(&receiver).is_some_and(|a| a.visible) as u64)
+            }
             NativeMethod::TextFieldSetText => {
                 let text = self
                     .read_string_object(mem, args.first().copied().unwrap_or(0))?
@@ -6264,6 +4423,14 @@ impl Objc64Runtime {
                 Ok(0)
             }
             NativeMethod::TextFieldBoolGetter => Ok(1),
+            NativeMethod::TextFieldGetSecure => {
+                Ok(self.text_fields.get(&receiver).is_some_and(|f| f.secure) as u64)
+            }
+            NativeMethod::TextFieldSetSecure => {
+                let secure = args.first().copied().unwrap_or(0) != 0;
+                self.ensure_text_field(receiver).secure = secure;
+                Ok(0)
+            }
             NativeMethod::TextFieldNoopSetter => Ok(0),
             NativeMethod::Alloc | NativeMethod::New => self.alloc_for_class(mem, receiver),
             NativeMethod::Init => {
@@ -6385,16 +4552,28 @@ impl Objc64Runtime {
                 self.layers.insert(receiver, layer);
                 Ok(layer)
             }
-            NativeMethod::EaglInitWithApi => {
-                self.eagl_api = args.first().copied().unwrap_or(0);
-                Ok(receiver)
+            NativeMethod::EaglInitWithApi | NativeMethod::EaglInitWithGroup => {
+                // The unshared initializer has no second argument. The other
+                // argument registers can still contain values from a prior call.
+                let group = if matches!(method, NativeMethod::EaglInitWithGroup) {
+                    args.get(1).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                self.init_eagl_context(mem, receiver, args.first().copied().unwrap_or(0), group)
             }
+            NativeMethod::EaglGetApi => Ok(self
+                .eagl_contexts
+                .get(&receiver)
+                .map_or(0, |c| c.api as u64)),
+            NativeMethod::EaglSharegroup => Ok(self
+                .eagl_contexts
+                .get(&receiver)
+                .map_or(0, |c| c.sharegroup)),
             NativeMethod::EaglSetCurrent => {
-                let context = args.first().copied().unwrap_or(0);
-                self.eagl_current = (context != 0).then_some(context);
-                Ok(1)
+                Ok(self.set_current_eagl_context(mem, args.first().copied().unwrap_or(0)))
             }
-            NativeMethod::EaglCurrent => Ok(self.eagl_current.unwrap_or(0)),
+            NativeMethod::EaglCurrent => Ok(self.current_eagl_context()),
             NativeMethod::EaglRenderbufferStorage => {
                 // Keep the size configured from the app's supported interface
                 // orientation instead of resetting every app to portrait.
@@ -6514,6 +4693,55 @@ impl Objc64Runtime {
                 let text = read_cstr(mem, args.first().copied().unwrap_or(0))?;
                 self.alloc_string(mem, &text)
             }
+            NativeMethod::StringInitUtf8 => {
+                let text = read_cstr(mem, args.first().copied().unwrap_or(0))?;
+                self.write_string_object(mem, receiver, &text)?;
+                Ok(receiver)
+            }
+            NativeMethod::StringWithContentsUrl | NativeMethod::StringInitContentsUrl => {
+                let url_obj = args.first().copied().unwrap_or(0);
+                let url_text = self
+                    .url_string(url_obj)
+                    .or_else(|| self.read_string_object(mem, url_obj).ok().flatten())
+                    .unwrap_or_default();
+                let raw_path = url_text.strip_prefix("file://").unwrap_or(&url_text);
+                let raw_path = raw_path.strip_prefix("localhost").unwrap_or(raw_path);
+                let mut bytes = Vec::new();
+                let raw = raw_path.as_bytes();
+                let mut i = 0;
+                while i < raw.len() {
+                    if raw[i] == b'%' && i + 2 < raw.len() {
+                        if let Ok(v) = u8::from_str_radix(
+                            std::str::from_utf8(&raw[i + 1..i + 3]).unwrap_or(""),
+                            16,
+                        ) {
+                            bytes.push(v);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    bytes.push(raw[i]);
+                    i += 1;
+                }
+                let path = String::from_utf8_lossy(&bytes).into_owned();
+                match std::fs::read(&path) {
+                    Ok(data) => {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        log!("[nsstring] URL contents {path} -> {} bytes", data.len());
+                        if method == NativeMethod::StringInitContentsUrl {
+                            self.write_string_object(mem, receiver, &text)?;
+                            Ok(receiver)
+                        } else {
+                            self.alloc_string(mem, &text)
+                        }
+                    }
+                    Err(e) => {
+                        log!("[nsstring] URL contents {path} failed: {e}");
+                        Ok(0)
+                    }
+                }
+            }
+            NativeMethod::RunLoopCurrent => self.singleton(mem, "NSRunLoop"),
             NativeMethod::StringPathExtension => {
                 let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
                 let extension = std::path::Path::new(&text)
@@ -6567,20 +4795,11 @@ impl Objc64Runtime {
                 );
                 self.alloc_string(mem, &text)
             }
-            NativeMethod::StringFormat => {
-                let format = self
-                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
-                    .unwrap_or_default();
-                let text = self.format_string(mem, &format, args.get(1..).unwrap_or(&[]));
-                self.alloc_string(mem, &text)
-            }
-            NativeMethod::StringInitFormat => {
-                let format = self
-                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
-                    .unwrap_or_default();
-                let text = self.format_string(mem, &format, args.get(1..).unwrap_or(&[]));
-                self.write_string_object(mem, receiver, &text)?;
-                Ok(receiver)
+            NativeMethod::StringFormat
+            | NativeMethod::StringInitFormat
+            | NativeMethod::StringAppendFormat
+            | NativeMethod::StringAppendFormatTo => {
+                self.call_string_format(mem, method, receiver, args, None)
             }
             NativeMethod::StringInitBytes => {
                 let bytes_ptr = args.first().copied().unwrap_or(0);
@@ -6625,7 +4844,7 @@ impl Objc64Runtime {
             }
             NativeMethod::StringLength => Ok(self
                 .read_string_object(mem, receiver)?
-                .map_or(0, |s| s.len() as u64)),
+                .map_or(0, |s| s.encode_utf16().count() as u64)),
             NativeMethod::StringFloatValue => {
                 let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
                 let value = text.trim().parse::<f32>().unwrap_or(0.0);
@@ -6671,25 +4890,11 @@ impl Objc64Runtime {
                     .unwrap_or_default();
                 self.alloc_string(mem, &(left + &right))
             }
-            NativeMethod::StringAppendFormat => {
+            NativeMethod::StringAppendTo => {
                 let left = self.read_string_object(mem, receiver)?.unwrap_or_default();
-                let format = self
+                let right = self
                     .read_string_object(mem, args.first().copied().unwrap_or(0))?
                     .unwrap_or_default();
-                let right = self.format_string(mem, &format, args.get(1..).unwrap_or(&[]));
-                self.alloc_string(mem, &(left + &right))
-            }
-            NativeMethod::StringAppendTo | NativeMethod::StringAppendFormatTo => {
-                let left = self.read_string_object(mem, receiver)?.unwrap_or_default();
-                let right = if matches!(method, NativeMethod::StringAppendTo) {
-                    self.read_string_object(mem, args.first().copied().unwrap_or(0))?
-                        .unwrap_or_default()
-                } else {
-                    let format = self
-                        .read_string_object(mem, args.first().copied().unwrap_or(0))?
-                        .unwrap_or_default();
-                    self.format_string(mem, &format, args.get(1..).unwrap_or(&[]))
-                };
                 self.write_string_object(mem, receiver, &(left + &right))?;
                 Ok(receiver)
             }
@@ -6700,17 +4905,42 @@ impl Objc64Runtime {
                 self.write_string_object(mem, receiver, &text)?;
                 Ok(receiver)
             }
+            NativeMethod::StringMutableCopy => {
+                let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
+                let class = self
+                    .class_address("NSMutableString")
+                    .or_else(|| self.class_address("NSString"))
+                    .ok_or("NSString is not registered")?;
+                let object = self.alloc_for_class(mem, class)?;
+                self.write_string_object(mem, object, &text)?;
+                Ok(object)
+            }
+            NativeMethod::StringReplaceCharactersInRange => {
+                let current = self.read_string_object(mem, receiver)?.unwrap_or_default();
+                let loc = args.first().copied().unwrap_or(0) as usize;
+                let len = args.get(1).copied().unwrap_or(0) as usize;
+                let replacement = self
+                    .read_string_object(mem, args.get(2).copied().unwrap_or(0))?
+                    .unwrap_or_default();
+                let result = utf16_splice(&current, loc, len, &replacement);
+                self.write_string_object(mem, receiver, &result)?;
+                Ok(0)
+            }
+            NativeMethod::StringDeleteCharactersInRange => {
+                let current = self.read_string_object(mem, receiver)?.unwrap_or_default();
+                let loc = args.first().copied().unwrap_or(0) as usize;
+                let len = args.get(1).copied().unwrap_or(0) as usize;
+                let result = utf16_splice(&current, loc, len, "");
+                self.write_string_object(mem, receiver, &result)?;
+                Ok(0)
+            }
             NativeMethod::StringInsertAt => {
                 let left = self.read_string_object(mem, receiver)?.unwrap_or_default();
                 let insert = self
                     .read_string_object(mem, args.first().copied().unwrap_or(0))?
                     .unwrap_or_default();
                 let index = args.get(1).copied().unwrap_or(0) as usize;
-                let chars: Vec<char> = left.chars().collect();
-                let at = index.min(chars.len());
-                let mut result: String = chars[..at].iter().collect();
-                result.push_str(&insert);
-                result.extend(chars[at..].iter());
+                let result = utf16_splice(&left, index, 0, &insert);
                 self.write_string_object(mem, receiver, &result)?;
                 Ok(receiver)
             }
@@ -7083,8 +5313,12 @@ impl Objc64Runtime {
                 Ok(object)
             }
             NativeMethod::ThreadIsMainThread => {
-                // The prototype runs guest code on one host thread.
-                Ok(1)
+                // True only on the thread that created this ObjC runtime.
+                Ok(if std::thread::current().id() == self.main_thread_id {
+                    1
+                } else {
+                    0
+                })
             }
             NativeMethod::DeviceSetBatteryMonitoring => {
                 self.battery_monitoring = args.first().copied().unwrap_or(0) != 0;
@@ -7639,7 +5873,14 @@ impl Objc64Runtime {
                 Ok(object)
             }
             NativeMethod::DateIntervalSinceReferenceDate => {
-                let value = self.dates.get(&receiver).copied().unwrap_or(0.0);
+                let value = if class_method {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_secs_f64() - 978_307_200.0)
+                        .unwrap_or(0.0)
+                } else {
+                    self.dates.get(&receiver).copied().unwrap_or(0.0)
+                };
                 Ok(value.to_bits())
             }
             NativeMethod::DateCopy => Ok(receiver),
@@ -8019,7 +6260,7 @@ impl Objc64Runtime {
             NativeMethod::StringSubstringToIndex => {
                 let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
                 let index = args.first().copied().unwrap_or(0) as usize;
-                let result: String = text.chars().take(index).collect();
+                let result = utf16_slice(&text, 0, index);
                 self.alloc_string(mem, &result)
             }
             NativeMethod::StringCharacterAtIndex => {
@@ -8031,9 +6272,35 @@ impl Objc64Runtime {
             NativeMethod::StringSubstringFromIndex => {
                 let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
                 let index = args.first().copied().unwrap_or(0) as usize;
-                let result: String = text.chars().skip(index).collect();
+                let result = utf16_slice(&text, index, usize::MAX);
                 self.alloc_string(mem, &result)
             }
+            NativeMethod::StringSubstringWithRange => {
+                let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
+                let loc = args.first().copied().unwrap_or(0) as usize;
+                let len = args.get(1).copied().unwrap_or(0) as usize;
+                let result = utf16_slice(&text, loc, len);
+                self.alloc_string(mem, &result)
+            }
+            NativeMethod::StringWithCharactersLength => {
+                let ptr = args.first().copied().unwrap_or(0);
+                let len = (args.get(1).copied().unwrap_or(0) as usize).min(65536);
+                let text = if ptr != 0 && len > 0 {
+                    let bytes = mem.read_bytes(ptr, len * 2).unwrap_or_default();
+                    let units: Vec<u16> = bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::new()
+                };
+                self.alloc_string(mem, &text)
+            }
+            // Return YES so localized/Chinese-patched builds based on Western
+            // binaries (e.g. MHP2G's `checkEm:` ASCII filter) still accept CJK
+            // input when their own UTF-16 storage and CoreText renderer support it.
+            NativeMethod::StringCanBeConverted => Ok(1),
             NativeMethod::StringIntValue => {
                 let text = self.read_string_object(mem, receiver)?.unwrap_or_default();
                 let text = text.trim_start();
@@ -8191,6 +6458,21 @@ impl Objc64Runtime {
                 };
                 self.alloc_string(mem, &result)
             }
+            NativeMethod::UrlCheckResourceIsReachable => {
+                let text = self.urls.get(&receiver).cloned().unwrap_or_default();
+                let path = text.strip_prefix("file://localhost").unwrap_or(&text);
+                let path = path.strip_prefix("file://").unwrap_or(path);
+                let path = path.split('?').next().unwrap_or(path);
+                let path = path.replace("%20", " ");
+                let reachable = path.starts_with('/') && std::path::Path::new(&path).exists();
+                if !reachable {
+                    let error_out = args.first().copied().unwrap_or(0);
+                    if error_out != 0 {
+                        let _ = mem.write_u64(error_out, 0);
+                    }
+                }
+                Ok(if reachable { 1 } else { 0 })
+            }
             NativeMethod::UrlHost => {
                 let text = self.urls.get(&receiver).cloned().unwrap_or_default();
                 let host = text
@@ -8200,6 +6482,14 @@ impl Objc64Runtime {
                     .to_string();
                 self.alloc_string(mem, &host)
             }
+            NativeMethod::ViewSetHidden => {
+                let hidden = args.first().copied().unwrap_or(0) & 1 != 0;
+                self.view_hidden.insert(receiver, hidden);
+                Ok(0)
+            }
+            NativeMethod::ViewIsHidden => Ok(u64::from(
+                self.view_hidden.get(&receiver).copied().unwrap_or(false),
+            )),
             NativeMethod::View => {
                 if let Some(view) = self.views.get(&receiver) {
                     return Ok(*view);
@@ -8391,25 +6681,26 @@ impl Objc64Runtime {
                     Some(XmlObject::Document(doc)) => *doc,
                     _ => return Ok(0),
                 };
-                let Some(document) = self.xml_documents.get(&doc_id).cloned() else {
+                let Some(document) = self.xml_documents.get(&doc_id) else {
                     return Ok(0);
                 };
-                self.xml_trace(format!(
-                    "rootElement -> <{}> ({} nodes)",
-                    document
-                        .node(document.root)
-                        .map(|node| node.name.as_str())
-                        .unwrap_or("?"),
-                    document.nodes.len()
-                ));
+                self.xml_trace(|| {
+                    format!(
+                        "rootElement -> <{}> ({} nodes)",
+                        document
+                            .node(document.root)
+                            .map(|node| node.name.as_str())
+                            .unwrap_or("?"),
+                        document.nodes.len()
+                    )
+                });
                 self.alloc_xml_node(mem, doc_id, document.root, "CXMLElement")
             }
             NativeMethod::XmlAttributes => {
-                let Some(XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver).cloned()
-                else {
+                let Some(&XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver) else {
                     return Ok(0);
                 };
-                let Some(document) = self.xml_documents.get(&doc).cloned() else {
+                let Some(document) = self.xml_documents.get(&doc) else {
                     return Ok(0);
                 };
                 let Some(node) = document.node(index) else {
@@ -8427,8 +6718,7 @@ impl Objc64Runtime {
                 self.alloc_array_from(mem, objects)
             }
             NativeMethod::XmlChildCount => {
-                let Some(XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver).cloned()
-                else {
+                let Some(&XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver) else {
                     return Ok(0);
                 };
                 let count = self
@@ -8436,122 +6726,105 @@ impl Objc64Runtime {
                     .get(&doc)
                     .and_then(|document| document.node(index))
                     .map_or(0, |node| node.children.len() as u64);
-                self.xml_trace(format!(
-                    "childCount on <{}> -> {count}",
-                    self.xml_documents
-                        .get(&doc)
-                        .and_then(|document| document.node(index))
-                        .map(|node| node.name.as_str())
-                        .unwrap_or("?")
-                ));
+                self.xml_trace(|| {
+                    format!(
+                        "childCount on <{}> -> {count}",
+                        self.xml_documents
+                            .get(&doc)
+                            .and_then(|document| document.node(index))
+                            .map(|node| node.name.as_str())
+                            .unwrap_or("?")
+                    )
+                });
                 Ok(count)
             }
             NativeMethod::XmlChildAt => {
-                let Some(XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver).cloned()
-                else {
+                let Some(&XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver) else {
                     return Ok(0);
                 };
                 let child_index = args.first().copied().unwrap_or(0) as usize;
-                let Some(document) = self.xml_documents.get(&doc).cloned() else {
+                let Some(document) = self.xml_documents.get(&doc) else {
                     return Ok(0);
                 };
                 let Some(child) = document
                     .node(index)
                     .and_then(|node| node.children.get(child_index).copied())
                 else {
-                    self.xml_trace(format!(
-                        "childAtIndex:{child_index} on <{}> -> OUT OF RANGE",
+                    self.xml_trace(|| {
+                        format!(
+                            "childAtIndex:{child_index} on <{}> -> OUT OF RANGE",
+                            document
+                                .node(index)
+                                .map(|node| node.name.as_str())
+                                .unwrap_or("?")
+                        )
+                    });
+                    return Ok(0);
+                };
+                self.xml_trace(|| {
+                    format!(
+                        "childAtIndex:{child_index} on <{}> -> <{}>",
                         document
                             .node(index)
                             .map(|node| node.name.as_str())
+                            .unwrap_or("?"),
+                        document
+                            .node(child)
+                            .map(|node| node.name.as_str())
                             .unwrap_or("?")
-                    ));
-                    return Ok(0);
-                };
-                self.xml_trace(format!(
-                    "childAtIndex:{child_index} on <{}> -> <{}>",
-                    document
-                        .node(index)
-                        .map(|node| node.name.as_str())
-                        .unwrap_or("?"),
-                    document
-                        .node(child)
-                        .map(|node| node.name.as_str())
-                        .unwrap_or("?")
-                ));
+                    )
+                });
                 self.alloc_xml_node(mem, doc, child, "CXMLElement")
             }
-            NativeMethod::XmlChildren => {
-                let Some(XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver).cloned()
-                else {
+            NativeMethod::XmlChildren | NativeMethod::XmlElementsForName => {
+                let Some(&XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver) else {
                     return Ok(0);
                 };
-                let Some(document) = self.xml_documents.get(&doc).cloned() else {
+                let wanted = if method == NativeMethod::XmlElementsForName {
+                    Some(
+                        self.read_string_object(mem, args.first().copied().unwrap_or(0))?
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    None
+                };
+                let Some(document) = self.xml_documents.get(&doc) else {
                     return Ok(0);
                 };
-                let children = document
-                    .node(index)
-                    .map(|node| node.children.clone())
-                    .unwrap_or_default();
-                self.xml_trace(format!(
-                    "children on <{}> -> {}",
-                    document
-                        .node(index)
-                        .map(|node| node.name.as_str())
-                        .unwrap_or("?"),
-                    children.len()
-                ));
+                let node = document.node(index);
+                let mut children = node.map(|n| n.children.clone()).unwrap_or_default();
+                if let Some(ref name) = wanted {
+                    children.retain(|&i| document.node(i).is_some_and(|n| n.name == *name));
+                }
+                self.xml_trace(|| {
+                    let name = node.map(|n| n.name.as_str()).unwrap_or("?");
+                    match wanted {
+                        Some(filter) => format!(
+                            "elementsForName: on <{name}> wanted={filter:?} matches={}",
+                            children.len()
+                        ),
+                        None => format!("children on <{name}> -> {}", children.len()),
+                    }
+                });
                 let mut objects = Vec::with_capacity(children.len());
                 for child in children {
                     objects.push(self.alloc_xml_node(mem, doc, child, "CXMLElement")?);
                 }
                 self.alloc_array_from(mem, objects)
             }
-            NativeMethod::XmlElementsForName => {
-                let Some(XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver).cloned()
-                else {
-                    return Ok(0);
-                };
-                let wanted = self
-                    .read_string_object(mem, args.first().copied().unwrap_or(0))?
-                    .unwrap_or_default();
-                let Some(document) = self.xml_documents.get(&doc).cloned() else {
-                    return Ok(0);
-                };
-                let children = document
-                    .node(index)
-                    .map(|node| node.children.clone())
-                    .unwrap_or_default();
-                let mut objects = Vec::new();
-                for child in children {
-                    if document.node(child).is_some_and(|node| node.name == wanted) {
-                        objects.push(self.alloc_xml_node(mem, doc, child, "CXMLElement")?);
-                    }
-                }
-                self.xml_trace(format!(
-                    "elementsForName: on <{}> wanted={wanted:?} matches={}",
-                    document
-                        .node(index)
-                        .map(|node| node.name.as_str())
-                        .unwrap_or("?"),
-                    objects.len()
-                ));
-                self.alloc_array_from(mem, objects)
-            }
             NativeMethod::XmlAttributeForName => {
-                let Some(XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver).cloned()
-                else {
+                let Some(&XmlObject::Node { doc, index }) = self.xml_objects.get(&receiver) else {
                     return Ok(0);
                 };
                 let wanted = self
                     .read_string_object(mem, args.first().copied().unwrap_or(0))?
                     .unwrap_or_default();
-                let Some(document) = self.xml_documents.get(&doc).cloned() else {
+                let Some(document) = self.xml_documents.get(&doc) else {
                     return Ok(0);
                 };
                 let node_name = document
                     .node(index)
-                    .map(|node| node.name.clone())
+                    .map(|node| node.name.as_str())
                     .unwrap_or_default();
                 let Some(value) = document.node(index).and_then(|node| {
                     node.attributes
@@ -8559,7 +6832,7 @@ impl Objc64Runtime {
                         .find(|(name, _)| *name == wanted)
                         .map(|(_, value)| value.clone())
                 }) else {
-                    self.xml_trace(format!(
+                    self.xml_trace(|| format!(
                         "attributeForName: on <{node_name}> wanted={wanted:?} NOT FOUND (attributes: {:?})",
                         document
                             .node(index)
@@ -8572,9 +6845,9 @@ impl Objc64Runtime {
                     ));
                     return Ok(0);
                 };
-                self.xml_trace(format!(
-                    "attributeForName: on <{node_name}> wanted={wanted:?} -> {value:?}"
-                ));
+                self.xml_trace(|| {
+                    format!("attributeForName: on <{node_name}> wanted={wanted:?} -> {value:?}")
+                });
                 self.alloc_xml_object(
                     mem,
                     "CXMLNode",
@@ -8613,11 +6886,11 @@ impl Objc64Runtime {
                         .map(|node| node.text.clone())
                         .unwrap_or_default(),
                     _ => {
-                        self.xml_trace("stringValue on a non-node -> nil".into());
+                        self.xml_trace(|| "stringValue on a non-node -> nil".into());
                         return Ok(0);
                     }
                 };
-                self.xml_trace(format!("stringValue -> {text:?}"));
+                self.xml_trace(|| format!("stringValue -> {text:?}"));
                 self.alloc_string(mem, &text)
             }
             NativeMethod::FontName => {
@@ -8743,9 +7016,9 @@ impl Objc64Runtime {
 
     /// Diagnostic only: trace TouchXML queries when
     /// `POMEHLE_ARM64_XML_TRACE` is set. Nothing in the emulator reads it.
-    fn xml_trace(&self, text: String) {
+    fn xml_trace(&self, text: impl FnOnce() -> String) {
         if std::env::var_os("POMEHLE_ARM64_XML_TRACE").is_some() {
-            log!("[xml] {text}");
+            log!("[xml] {}", text());
         }
     }
 
@@ -8995,10 +7268,6 @@ impl Objc64Runtime {
     pub fn set_status_bar_orientation(&mut self, orientation: i64) {
         self.status_bar_orientation = orientation;
     }
-
-    pub fn eagl_api(&self) -> u64 {
-        self.eagl_api
-    }
 }
 
 fn parse_method_list(mem: &Mem64, address: u64) -> Result<Vec<Method64>, String> {
@@ -9091,6 +7360,10 @@ pub fn read_cstr(mem: &Mem64, address: u64) -> Result<String, String> {
     Err("ObjC string is not NUL-terminated within 4096 bytes".into())
 }
 
+#[cfg(test)]
+mod dispatch_bench;
+#[cfg(test)]
+mod xml_bench;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9186,34 +7459,35 @@ mod tests {
     #[test]
     fn arm64_format_string_honours_width_flags_and_precision() {
         let mut mem = Mem64::new();
-        let runtime = Objc64Runtime::new(&mut mem).unwrap();
+        let mut runtime = Objc64Runtime::new(&mut mem).unwrap();
+        runtime.register_hle_class("NSObject", None).unwrap();
+        runtime
+            .register_hle_class("NSString", Some("NSObject"))
+            .unwrap();
+        let mut render = |fmt: &str, words: &[u64]| {
+            let mut args = vec![runtime.alloc_string(&mut mem, fmt).unwrap()];
+            args.extend_from_slice(words);
+            let result = runtime
+                .call_native(NativeMethod::StringFormat, &mut mem, 0, 0, true, &args)
+                .unwrap();
+            runtime.read_string_object(&mem, result).unwrap().unwrap()
+        };
         assert_eq!(
-            runtime.format_string(&mem, "OfficialMapName%02d", &[1]),
-            "OfficialMapName01"
+            render("%*.*d|%d", &[(-8i32) as u64, 4, (-7i32) as u64, 19]),
+            "-0007   |19"
         );
-        assert_eq!(runtime.format_string(&mem, "[%5d]", &[42]), "[   42]");
-        assert_eq!(runtime.format_string(&mem, "[%-5d]", &[42]), "[42   ]");
-        assert_eq!(
-            runtime.format_string(&mem, "%05.2f", &[(1.5f64).to_bits()]),
-            "01.50"
-        );
-        assert_eq!(
-            runtime.format_string(&mem, "%.2f", &[(1.5f64).to_bits()]),
-            "1.50"
-        );
+        assert_eq!(render("OfficialMapName%02d", &[1]), "OfficialMapName01");
+        assert_eq!(render("[%5d]", &[42]), "[   42]");
+        assert_eq!(render("[%-5d]", &[42]), "[42   ]");
+        assert_eq!(render("%05.2f", &[(1.5f64).to_bits()]), "01.50");
+        assert_eq!(render("%.2f", &[(1.5f64).to_bits()]), "1.50");
         // `%d` reads a 32-bit int, `%ld` the full 64-bit register.
-        assert_eq!(runtime.format_string(&mem, "%d", &[0xffff_ffff]), "-1");
-        assert_eq!(
-            runtime.format_string(&mem, "%ld", &[0xffff_ffff_ffff_ffff]),
-            "-1"
-        );
-        assert_eq!(
-            runtime.format_string(&mem, "%u", &[0xffff_ffff]),
-            "4294967295"
-        );
-        assert_eq!(runtime.format_string(&mem, "%x", &[255]), "ff");
-        assert_eq!(runtime.format_string(&mem, "100%%", &[]), "100%");
-        assert_eq!(runtime.format_string(&mem, "%@", &[0]), "(null)");
+        assert_eq!(render("%d", &[0xffff_ffff]), "-1");
+        assert_eq!(render("%ld", &[0xffff_ffff_ffff_ffff]), "-1");
+        assert_eq!(render("%u", &[0xffff_ffff]), "4294967295");
+        assert_eq!(render("%x", &[255]), "ff");
+        assert_eq!(render("100%%", &[]), "100%");
+        assert_eq!(render("%@", &[0]), "(null)");
     }
 
     fn write_u32(mem: &mut Mem64, address: u64, value: u32) {
@@ -9287,11 +7561,28 @@ mod tests {
         assert_eq!(name, "TestClass");
         let class = runtime.classes.get("TestClass").unwrap();
         assert_eq!(class.instance_size, 16);
-        assert_eq!(class.instance_methods.len(), 1);
-        assert_eq!(class.instance_methods[0].name, "doThing");
-        assert_eq!(class.instance_methods[0].imp, 0x1_0000_3000);
-        assert_eq!(class.class_methods.len(), 1);
-        assert_eq!(class.class_methods[0].imp, 0x1_0000_3100);
+        assert_eq!(class.instance_methods.entries.len(), 1);
+        assert_eq!(class.instance_methods.entries[0].name, "doThing");
+        assert_eq!(class.instance_methods.entries[0].imp, 0x1_0000_3000);
+        assert_eq!(class.class_methods.entries.len(), 1);
+        assert_eq!(class.class_methods.entries[0].imp, 0x1_0000_3100);
+        assert!(runtime.is_metaclass(META_ADDR));
+        let method = runtime
+            .class_get_class_method(&mut mem, CLASS_ADDR, SEL_ADDR)
+            .unwrap();
+        assert_ne!(method, 0);
+        assert_eq!(
+            runtime.method_set_implementation(&mut mem, method, 42),
+            0x1_0000_3100
+        );
+        assert_eq!(
+            runtime.class_get_method_implementation(META_ADDR, SEL_ADDR, &mem),
+            42
+        );
+        assert_eq!(
+            runtime.class_get_method_implementation(CLASS_ADDR, SEL_ADDR, &mem),
+            0x1_0000_3000
+        );
     }
 
     #[test]
@@ -9357,6 +7648,66 @@ mod tests {
         assert_eq!(read_offset(&mem, BASE + 0x800 + 0x600), 120);
         assert_eq!(runtime.classes.get("GuestBase").unwrap().instance_size, 72);
         assert_eq!(runtime.classes.get("GuestSub").unwrap().instance_size, 280);
+    }
+
+    #[test]
+    fn own_guest_imps_in_chain_orders_root_first_without_inherited_duplicates() {
+        let class_with_method =
+            |name: &str, addr: u64, sup: Option<u64>, entries: &[(&str, u64)]| {
+                let mut list = MethodList {
+                    entries: Vec::new(),
+                    first: std::sync::OnceLock::new(),
+                };
+                for (sel, imp) in entries {
+                    list.push(Method64 {
+                        name: (*sel).to_string(),
+                        types: String::new(),
+                        imp: *imp,
+                    });
+                }
+                (
+                    addr,
+                    Class64 {
+                        name: name.to_string(),
+                        address: addr,
+                        metaclass: addr + 0x100,
+                        superclass: sup,
+                        instance_methods: list,
+                        class_methods: MethodList {
+                            entries: Vec::new(),
+                            first: std::sync::OnceLock::new(),
+                        },
+                        instance_size: 32,
+                        instance_start: 16,
+                        ivar_offsets: Vec::new(),
+                        is_stub: false,
+                    },
+                )
+            };
+        let mut mem = Mem64::new();
+        let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+        for (addr, cls) in [
+            class_with_method(
+                "Root",
+                0x1000,
+                None,
+                &[(".cxx_construct", 0xaa), ("other", 0x11)],
+            ),
+            class_with_method("Mid", 0x2000, Some(0x1000), &[]),
+            class_with_method("Leaf", 0x3000, Some(0x2000), &[(".cxx_construct", 0xbb)]),
+        ] {
+            rt.class_by_address.insert(addr, cls.name.clone());
+            rt.classes.insert(cls.name.clone(), cls);
+        }
+        assert_eq!(
+            rt.own_guest_imps_in_chain(0x3000, ".cxx_construct"),
+            vec![0xaa, 0xbb]
+        );
+        assert_eq!(rt.own_guest_imps_in_chain(0x3000, "other"), vec![0x11]);
+        assert_eq!(
+            rt.own_guest_imps_in_chain(0x3000, "missing"),
+            Vec::<u64>::new()
+        );
     }
 
     #[test]
@@ -9441,6 +7792,214 @@ mod tests {
             Dispatch64::Native { class, .. } => assert_eq!(class, "Base"),
             other => panic!("expected Base native method, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn indexed_methods_observe_insertion_replacement_and_exchange() {
+        let mut mem = Mem64::new();
+        let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+        let base = rt.register_hle_class("Guest", None).unwrap();
+        let child = rt.register_hle_class("Child", Some("Guest")).unwrap();
+        let obj = rt.alloc_for_class(&mut mem, child).unwrap();
+        let mut selectors = Vec::new();
+        for i in 0..33 {
+            let sel = rt.intern_selector(&mut mem, &format!("method{i}")).unwrap();
+            assert!(rt.class_add_method(&mem, base, sel, 100 + i, 0).unwrap());
+            selectors.push(sel);
+        }
+        let (a, b) = (selectors[0], selectors[32]);
+        assert!(!rt.class_add_method(&mem, base, b, 75, 0).unwrap());
+        assert!(rt.responds_to_selector(&mem, obj, "method32").unwrap());
+        assert!(!rt.responds_to_selector(&mem, child, "method32").unwrap());
+        let ma = rt.class_get_instance_method(&mut mem, base, a).unwrap();
+        let mb = rt.class_get_instance_method(&mut mem, base, b).unwrap();
+        assert_eq!(
+            rt.class_replace_method(&mut mem, base, b, 999, 0).unwrap(),
+            132
+        );
+        rt.method_exchange_implementations(&mut mem, ma, mb)
+            .unwrap();
+        for (sel, expected) in [(a, 999), (b, 100)] {
+            assert_eq!(
+                rt.class_get_method_implementation(child, sel, &mem),
+                expected
+            );
+            assert!(
+                matches!(rt.lookup_method(&mem,obj,sel).unwrap().1, Dispatch64::Guest{imp,..} if imp==expected)
+            );
+        }
+        rt.install_native("Guest", "method32", false, NativeMethod::Init);
+        assert!(
+            matches!(rt.lookup_method(&mem,obj,b).unwrap().1,Dispatch64::Native{class_address,method:NativeMethod::Init,..} if class_address==child)
+        );
+    }
+
+    #[test]
+    fn duplicate_selectors_preserve_metadata_and_skip_placeholder_imps() {
+        let mut list = MethodList::default();
+        for imp in 0..20 {
+            list.push(Method64 {
+                name: "probe".into(),
+                types: String::new(),
+                imp,
+            });
+        }
+        assert_eq!(list.get("probe").unwrap().imp, 0);
+        assert_eq!(list.guest_imp("probe"), Some(1));
+        list.entries[0].imp = 91;
+        assert_eq!(list.guest_imp("probe"), Some(91));
+    }
+
+    #[test]
+    fn date_class_reference_interval_returns_current_apple_epoch_seconds() {
+        let mut mem = Mem64::new();
+        let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+        let value = rt
+            .call_native(
+                NativeMethod::DateIntervalSinceReferenceDate,
+                &mut mem,
+                0,
+                0,
+                true,
+                &[],
+            )
+            .unwrap();
+        let seconds = f64::from_bits(value);
+        assert!(
+            seconds.is_finite() && seconds > 700_000_000.0 && seconds < 2_000_000_000.0,
+            "{seconds}"
+        );
+    }
+
+    #[test]
+    fn url_reachability_and_view_hidden_work_in_base_mode() {
+        let mut mem = Mem64::new();
+        let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+        rt.deep_foundation = false;
+        let tmp = std::env::temp_dir().join(format!("pomehle_reach_{}.txt", std::process::id()));
+        std::fs::write(&tmp, b"ok").unwrap();
+        let path = tmp.to_string_lossy().into_owned();
+        mem.map_zeroed_range(0x8000_0000, 0x1000).unwrap();
+        mem.write_u64(0x8000_0000, 0xdead).unwrap();
+        rt.urls.insert(0x900, path.clone());
+        let ok = rt
+            .call_native(
+                NativeMethod::UrlCheckResourceIsReachable,
+                &mut mem,
+                0x900,
+                0,
+                false,
+                &[0x8000_0000],
+            )
+            .unwrap();
+        assert_eq!(ok, 1);
+        rt.urls.insert(0x901, format!("{path}.missing"));
+        let missing = rt
+            .call_native(
+                NativeMethod::UrlCheckResourceIsReachable,
+                &mut mem,
+                0x901,
+                0,
+                false,
+                &[0x8000_0000],
+            )
+            .unwrap();
+        assert_eq!(missing, 0);
+        assert_eq!(mem.read_u64(0x8000_0000), Some(0));
+        std::fs::remove_file(&tmp).unwrap();
+
+        assert_eq!(
+            rt.call_native(NativeMethod::ViewIsHidden, &mut mem, 0xabc, 0, false, &[])
+                .unwrap(),
+            0
+        );
+        rt.call_native(NativeMethod::ViewSetHidden, &mut mem, 0xabc, 0, false, &[1])
+            .unwrap();
+        assert_eq!(
+            rt.call_native(NativeMethod::ViewIsHidden, &mut mem, 0xabc, 0, false, &[])
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn base_mode_provides_is_main_thread_and_kvo_noops() {
+        let mut mem = Mem64::new();
+        let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+        rt.deep_foundation = false;
+        let root = rt.register_hle_class("NSObject", None).unwrap();
+        let thread = rt.register_hle_class("NSThread", Some("NSObject")).unwrap();
+        assert!(rt
+            .responds_to_selector(&mem, thread, "isMainThread")
+            .unwrap());
+        let thread_inst = rt.alloc_for_class(&mut mem, thread).unwrap();
+        assert!(rt
+            .responds_to_selector(&mem, thread_inst, "isMainThread")
+            .unwrap());
+        let main_sel = rt.intern_selector(&mut mem, "isMainThread").unwrap();
+        let (_, dispatch) = rt.lookup_method(&mem, thread, main_sel).unwrap();
+        let Dispatch64::Native { method, .. } = dispatch else {
+            panic!("expected native isMainThread, got {dispatch:?}");
+        };
+        let result = rt
+            .call_native(method, &mut mem, thread, thread, true, &[])
+            .unwrap();
+        assert_eq!(result, 1);
+        let obj = rt.alloc_for_class(&mut mem, root).unwrap();
+        assert!(rt
+            .responds_to_selector(&mem, obj, "addObserver:forKeyPath:options:context:")
+            .unwrap());
+        assert!(rt
+            .responds_to_selector(&mem, obj, "removeObserver:forKeyPath:")
+            .unwrap());
+    }
+
+    #[test]
+    fn native_registration_distinguishes_modes_and_stubs() {
+        for deep in [false, true] {
+            let mut mem = Mem64::new();
+            let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+            rt.deep_foundation = deep;
+            let root = rt.register_hle_class("NSObject", None).unwrap();
+            let thread = rt.register_hle_class("NSThread", Some("NSObject")).unwrap();
+            assert_eq!(
+                rt.responds_to_selector(&mem, thread, "currentThread")
+                    .unwrap(),
+                deep
+            );
+            let object = rt.alloc_for_class(&mut mem, root).unwrap();
+            assert!(!rt.responds_to_selector(&mem, object, "alloc").unwrap());
+            assert!(rt.responds_to_selector(&mem, root, "alloc").unwrap());
+            let stub = rt.stub_class("UnknownClass").unwrap();
+            let instance = rt.alloc_for_class(&mut mem, stub).unwrap();
+            assert!(!rt.responds_to_selector(&mem, instance, "init").unwrap());
+            assert!(rt.class_instances_respond_to_selector("UnknownClass", "init"));
+            let init = rt.intern_selector(&mut mem, "init").unwrap();
+            assert!(matches!(
+                rt.lookup_method(&mem, instance, init).unwrap().1,
+                Dispatch64::Native {
+                    method: NativeMethod::Init,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn cached_string_rewrite_evicts_only_the_original_object() {
+        let mut mem = Mem64::new();
+        let mut rt = Objc64Runtime::new(&mut mem).unwrap();
+        rt.register_hle_class("NSString", None).unwrap();
+        let a = rt.alloc_string(&mut mem, "one").unwrap();
+        let b = rt.alloc_string(&mut mem, "two").unwrap();
+        rt.write_string_object(&mut mem, a, "two").unwrap();
+        assert_eq!(rt.alloc_string(&mut mem, "two").unwrap(), b);
+        let new = rt.alloc_string(&mut mem, "one").unwrap();
+        assert_ne!(a, new);
+        assert_eq!(
+            rt.read_string_object(&mem, new).unwrap().as_deref(),
+            Some("one")
+        );
     }
 
     #[test]
@@ -9929,9 +8488,18 @@ mod tests {
 
         let format = objc.alloc_string(&mut mem, "Hello %@ %d").unwrap();
         let name = objc.alloc_string(&mut mem, "world").unwrap();
-        let format_text = objc.read_string_object(&mem, format).unwrap().unwrap();
+        let result = objc
+            .call_native(
+                NativeMethod::StringFormat,
+                &mut mem,
+                0,
+                0,
+                true,
+                &[format, name, 7],
+            )
+            .unwrap();
         assert_eq!(
-            objc.format_string(&mem, &format_text, &[name, 7]),
+            objc.read_string_object(&mem, result).unwrap().unwrap(),
             "Hello world 7"
         );
 
@@ -10103,11 +8671,8 @@ mod tests {
             "firstObject",
         ] {
             assert!(
-                objc.native.contains_key(&(
-                    "NSMutableArray".to_string(),
-                    selector.to_string(),
-                    false
-                )),
+                objc.native_method("NSMutableArray", selector, false)
+                    .is_some(),
                 "{selector} must be installed on NSMutableArray"
             );
         }
@@ -10120,8 +8685,7 @@ mod tests {
             "initWithUnsignedInt:",
         ] {
             assert!(
-                objc.native
-                    .contains_key(&("NSNumber".to_string(), selector.to_string(), false)),
+                objc.native_method("NSNumber", selector, false).is_some(),
                 "{selector} must be installed on NSNumber"
             );
         }
@@ -10598,4 +9162,274 @@ mod tests {
         assert!(!file_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ns_string_utf16_length_substring_and_mutable_range_ops() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        let ns_string_cls = objc.stub_class("NSString").unwrap();
+        let mut_string_cls = objc.stub_class("NSMutableString").unwrap();
+
+        // CJK BMP characters: 4 UTF-16 code units (not 12 UTF-8 bytes).
+        let cjk = objc.alloc_string(&mut mem, "大大方方").unwrap();
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::StringLength,
+                &mut mem,
+                cjk,
+                ns_string_cls,
+                false,
+                &[],
+            )
+            .unwrap(),
+            4
+        );
+
+        // Mutable copy must allocate a fresh NSMutableString without aliasing
+        // the immutable string cache.
+        let copy = objc
+            .call_native(
+                NativeMethod::StringMutableCopy,
+                &mut mem,
+                cjk,
+                ns_string_cls,
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_ne!(copy, cjk);
+        let rep = objc.alloc_string(&mut mem, "小").unwrap();
+        objc.call_native(
+            NativeMethod::StringReplaceCharactersInRange,
+            &mut mem,
+            copy,
+            mut_string_cls,
+            false,
+            &[1, 2, rep],
+        )
+        .unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, copy).unwrap().as_deref(),
+            Some("大小方")
+        );
+        assert_eq!(
+            objc.read_string_object(&mem, cjk).unwrap().as_deref(),
+            Some("大大方方")
+        );
+
+        objc.call_native(
+            NativeMethod::StringDeleteCharactersInRange,
+            &mut mem,
+            copy,
+            mut_string_cls,
+            false,
+            &[2, 1],
+        )
+        .unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, copy).unwrap().as_deref(),
+            Some("大小")
+        );
+
+        // Supplementary scalar (surrogate pair = 2 UTF-16 code units):
+        // "A😀B" has UTF-16 indices 0:'A', 1..3:'😀', 3:'B'.
+        let emoji = objc.alloc_string(&mut mem, "A😀B").unwrap();
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::StringLength,
+                &mut mem,
+                emoji,
+                ns_string_cls,
+                false,
+                &[],
+            )
+            .unwrap(),
+            4
+        );
+        let to_3 = objc
+            .call_native(
+                NativeMethod::StringSubstringToIndex,
+                &mut mem,
+                emoji,
+                ns_string_cls,
+                false,
+                &[3],
+            )
+            .unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, to_3).unwrap().as_deref(),
+            Some("A😀")
+        );
+        let from_3 = objc
+            .call_native(
+                NativeMethod::StringSubstringFromIndex,
+                &mut mem,
+                emoji,
+                ns_string_cls,
+                false,
+                &[3],
+            )
+            .unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, from_3).unwrap().as_deref(),
+            Some("B")
+        );
+        let mid = objc
+            .call_native(
+                NativeMethod::StringSubstringWithRange,
+                &mut mem,
+                emoji,
+                ns_string_cls,
+                false,
+                &[1, 2],
+            )
+            .unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, mid).unwrap().as_deref(),
+            Some("😀")
+        );
+
+        // `insertString:atIndex:` uses UTF-16 offsets too.
+        let mut_emoji = objc
+            .call_native(
+                NativeMethod::StringMutableCopy,
+                &mut mem,
+                emoji,
+                ns_string_cls,
+                false,
+                &[],
+            )
+            .unwrap();
+        let ex = objc.alloc_string(&mut mem, "!").unwrap();
+        objc.call_native(
+            NativeMethod::StringInsertAt,
+            &mut mem,
+            mut_emoji,
+            mut_string_cls,
+            false,
+            &[ex, 3],
+        )
+        .unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, mut_emoji).unwrap().as_deref(),
+            Some("A😀!B")
+        );
+
+        // `+[NSString stringWithCharacters:length:]` decodes UTF-16LE buffer.
+        let units: Vec<u16> = "猎人".encode_utf16().collect();
+        let buf_ptr = 0x2000_0000;
+        mem.map_zeroed_range(buf_ptr, 0x1000).unwrap();
+        let raw: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        mem.write_bytes(buf_ptr, &raw).unwrap();
+        let from_chars = objc
+            .call_native(
+                NativeMethod::StringWithCharactersLength,
+                &mut mem,
+                ns_string_cls,
+                ns_string_cls,
+                true,
+                &[buf_ptr, units.len() as u64],
+            )
+            .unwrap();
+        assert_eq!(
+            objc.read_string_object(&mem, from_chars)
+                .unwrap()
+                .as_deref(),
+            Some("猎人")
+        );
+    }
+
+    #[test]
+    fn ui_text_view_and_alert_view_subclasses_inherit_builtins() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        for name in [
+            "NSString",
+            "UIResponder",
+            "UIView",
+            "UIScrollView",
+            "UITextView",
+            "UIAlertView",
+        ] {
+            let _ = objc.stub_class(name).unwrap();
+        }
+
+        let tv_sub = objc
+            .register_hle_class("hxTextView", Some("UITextView"))
+            .unwrap();
+        let tv = objc.alloc_for_class(&mut mem, tv_sub).unwrap();
+        assert!(objc.is_text_view_instance(&mem, tv));
+        assert!(objc.is_text_input_instance(&mem, tv));
+
+        // Default `isSecureTextEntry` must be NO, then track `setSecureTextEntry:`.
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::TextFieldGetSecure,
+                &mut mem,
+                tv,
+                tv_sub,
+                false,
+                &[],
+            )
+            .unwrap(),
+            0
+        );
+        objc.call_native(
+            NativeMethod::TextFieldSetSecure,
+            &mut mem,
+            tv,
+            tv_sub,
+            false,
+            &[1],
+        )
+        .unwrap();
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::TextFieldGetSecure,
+                &mut mem,
+                tv,
+                tv_sub,
+                false,
+                &[],
+            )
+            .unwrap(),
+            1
+        );
+
+        let name = objc.alloc_string(&mut mem, "猎人").unwrap();
+        objc.call_native(
+            NativeMethod::TextFieldSetText,
+            &mut mem,
+            tv,
+            tv_sub,
+            false,
+            &[name],
+        )
+        .unwrap();
+        assert_eq!(objc.text_field_text(tv), "猎人");
+
+        let alert_sub = objc
+            .register_hle_class("UIFlipAlertView", Some("UIAlertView"))
+            .unwrap();
+        let alert = objc.alloc_for_class(&mut mem, alert_sub).unwrap();
+        assert!(objc.is_alert_view_instance(&mem, alert));
+    }
+}
+
+fn utf16_slice(text: &str, start: usize, len: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let start = start.min(units.len());
+    let end = start.saturating_add(len).min(units.len());
+    String::from_utf16_lossy(&units[start..end])
+}
+
+fn utf16_splice(text: &str, start: usize, len: usize, replacement: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let start = start.min(units.len());
+    let end = start.saturating_add(len).min(units.len());
+    let mut out = Vec::with_capacity(units.len().saturating_sub(end - start) + replacement.len());
+    out.extend_from_slice(&units[..start]);
+    out.extend(replacement.encode_utf16());
+    out.extend_from_slice(&units[end..]);
+    String::from_utf16_lossy(&out)
 }

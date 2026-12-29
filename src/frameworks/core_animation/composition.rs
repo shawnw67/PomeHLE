@@ -10,7 +10,9 @@
 //! diverges wildly from what the real iPhone OS does.
 #![allow(clippy::zero_ptr)] // alas, as you know, opengl
 
-use super::ca_eagl_layer::{find_fullscreen_eagl_layer_with_overlays, FullscreenEaglLayer};
+use super::ca_eagl_layer::{
+    find_fullscreen_eagl_layer_with_overlays, is_direct_presenting, FullscreenEaglLayer,
+};
 use super::ca_layer::CALayerHostObject;
 use crate::frameworks::core_animation::animation;
 use crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform;
@@ -147,15 +149,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         return None;
     }
 
+    crate::frameworks::uikit::ui_view::layout_visible_windows_if_needed(env);
+
     match find_fullscreen_eagl_layer_with_overlays(env) {
-        Some(found)
-            if found.overlays.is_empty()
-                && env
-                    .objc
-                    .borrow::<CALayerHostObject>(found.layer)
-                    .presented_pixels
-                    .is_none() =>
-        {
+        Some(found) if found.overlays.is_empty() && is_direct_presenting(env, found.layer) => {
             // No composition done, EAGLContext will present directly.
             log_dbg!("Using CAEAGLLayer fast path, skipping composition");
             env.framework_state
@@ -950,6 +947,10 @@ unsafe fn composite_layer_recursive(
 
     // This is both acting as the presentationLayer and the private render layer
     // It might need to be reworked in the future into a guest presentationLayer
+    let is_eagl_layer: bool = {
+        let cls: crate::objc::Class = msg_class![env; CAEAGLLayer class];
+        msg![env; layer isKindOfClass:cls]
+    };
     let host_obj = animation_state.create_presentation_layer(env, layer);
 
     if host_obj.hidden {
@@ -1008,8 +1009,19 @@ unsafe fn composite_layer_recursive(
         cumulative_transform
     };
 
+    // An EAGL layer's content is its OpenGL drawable, not a CGContext backing
+    // store. Until it has presented a frame (and has no live direct present),
+    // its surface is transparent rather than an opaque layer background.
+    let eagl_has_frame =
+        host_obj.presented_pixels.is_some() || host_obj.last_direct_present.is_some();
+
     // Draw background color, if any
-    let have_background = if let Some(background_color) = host_obj.background_color {
+    let bg_for_draw = if is_eagl_layer && !eagl_has_frame {
+        None
+    } else {
+        host_obj.background_color
+    };
+    let have_background = if let Some(background_color) = bg_for_draw {
         let misc = env
             .framework_state
             .core_animation
@@ -1086,10 +1098,16 @@ unsafe fn composite_layer_recursive(
         false
     };
 
-    let need_texture = host_obj.presented_pixels.is_some()
-        || host_obj.contents != nil
-        || host_obj.cg_context.is_some();
-    let need_update = need_texture && !host_obj.gles_texture_is_up_to_date;
+    let need_texture = if is_eagl_layer {
+        host_obj.presented_pixels.is_some() || host_obj.gles_texture.is_some()
+    } else {
+        host_obj.presented_pixels.is_some()
+            || host_obj.contents != nil
+            || host_obj.cg_context.is_some()
+    };
+    let need_update = need_texture
+        && !host_obj.gles_texture_is_up_to_date
+        && (!is_eagl_layer || host_obj.presented_pixels.is_some());
 
     if need_texture {
         if let Some(texture) = host_obj.gles_texture {
@@ -1128,7 +1146,7 @@ unsafe fn composite_layer_recursive(
     // stale `CGContextRef` backing store (e.g. from an initial
     // `displayIfNeeded` call) would overwrite the freshly uploaded OpenGL ES
     // frame with black.
-    if need_update && host_obj.presented_pixels.is_none() {
+    if need_update && host_obj.presented_pixels.is_none() && !is_eagl_layer {
         if host_obj.contents != nil {
             let image = cg_image::borrow_image(&env.objc, host_obj.contents);
 

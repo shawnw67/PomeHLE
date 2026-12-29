@@ -3427,3 +3427,69 @@ ARMv6 HoldEm 因本地仅有不完整临时包无法有效复测；deep-on 未�
 - 同意协议流程崩溃根因：新版 Unity 的 `httpGet` 路径使用空集合字面量 `@{}` / `@[]`，编译产物会加载 Foundation 数据符号 `___NSDictionary0__` / `___NSArray0__` 后解引用为 ObjC 对象；此前缺失符号被绑定到 HLE trampoline 代码地址，解引用得到指令字节 `0xd65f03c0d400dbe1` 作为 receiver，报 `objc_msgSend mutableCopy on unmapped receiver`。修复：`prepare_deep_data_symbols` 为这两个符号分配真实空 `NSDictionary` / `NSArray` 对象并写入指针槽。
 - 真机验证：标题画面正常显示（含泰拉瑞亚 logo、昼夜山林背景、XDSDK 同意协议勾选项与暂停按钮），帧循环稳定 `fps 58.4–60.8 (292–304 frames in 5.0s) tick=13.0–16.0ms present=0.3–0.5ms scale=4.125`，无 `errored` / panic；截图 `/tmp/hw_fix3c.png`、`/tmp/hw_fix3e.png`。触摸注入在本机未切换勾选框，后续玩法/进入世界待用户在真机点击“同意”后确认。
 - 未改动 32 位 ARM、macOS 原生 `metal` 与 `gles` 后端；未按游戏名/Bundle ID 特判；未提交、未推送。
+
+
+## §33 华为 53 款真机跑测后续：MHP2G CoreText HLE 与原生会话并发根因修复（2026-12-28，fix38–fix46）
+
+### 背景与边界
+- 测试对象为华为真机 `SUP-AL90a`（adb `192.168.1.38:5555`）上既有包 `org.pomehle.android.hyperhlesync`（`:game` 子进程）内 53 款游戏；全量基线证据保存在 `test-builds/huawei-sweep-20261228/runs_baseline` 与 `sheets_baseline`（未覆盖）。
+- 全程只对 `org.pomehle.android.hyperhlesync` 执行 `adb install -r` 覆盖安装（未卸载、未清存档、未装新图标包、未改游戏文件、未改用户 `PomeHLE_options.txt`）；所有修复均落在通用运行时 / API 层，无按游戏名或 Bundle ID 特判；32 位 ARM 路径与 macOS 原生 `metal`/`gles` 后端未改动；未 `git add`/commit/push。
+
+### 1. MHP2G 文字缺失：CoreText 最小 HLE（fix37–fix38）
+- 现象：进入条款界面后花纹框与绿高亮正常绘制，但中文条款与按钮文字全空；FBO ReadPixels 证实字体 `GL_ALPHA` 纹理 alpha 全为 0。
+- 根因：MHP2G 只依赖 5 个 `_CTFont*` C API（`_CTFontCreateWithName`、`_CTFontGetGlyphsForCharacters`、`_CTFontGetBoundingRectsForGlyphs`、`_CTFontGetDescent`、`_CTFontDrawGlyphs`），此前在 ARM64 `dispatch_svc` 中未实现，落入空 trampoline 返回 0，字形数永远为 0。另需 `NSString` / `NSMutableString` 的 UTF-8 与文件 URL 初始化方法及 `NSRunLoop +currentRunLoop`（fix37 补齐，`.bdt` 音频读取随之恢复）。
+- 修复：
+  - `src/font.rs` 新增 `Font::raster_glyph_bitmap(font_size, glyph_id)`，返回 `(left, bottom_above, w, h, pixels: Vec<f32>)`（行优先自顶向下、覆盖率 0..1），附单测 `raster_glyph_bitmap_baseline_and_orientation`。
+  - `src/arm64_session.rs` 新增 `CtFont64`（`size`、`plan`、`glyph_sources: HashMap<u16, (usize, u16)>`）与 `ct_fonts` / `ct_font_face` 及上述 5 个 `dispatch_svc` 分支（加入 `symbol_index_follows_runtime_handlers` 单测符号列表）：
+    - `_CTFontGetGlyphsForCharacters` 经 `plan_for_text` 按宿主机可用字体查找字符对应 glyph（真机宿主字体 `PingFang SC Medium`，size 36），返回字形数并写入 guest 缓冲。
+    - `_CTFontGetBoundingRectsForGlyphs` 返回光栅位图实际偏移与尺寸，使游戏侧 `pos = target - rect.origin` 与绘制侧 `pos + (left, bottom_above)` 像素级抵消。
+    - `_CTFontDrawGlyphs` 写入 `BitmapContext64` 时做垂直翻转 `row = height - 1 - pixel_y`（位图上下文行序自底向上，保证 CoreText 绘制结果正立），`bytes_per_pixel == 1` 时写单通道 alpha。
+    - 句柄为 `alloc_heap` 分配（`isa=0`），`_CFRelease` 对其不触发 ObjC release，避免误释放。
+
+### 2. 间歇性 `unknown isa <Unix 时间戳>` 与连带 SIGSEGV：完整因果链与通用修复（fix39–fix46）
+- 现象：文字修好后，运行约 15–40 秒随机出现 `Object at 0x6000070c0 has unknown isa 0x6b31xxxx`（`0x6b31xxxx` 零扩展后恰好等于崩溃那一秒的 Unix 秒），随后主循环 `PomeHLE errored` 退出并伴随 guest worker 线程 SIGSEGV。
+- 为什么 worker 会次生 SIGSEGV：主循环 `main` 返回 `Err` 打印 `PomeHLE errored` 后触发 `Drop for Mem64` 对全部 `native_regions` `munmap`，仍在运行的 guest worker 在已卸载代码页取指 → `SEGV_MAPERR`。修掉首因后该次生崩溃随之消失。
+- 写入者定位（临时探针链）：
+  1. 固定受害地址 `0x6000070c0` 是启动时 `initial layoutSubviews target`（`ViewController`，仍在 `self.objects` 中、未被释放，`refcount=1`）；其偏移 0 的 `isa` 被 8 字节当前 Unix 秒覆盖，与 Darwin ARM64 `struct timeval { i64 tv_sec; i32 tv_usec }` 的 `tv_sec` 写入完全吻合。
+  2. fix40–fix41 抓到写入现场为 `_gettimeofday`：`ptr=0x6000070c0`、`lr_rel=MHP2G+0x45ea24`（单次超时等待封装函数内 `0x10045ea20 bl _gettimeofday` 的返回地址），宿主线程名为 `guest-...`（原生 guest worker 线程）。
+  3. fix44 在 `set_reg(0, f.x[0])` 同步 bridge 寄存器之后、进入 `dispatch_svc` 之前对比快照，抓到 `bridge_x0=0x721381c690`（正确的栈指针）而 `predispatch_cpu_r0=0x6000070c0`，且 `owns=true`（本线程持锁）。证明**有另一个线程在未持有 `NATIVE_SESSION_LOCK` 的情况下改写了共享 `session.cpu.regs[0]`**，导致本 worker 的 `_gettimeofday` 用被污染的 `x0` 把 Unix 秒写进了 `ViewController.isa`。
+  4. fix45 在 `Cpu64::set_reg`/`set_regs` 对「未持锁且写入该地址」抓完整 Backtrace，24/24 条全部指向 `Arm64Session::debug_form_names` / `Arm64Session::debug_hud_state` ← `arm64_window::run`（主线程，`owns=false`）。
+- 完整根因（三环相扣）：
+  1. 用户 `PomeHLE_options.txt` 首行配置 `jp.co.capcom.mhp2gjp.tb.9K6HTZG27T: --arm64-env=POMEHLE_ARM64_WINDOW_TRACE=1`，使 `arm64_window::run` 每 60 帧触发窗口诊断快照。fix36 只给 `run_main`/触摸/`text_input`/`tick` 加了 `with_native_session_lock`，**漏掉了窗口循环里的 `debug_form_names` / `timer_debug` / `debug_hud_state` / `last_timer_fire`**。
+  2. `debug_form_names` 与 `debug_hud_state` 注释虽写“只读”，内部却会 `alloc_string`（分配 `"game_hud"` 等临时字符串）并 `self.send(...)` 调用 guest IMP（涉及 `ViewController 0x6000070c0`、`0x600010020`），走 `call_guest_with_stack`。
+  3. `call_guest_with_stack` 原本假定调用者已持有 `NATIVE_SESSION_LOCK`：内部调用 `lock.without_lock(|| call_native_guest_frame_with_stack(...))` 后**无条件**执行 `for i in 0..9 { self.cpu.set_reg(i, frame.x[i]); }`。未持锁调用时 `without_lock` 的 `was_held=false`（不会重新拿锁），于是主线程诊断代码在 worker 持锁跑 `_gettimeofday` 的间隙无锁覆盖 `session.cpu.regs[0..9]`，把 `0x6000070c0`（ receiver / 参数）灌进 worker 的 `reg(0)`。
+  4. 同类隐患（非本例直接触发但机制相同）：`_pthread_cond_wait`/`_pthread_cond_timedwait`、`mutex_op` 慢路径、`_dispatch_semaphore_wait` 等阻塞型 HLE 会经 `without_lock` 释放锁等待，返回前慢路径回写 `f.x[0..9]`/`f.q[0..8]` 时会把其他线程在共享 `session.cpu` 中留下的残留寄存器值灌回本 guest 线程。
+- 正式三层通用修复（fix46）：
+  1. **窗口循环与诊断入口加锁**：`src/arm64_window.rs` 中 `text_input_active`、`debug_form_names`、`timer_debug`、`debug_hud_state`、`last_timer_fire` 均放入 `session.with_native_session_lock(...)`；`Arm64Session::debug_form_names` 与 `debug_hud_state` 自身也用 `with_native_session_lock` 包装（实际逻辑移入 `*_inner`），防止未来任何新调用点漏锁（`with_native_session_lock` 自带 `is_held_by_current_thread()` 检查，支持同线程重入不死锁）。
+  2. **`call_guest_with_stack` 入口自持锁**：公共入口在 `aarch64` 上先 `self.with_native_session_lock(|this| this.call_guest_with_stack_locked(...))` 再进入原逻辑。保证内部 `lock.without_lock` 的 `was_held` 必为 `true`，guest 执行结束由 `Relock::drop` 重新持有锁后才回写 `self.cpu.set_reg` / `set_vector_reg`。
+  3. **跨 `without_lock` 的返回寄存器隔离**：`RawSessionLock::without_lock` 仅在实际释放了已持有锁（`was_held == true`）时递增线程局部计数 `WITHOUT_LOCK_RELEASES`；`arm64_native_hle_dispatch` 慢路径在 `dispatch_with_boundary` 前记录 `pre_dispatch_x`/`pre_dispatch_q` 与计数，结束时若计数变化（说明处理期间释放过锁、共享 `session.cpu` 可能被其他线程改写），只从持锁状态下的 `session.cpu` 取 `x0`（`reg(0)`）与 `v0`（`vector_reg(0)`，兼顾浮点返回值）作为返回寄存器，`x1..x8` 与 `q1..q7` 恢复为本次 HLE 进入前的原值，避免串入其他线程数据。
+- 测试与探针清理：
+  - 新增单测 `without_lock_release_counter_tracks_only_real_unlocks`（验证未持锁时不增加计数、持锁释放-重拿只增 1 次、嵌套重拿后 `OWNS` 与 `locked` 状态一致）。
+  - fix39–fix45 的全部临时探针（`mem64` watch 包装器与 `ARENA_WATCH_*`、`objc64` arena 日志与 `debug_arena_info`、`cpu/arm64` `set_reg`/`set_regs` hook、`arm64_session` 的 `TL_GTV_SNAP`/`diag_unlocked_reg0_write`/`send_starting_at_inner`/时间函数探针/watch 线程、`arm64_native` 的 `is_locked`）已全部移除，`src/` 下对应标记 grep 0 匹配；真机不再生成 `watch_diag.log`。
+  - macOS 本机验证：`cargo check --lib --target aarch64-apple-darwin` 通过；`cargo test --lib --target aarch64-apple-darwin arm64_native`（5 个，含新增单测）、`raster_glyph_bitmap`、`symbol_index_follows_runtime_handlers` 全部通过；`python3 dev-scripts/repo_checks.py` 通过。
+
+### 3. 华为真机验收数据（fix46 干净版，保留 `WINDOW_TRACE=1`）
+- 安装包：`POMEHLE_BRANDING=hyperhlesync` 构建产物 77,888,069 字节，通过 `adb -s 192.168.1.38:5555 install -r` 覆盖安装到 `org.pomehle.android.hyperhlesync`。
+- 用户 `PomeHLE_options.txt` 原样保留（含 `--arm64-env=POMEHLE_ARM64_WINDOW_TRACE=1`）——这是修复前 15–40 秒必现 `unknown isa` 的最严苛配置。
+
+| 指标 | 修复前（fix38–fix44 同配置） | 修复后（fix46） |
+| --- | --- | --- |
+| 存活时长 | 约 15–40 秒随机触发 `unknown isa` 后退出 | 连续运行 >10 分钟无退出（首轮 185 秒连续监控 + 后续 130 秒交互与静置 + 规约页滚动交互全程同一 `:game` PID 11221） |
+| `unknown isa` / `PomeHLE errored` | 间歇必现 | 0 次 |
+| worker SIGSEGV / 锁 `STALL` | 主进程报错后连带出现 | 0 次 |
+| 帧率与 tick | 崩溃前 60 fps | 稳定 `fps 60.2–60.4`，`tick 3.6–3.8 ms`，`present 12.0–12.7 ms`（开启 `WINDOW_TRACE` 下 native host 视口呈现） |
+| `:game` RSS | 崩溃前 200 MB 左右 | 首轮 201–209 MB 区间往复波动；持续 10+ 分钟后约 213–220 MB（正常分配器波动，无单调增长） |
+| 画面 | 文字在 fix38 后清晰，但随时崩退 | 中/日/英文条款清晰正立（`PingFang SC Medium` size 36），阅读器滚动 13 条全文至「2014年 1月 20日 発効」无花屏、无错位 |
+
+- 真机交互与 32 位回归：
+  - 触摸点击可选中并高亮「阅读条约」与「同意」，可打开日文利用规约阅读器并触屏滚动全文；未改动游戏协议同意状态（未替用户点同意跳过条款）。阅读器关闭返回后界面恢复正常。
+  - 同一 fix46 APK 启动 32 位 ARM（`armv7`）游戏 `CTW.app`（`com.rockstargames.gtachinatownwars`）：35 秒进程存活、RSS 稳定约 244–248 MB、0 崩溃/报错，正常进入 `SELECT SLOT` 与自动存档 `Notice` 弹窗（与 fix4 基线画面一致），确认 32 位路径无回归。
+- 证据路径（`test-builds/huawei-sweep-20261228/` 下）：
+  - 根因写入栈铁证：`diag_fix45/watch_diag.log`（24 条非持锁写 `regs[0]` Backtrace）。
+  - fix46 185 秒监控与画面：`diag_fix46/t30.png`、`t90.png`、`t175.png`、`final_log.txt`、`log_t30.txt`；日文规约首页与末页：`diag_fix46/after_o.png`、`step_scrolled.png`。
+  - 32 位冒烟：`diag_fix46_32bit/ctw_t35.png`、`ctw_log.txt`。
+
+### 4. 已知非阻塞余项（未处理，不混同根因）
+- CoreText 字符横向间距略宽（`CTFontGetAdvance` 未单独处理，当前宽度来自光栅位图 rect）；`CTFontCreateWithName` 仅创建单一宿主字体，极生僻字符未接入字体栈回退（常规简中与本文日文汉字/假名均正常）。
+- 启动期两次非致命 `unrecognized selector`（`+controllers on GCController`、`+colorWithRed:green:blue:alpha: on UIColor`）不影响当前流程。
+- 53 款游戏全量回归中其余候选的交互深测与 `ARMv6/v7` 更大范围回归仍在 task #58 继续跟踪。

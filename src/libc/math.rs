@@ -88,84 +88,33 @@ fn fabsf(_env: &mut Environment, arg: f32) -> f32 {
     arg.abs()
 }
 
+// Keep the C errno contract identical for each float/double pair.
+macro_rules! unary_math {
+    ($double:ident, $single:ident => $method:ident) => {
+        unary_math!($double, f64, $method);
+        unary_math!($single, f32, $method);
+    };
+    ($name:ident, $float:ty, $method:ident) => {
+        fn $name(env: &mut Environment, arg: $float) -> $float {
+            set_errno(env, 0);
+            let res = arg.$method();
+            let input_is_nan = arg.is_nan();
+            let input_is_inf = arg.is_infinite();
+            if res.is_nan() && !input_is_nan {
+                set_errno(env, crate::libc::errno::EDOM);
+            } else if res.is_infinite() && !input_is_inf && !input_is_nan {
+                set_errno(env, crate::libc::errno::ERANGE);
+            }
+            res
+        }
+    };
+}
+
 // Trigonometric functions
 
-// The `long double` (`l`-suffixed) variants are implemented further down as
-// plain aliases of the `double` ones: on 32-bit ARM AAPCS, `long double` is
-// 64-bit IEEE 754, identical to `double`.
-
-fn sin(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.sin();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn sinf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.sin();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn cos(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.cos();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn cosf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.cos();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn tan(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.tan();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn tanf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.tan();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
+unary_math!(sin, sinf => sin);
+unary_math!(cos, cosf => cos);
+unary_math!(tan, tanf => tan);
 
 // `void sincos(double x, double *sin, double *cos);`
 // `void sincosf(float x, float *sin, float *cos);`
@@ -218,78 +167,9 @@ fn __sincos_stret(env: &mut Environment, x: f64) -> Double2 {
     }
 }
 
-fn asin(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.asin();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn asinf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.asin();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn acos(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.acos();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn acosf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.acos();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn atan(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.atan();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn atanf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.atan();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
+unary_math!(asin, asinf => asin);
+unary_math!(acos, acosf => acos);
+unary_math!(atan, atanf => atan);
 
 fn atan2f(env: &mut Environment, arg1: f32, arg2: f32) -> f32 {
     set_errno(env, 0);
@@ -318,392 +198,20 @@ fn atan2(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
 
 // Hyperbolic functions
 
-fn sinh(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.sinh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn sinhf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.sinh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn cosh(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.cosh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn coshf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.cosh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn tanh(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.tanh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn tanhf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.tanh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
+unary_math!(sinh, sinhf => sinh);
+unary_math!(cosh, coshf => cosh);
+unary_math!(tanh, tanhf => tanh);
 
-fn asinh(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.asinh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn asinhf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.asinh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn acosh(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.acosh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn acoshf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.acosh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn atanh(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.atanh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn atanhf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.atanh();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-
-// `long double` variants. These all alias the `double` implementations:
-// on 32-bit ARM AAPCS `long double` is 64-bit IEEE 754, identical to
-// `double`, so there is nothing extra to compute.
-
-fn fabsl(env: &mut Environment, arg: f64) -> f64 {
-    fabs(env, arg)
-}
-fn sinl(env: &mut Environment, arg: f64) -> f64 {
-    sin(env, arg)
-}
-fn cosl(env: &mut Environment, arg: f64) -> f64 {
-    cos(env, arg)
-}
-fn tanl(env: &mut Environment, arg: f64) -> f64 {
-    tan(env, arg)
-}
-fn asinl(env: &mut Environment, arg: f64) -> f64 {
-    asin(env, arg)
-}
-fn acosl(env: &mut Environment, arg: f64) -> f64 {
-    acos(env, arg)
-}
-fn atanl(env: &mut Environment, arg: f64) -> f64 {
-    atan(env, arg)
-}
-fn atan2l(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
-    atan2(env, arg1, arg2)
-}
-fn sinhl(env: &mut Environment, arg: f64) -> f64 {
-    sinh(env, arg)
-}
-fn coshl(env: &mut Environment, arg: f64) -> f64 {
-    cosh(env, arg)
-}
-fn tanhl(env: &mut Environment, arg: f64) -> f64 {
-    tanh(env, arg)
-}
-fn asinhl(env: &mut Environment, arg: f64) -> f64 {
-    asinh(env, arg)
-}
-fn acoshl(env: &mut Environment, arg: f64) -> f64 {
-    acosh(env, arg)
-}
-fn atanhl(env: &mut Environment, arg: f64) -> f64 {
-    atanh(env, arg)
-}
-fn expl(env: &mut Environment, arg: f64) -> f64 {
-    exp(env, arg)
-}
-fn exp2l(env: &mut Environment, arg: f64) -> f64 {
-    exp2(env, arg)
-}
-fn expm1l(env: &mut Environment, arg: f64) -> f64 {
-    expm1(env, arg)
-}
-fn logl(env: &mut Environment, arg: f64) -> f64 {
-    log(env, arg)
-}
-fn log1pl(env: &mut Environment, arg: f64) -> f64 {
-    log1p(env, arg)
-}
-fn log2l(env: &mut Environment, arg: f64) -> f64 {
-    log2(env, arg)
-}
-fn log10l(env: &mut Environment, arg: f64) -> f64 {
-    log10(env, arg)
-}
-fn powl(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
-    pow(env, arg1, arg2)
-}
-fn sqrtl(env: &mut Environment, arg: f64) -> f64 {
-    sqrt(env, arg)
-}
-fn cbrtl(env: &mut Environment, arg: f64) -> f64 {
-    cbrt(env, arg)
-}
-fn hypotl(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
-    hypot(env, arg1, arg2)
-}
-fn fmal(env: &mut Environment, a: f64, b: f64, c: f64) -> f64 {
-    fma(env, a, b, c)
-}
-fn ceill(env: &mut Environment, arg: f64) -> f64 {
-    ceil(env, arg)
-}
-fn floorl(env: &mut Environment, arg: f64) -> f64 {
-    floor(env, arg)
-}
-fn roundl(env: &mut Environment, arg: f64) -> f64 {
-    round(env, arg)
-}
-fn truncl(env: &mut Environment, arg: f64) -> f64 {
-    trunc(env, arg)
-}
-fn rintl(env: &mut Environment, arg: f64) -> f64 {
-    rint(env, arg)
-}
-fn nearbyintl(env: &mut Environment, arg: f64) -> f64 {
-    nearbyint(env, arg)
-}
-fn lroundl(env: &mut Environment, arg: f64) -> i32 {
-    lround(env, arg)
-}
-fn llroundl(env: &mut Environment, arg: f64) -> i64 {
-    llround(env, arg)
-}
-fn fmodl(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
-    fmod(env, arg1, arg2)
-}
-fn remainderl(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
-    remainder(env, arg1, arg2)
-}
-fn fmaxl(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
-    fmax(env, arg1, arg2)
-}
-fn fminl(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
-    fmin(env, arg1, arg2)
-}
-fn ldexpl(env: &mut Environment, arg: f64, n: i32) -> f64 {
-    ldexp(env, arg, n)
-}
-fn frexpl(env: &mut Environment, arg: f64, exp: MutPtr<i32>) -> f64 {
-    frexp(env, arg, exp)
-}
-fn modfl(env: &mut Environment, val: f64, iptr: MutPtr<f64>) -> f64 {
-    modf(env, val, iptr)
-}
-fn logbl(env: &mut Environment, arg: f64) -> f64 {
-    logb(env, arg)
-}
+unary_math!(asinh, asinhf => asinh);
+unary_math!(acosh, acoshf => acosh);
+unary_math!(atanh, atanhf => atanh);
 
 // Exponential and logarithmic functions
-fn log(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.ln();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn logf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.ln();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn log1p(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.ln_1p();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn log1pf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.ln_1p();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn log2(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.log2();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn log2f(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.log2();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn log10(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.log10();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn log10f(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.log10();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn exp(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.exp();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
+unary_math!(log, logf => ln);
+unary_math!(log1p, log1pf => ln_1p);
+unary_math!(log2, log2f => log2);
+unary_math!(log10, log10f => log10);
+unary_math!(exp, expf => exp);
 /// Apple libm `__exp10`: 10^x.
 fn exp10_impl(_env: &mut Environment, arg: f64) -> f64 {
     10f64.powf(arg)
@@ -712,162 +220,59 @@ fn exp10_impl(_env: &mut Environment, arg: f64) -> f64 {
 fn exp10f_impl(_env: &mut Environment, arg: f32) -> f32 {
     10f32.powf(arg)
 }
-fn expf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.exp();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn expm1(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.exp_m1();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn expm1f(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.exp_m1();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn exp2(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.exp2();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn exp2f(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.exp2();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-// ilogb extracts the unbiased exponent of x as an int. Degenerate inputs
-// use the FP_ILOGB0 / FP_ILOGBNAN sentinels from Darwin's <math.h>.
-fn ilogb_impl(x: f64) -> i32 {
-    if x == 0.0 {
-        return i32::MIN;
-    }
-    if x.is_nan() || x.is_infinite() {
-        return i32::MAX;
-    }
-    let bits = x.abs().to_bits();
-    let biased = ((bits >> 52) & 0x7ff) as i32;
-    if biased == 0 {
-        // Subnormal: the value is frac * 2^-1074, so the exponent comes
-        // from the highest set bit of the fraction.
-        let frac = bits & 0x000f_ffff_ffff_ffff;
-        (63 - frac.leading_zeros() as i32) - 1074
-    } else {
-        biased - 1023
-    }
-}
-
+unary_math!(expm1, expm1f => exp_m1);
+unary_math!(exp2, exp2f => exp2);
 fn ilogb(env: &mut Environment, arg: f64) -> i32 {
     set_errno(env, 0);
-    ilogb_impl(arg)
+    scalar::ilogb(arg)
 }
 fn ilogbf(env: &mut Environment, arg: f32) -> i32 {
     set_errno(env, 0);
-    ilogb_impl(arg as f64)
+    scalar::ilogbf(arg)
 }
 
-// logb extracts the same exponent as logb's double counterpart of ilogb.
 fn logb(env: &mut Environment, arg: f64) -> f64 {
     set_errno(env, 0);
-    if arg.is_nan() {
-        f64::NAN
-    } else if arg.is_infinite() {
-        f64::INFINITY
-    } else if arg == 0.0 {
-        // Raising FE_DIVBYZERO is unmodelled; the result is -inf.
-        f64::NEG_INFINITY
-    } else {
-        ilogb_impl(arg) as f64
-    }
+    scalar::logb(arg)
 }
 fn logbf(env: &mut Environment, arg: f32) -> f32 {
     logb(env, arg as f64) as f32
 }
 
-// scalbn/scalbln scale x by 2^n efficiently; the guest `long` is 32-bit,
-// so both take an i32 here. Reuses the saturating ldexp() logic.
-fn scalbn(env: &mut Environment, arg: f64, n: i32) -> f64 {
-    ldexp(env, arg, n)
-}
-fn scalbnf(env: &mut Environment, arg: f32, n: i32) -> f32 {
-    ldexpf(env, arg, n)
-}
-fn scalbln(env: &mut Environment, arg: f64, n: i32) -> f64 {
-    ldexp(env, arg, n)
-}
-fn scalblnf(env: &mut Environment, arg: f32, n: i32) -> f32 {
-    ldexpf(env, arg, n)
+// Both ABIs call the same floating-point operations. Keep guest register,
+// memory and errno handling in the respective ABI wrappers.
+pub(crate) mod scalar {
+    pub use libm::{
+        fdim, fdimf, frexp, frexpf, ilogb, ilogbf, modf, modff, remainder, remainderf, remquo,
+        remquof, scalbn as ldexp, scalbnf as ldexpf,
+    };
+
+    pub fn logb(arg: f64) -> f64 {
+        if arg == 0.0 {
+            f64::NEG_INFINITY
+        } else if !arg.is_finite() {
+            arg.abs()
+        } else {
+            ilogb(arg) as f64
+        }
+    }
 }
 
 fn ldexp(_env: &mut Environment, arg: f64, n: i32) -> f64 {
-    // ldexp(x, 0) must return x unchanged, including ±0.0, ±inf and NaN.
-    // For n == 0 the multiply below would still be exact, but skip it
-    // anyway so NaN payload/sign of zero are guaranteed preserved.
-    if n == 0 || !arg.is_finite() || arg == 0.0 {
-        arg
-    } else {
-        arg * 2f64.powi(n.clamp(-2000, 2000))
-    }
+    scalar::ldexp(arg, n)
 }
 fn ldexpf(_env: &mut Environment, arg: f32, n: i32) -> f32 {
-    if n == 0 || !arg.is_finite() || arg == 0.0 {
-        arg
-    } else {
-        arg * 2f32.powi(n.clamp(-2000, 2000))
-    }
+    scalar::ldexpf(arg, n)
 }
 fn frexpf(env: &mut Environment, arg: f32, exp: MutPtr<i32>) -> f32 {
-    frexp(env, arg.into(), exp) as f32
+    let (fraction, exponent) = scalar::frexpf(arg);
+    env.mem.write(exp, exponent);
+    fraction
 }
 fn frexp(env: &mut Environment, arg: f64, exp: MutPtr<i32>) -> f64 {
-    if arg == 0.0 {
-        env.mem.write(exp, 0);
-        return 0.0;
-    }
-    if arg < 0.0 {
-        return -frexp(env, -arg, exp);
-    }
-    let b = arg.log2().floor() as i32 + 1;
-    env.mem.write(exp, b);
-    let frac = arg / 2f64.powi(b);
-    assert!((0.5..1.0).contains(&frac), "arg {arg}, b {b}, frac {frac}");
-    frac
+    let (fraction, exponent) = scalar::frexp(arg);
+    env.mem.write(exp, exponent);
+    fraction
 }
 
 // Power functions
@@ -895,30 +300,7 @@ fn powf(env: &mut Environment, arg1: f32, arg2: f32) -> f32 {
     }
     res
 }
-fn sqrt(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.sqrt();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn sqrtf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.sqrt();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
+unary_math!(sqrt, sqrtf => sqrt);
 
 // fma computes a * b + c with a single rounding. Rust's mul_add maps to
 // the host fused multiply-add where available and stays correctly rounded
@@ -931,78 +313,9 @@ fn fmaf(_env: &mut Environment, a: f32, b: f32, c: f32) -> f32 {
 }
 
 // Nearest integer functions
-fn ceil(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.ceil();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn ceilf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.ceil();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn floor(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.floor();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn floorf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.floor();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn round(env: &mut Environment, arg: f64) -> f64 {
-    set_errno(env, 0);
-    let res = arg.round();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
-fn roundf(env: &mut Environment, arg: f32) -> f32 {
-    set_errno(env, 0);
-    let res = arg.round();
-    let input_is_nan = arg.is_nan();
-    let input_is_inf = arg.is_infinite();
-    if res.is_nan() && !input_is_nan {
-        set_errno(env, crate::libc::errno::EDOM);
-    } else if res.is_infinite() && !input_is_inf && !input_is_nan {
-        set_errno(env, crate::libc::errno::ERANGE);
-    }
-    res
-}
+unary_math!(ceil, ceilf => ceil);
+unary_math!(floor, floorf => floor);
+unary_math!(round, roundf => round);
 fn lround(env: &mut Environment, arg: f64) -> i32 {
     set_errno(env, 0);
     arg.max(i32::MIN as f64).min(i32::MAX as f64).round() as i32
@@ -1018,14 +331,14 @@ fn truncf(_env: &mut Environment, arg: f32) -> f32 {
     arg.trunc()
 }
 fn modf(env: &mut Environment, val: f64, iptr: MutPtr<f64>) -> f64 {
-    let ivalue = trunc(env, val);
-    env.mem.write(iptr, ivalue);
-    val - ivalue
+    let (fraction, integral) = scalar::modf(val);
+    env.mem.write(iptr, integral);
+    fraction
 }
 fn modff(env: &mut Environment, val: f32, iptr: MutPtr<f32>) -> f32 {
-    let ivalue = truncf(env, val);
-    env.mem.write(iptr, ivalue);
-    val - ivalue
+    let (fraction, integral) = scalar::modff(val);
+    env.mem.write(iptr, integral);
+    fraction
 }
 fn rint(env: &mut Environment, arg: f64) -> f64 {
     set_errno(env, 0);
@@ -1173,55 +486,32 @@ fn fmodf(env: &mut Environment, arg1: f32, arg2: f32) -> f32 {
     res
 }
 
-// IEEE remainder: x - y*n where n is the integer nearest x/y (ties to
-// even). Computed via fmod() so a huge quotient cannot overflow.
-fn remainder_impl(x: f64, y: f64) -> f64 {
-    if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 {
-        return f64::NAN;
-    }
-    if y.is_infinite() {
-        return x;
-    }
-    let mut r = x % y;
-    let half = y.abs() / 2.0;
-    if r > half {
-        r -= y;
-    } else if -r > half {
-        r += y;
-    }
-    r
-}
-
 fn remainder(env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
     set_errno(env, 0);
-    remainder_impl(arg1, arg2)
+    scalar::remainder(arg1, arg2)
 }
 fn remainderf(env: &mut Environment, arg1: f32, arg2: f32) -> f32 {
     set_errno(env, 0);
-    remainder_impl(arg1 as f64, arg2 as f64) as f32
+    scalar::remainderf(arg1, arg2)
 }
 
-// remquo also stores the sign plus the low bits of the integer quotient
-// of x/y, which numeric code uses for argument reduction.
+// Keep ARM32's three signed quotient bits. Reconstructing the quotient
+// from (x - remainder) / y loses low bits for large ratios.
 fn remquo(env: &mut Environment, x: f64, y: f64, quo: MutPtr<i32>) -> f64 {
     set_errno(env, 0);
-    let r = remainder_impl(x, y);
+    let (r, q) = scalar::remquo(x, y);
     if !quo.is_null() {
-        // Recover the quotient from the remainder; only its sign and low
-        // 3 bits are meaningful per C99, so precision loss is acceptable.
-        let n = ((x - r) / y).trunc();
-        let q = if n.is_nan() || n.is_infinite() {
-            0i64
-        } else {
-            n as i64
-        };
-        let low = (q.unsigned_abs() & 0x7) as i32;
-        env.mem.write(quo, if q < 0 { -low } else { low });
+        env.mem.write(quo, q % 8);
     }
     r
 }
 fn remquof(env: &mut Environment, x: f32, y: f32, quo: MutPtr<i32>) -> f32 {
-    remquo(env, x as f64, y as f64, quo) as f32
+    set_errno(env, 0);
+    let (r, q) = scalar::remquof(x, y);
+    if !quo.is_null() {
+        env.mem.write(quo, q % 8);
+    }
+    r
 }
 
 // BSD aliases for remainder(); still referenced by some older iOS code.
@@ -1233,27 +523,11 @@ fn dremf(env: &mut Environment, arg1: f32, arg2: f32) -> f32 {
 }
 
 // Maximum, minimum and positive difference functions
-//
-// fdim(x, y) is the "positive difference" (C99 7.12.11): x - y when
-// x > y, +0.0 otherwise. NaN arguments propagate; the comparison is done
-// first so that (x - y).max(0.0) can't wrongly return NaN when x <= y.
 fn fdim(_env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
-    if arg1.is_nan() || arg2.is_nan() {
-        f64::NAN
-    } else if arg1 > arg2 {
-        arg1 - arg2
-    } else {
-        0.0
-    }
+    scalar::fdim(arg1, arg2)
 }
 fn fdimf(_env: &mut Environment, arg1: f32, arg2: f32) -> f32 {
-    if arg1.is_nan() || arg2.is_nan() {
-        f32::NAN
-    } else if arg1 > arg2 {
-        arg1 - arg2
-    } else {
-        0.0
-    }
+    scalar::fdimf(arg1, arg2)
 }
 fn fmax(_env: &mut Environment, arg1: f64, arg2: f64) -> f64 {
     arg1.max(arg2)
@@ -1678,49 +952,49 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(atanf(_)),
     export_c_func!(atan2(_, _)),
     export_c_func!(atan2f(_, _)),
-    // `long double` variants (aliases of the double ones, see above)
-    export_c_func!(fabsl(_)),
-    export_c_func!(sinl(_)),
-    export_c_func!(cosl(_)),
-    export_c_func!(tanl(_)),
-    export_c_func!(asinl(_)),
-    export_c_func!(acosl(_)),
-    export_c_func!(atanl(_)),
-    export_c_func!(atan2l(_, _)),
-    export_c_func!(sinhl(_)),
-    export_c_func!(coshl(_)),
-    export_c_func!(tanhl(_)),
-    export_c_func!(asinhl(_)),
-    export_c_func!(acoshl(_)),
-    export_c_func!(atanhl(_)),
-    export_c_func!(expl(_)),
-    export_c_func!(exp2l(_)),
-    export_c_func!(expm1l(_)),
-    export_c_func!(logl(_)),
-    export_c_func!(log1pl(_)),
-    export_c_func!(log2l(_)),
-    export_c_func!(log10l(_)),
-    export_c_func!(powl(_, _)),
-    export_c_func!(sqrtl(_)),
-    export_c_func!(cbrtl(_)),
-    export_c_func!(hypotl(_, _)),
-    export_c_func!(fmal(_, _, _)),
-    export_c_func!(ceill(_)),
-    export_c_func!(floorl(_)),
-    export_c_func!(roundl(_)),
-    export_c_func!(truncl(_)),
-    export_c_func!(rintl(_)),
-    export_c_func!(nearbyintl(_)),
-    export_c_func!(lroundl(_)),
-    export_c_func!(llroundl(_)),
-    export_c_func!(fmodl(_, _)),
-    export_c_func!(remainderl(_, _)),
-    export_c_func!(fmaxl(_, _)),
-    export_c_func!(fminl(_, _)),
-    export_c_func!(ldexpl(_, _)),
-    export_c_func!(frexpl(_, _)),
-    export_c_func!(modfl(_, _)),
-    export_c_func!(logbl(_)),
+    // `long double` is binary64 in the 32-bit iOS ABI
+    export_c_func_aliased!("fabsl", fabs(_)),
+    export_c_func_aliased!("sinl", sin(_)),
+    export_c_func_aliased!("cosl", cos(_)),
+    export_c_func_aliased!("tanl", tan(_)),
+    export_c_func_aliased!("asinl", asin(_)),
+    export_c_func_aliased!("acosl", acos(_)),
+    export_c_func_aliased!("atanl", atan(_)),
+    export_c_func_aliased!("atan2l", atan2(_, _)),
+    export_c_func_aliased!("sinhl", sinh(_)),
+    export_c_func_aliased!("coshl", cosh(_)),
+    export_c_func_aliased!("tanhl", tanh(_)),
+    export_c_func_aliased!("asinhl", asinh(_)),
+    export_c_func_aliased!("acoshl", acosh(_)),
+    export_c_func_aliased!("atanhl", atanh(_)),
+    export_c_func_aliased!("expl", exp(_)),
+    export_c_func_aliased!("exp2l", exp2(_)),
+    export_c_func_aliased!("expm1l", expm1(_)),
+    export_c_func_aliased!("logl", log(_)),
+    export_c_func_aliased!("log1pl", log1p(_)),
+    export_c_func_aliased!("log2l", log2(_)),
+    export_c_func_aliased!("log10l", log10(_)),
+    export_c_func_aliased!("powl", pow(_, _)),
+    export_c_func_aliased!("sqrtl", sqrt(_)),
+    export_c_func_aliased!("cbrtl", cbrt(_)),
+    export_c_func_aliased!("hypotl", hypot(_, _)),
+    export_c_func_aliased!("fmal", fma(_, _, _)),
+    export_c_func_aliased!("ceill", ceil(_)),
+    export_c_func_aliased!("floorl", floor(_)),
+    export_c_func_aliased!("roundl", round(_)),
+    export_c_func_aliased!("truncl", trunc(_)),
+    export_c_func_aliased!("rintl", rint(_)),
+    export_c_func_aliased!("nearbyintl", nearbyint(_)),
+    export_c_func_aliased!("lroundl", lround(_)),
+    export_c_func_aliased!("llroundl", llround(_)),
+    export_c_func_aliased!("fmodl", fmod(_, _)),
+    export_c_func_aliased!("remainderl", remainder(_, _)),
+    export_c_func_aliased!("fmaxl", fmax(_, _)),
+    export_c_func_aliased!("fminl", fmin(_, _)),
+    export_c_func_aliased!("ldexpl", ldexp(_, _)),
+    export_c_func_aliased!("frexpl", frexp(_, _)),
+    export_c_func_aliased!("modfl", modf(_, _)),
+    export_c_func_aliased!("logbl", logb(_)),
     // Hyperbolic functions
     export_c_func!(sinh(_)),
     export_c_func!(sinhf(_)),
@@ -1757,10 +1031,11 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(ilogbf(_)),
     export_c_func!(logb(_)),
     export_c_func!(logbf(_)),
-    export_c_func!(scalbn(_, _)),
-    export_c_func!(scalbnf(_, _)),
-    export_c_func!(scalbln(_, _)),
-    export_c_func!(scalblnf(_, _)),
+    // ARM32 long and int exponents have the same ABI.
+    export_c_func_aliased!("scalbn", ldexp(_, _)),
+    export_c_func_aliased!("scalbnf", ldexpf(_, _)),
+    export_c_func_aliased!("scalbln", ldexp(_, _)),
+    export_c_func_aliased!("scalblnf", ldexpf(_, _)),
     export_c_func!(ldexp(_, _)),
     export_c_func!(ldexpf(_, _)),
     export_c_func!(frexpf(_, _)),
@@ -1875,3 +1150,72 @@ pub const CONSTANTS: ConstantExports = &[(
         crate::mem::Ptr::from_bits(p.to_bits())
     }),
 )];
+
+#[test]
+fn darwin_exponents_and_positive_difference() {
+    for x in [0.0, -0.0, f64::NAN] {
+        assert_eq!(scalar::ilogb(x), i32::MIN);
+        assert_eq!(scalar::ilogbf(x as f32), i32::MIN);
+    }
+    assert_eq!(scalar::ilogb(f64::NEG_INFINITY), i32::MAX);
+    assert_eq!(scalar::ilogbf(f32::INFINITY), i32::MAX);
+    assert_eq!(scalar::ilogb(f64::from_bits(1)), -1074);
+    assert_eq!(scalar::ilogbf(f32::from_bits(1)), -149);
+    assert_eq!(scalar::fdim(f64::INFINITY, f64::INFINITY).to_bits(), 0);
+    assert_eq!(scalar::fdimf(-0.0, 0.0).to_bits(), 0);
+    assert!(scalar::fdim(f64::NAN, 1.0).is_nan());
+    assert!(scalar::fdimf(1.0, f32::NAN).is_nan());
+}
+
+#[test]
+fn ieee_remainder_and_quotient_bits() {
+    let large = (1u128 << 80) as f64;
+    for (x, y, r, low) in [
+        (5.0, 2.0, 1.0f64, 2),
+        (7.0, 2.0, -1.0, 4),
+        (7.0, -2.0, -1.0, -4),
+        (-7.0, -2.0, 1.0, 4),
+        (-4.0, 2.0, -0.0, -2),
+        (large, 3.0, 1.0, 5),
+        (-large, 3.0, -1.0, -5),
+    ] {
+        let (rem, q) = scalar::remquo(x, y);
+        let (remf, qf) = scalar::remquof(x as f32, y as f32);
+        assert_eq!(q % 8, low);
+        assert_eq!(qf % 8, low);
+        assert_eq!(rem.to_bits(), r.to_bits());
+        assert_eq!(remf.to_bits(), (r as f32).to_bits());
+        assert_eq!(scalar::remainder(x, y).to_bits(), rem.to_bits());
+        assert_eq!(
+            scalar::remainderf(x as f32, y as f32).to_bits(),
+            remf.to_bits()
+        );
+    }
+    assert!(scalar::remainder(1.0, 0.0).is_nan());
+    assert!(scalar::remainderf(f32::INFINITY, 2.0).is_nan());
+}
+
+#[test]
+fn binary_math_ieee_edges() {
+    use self::scalar::{frexp, frexpf, ldexp, ldexpf, logb, modf, modff};
+    assert_eq!(ldexp(f64::from_bits(1), 1074), 1.0);
+    assert_eq!(ldexpf(f32::from_bits(1), 149), 1.0);
+    assert_eq!(ldexp(-0.0, i32::MAX).to_bits(), (-0.0f64).to_bits());
+    assert_eq!(ldexpf(f32::NEG_INFINITY, i32::MIN), f32::NEG_INFINITY);
+    assert_eq!(modf(f64::NEG_INFINITY).0.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(modff(-1.0).0.to_bits(), (-0.0f32).to_bits());
+    assert_eq!(logb(f64::from_bits(1024.0f64.to_bits() - 1)), 9.0);
+    assert_eq!(logb(f64::from_bits(1)), -1074.0);
+    assert!(frexp(f64::NAN).0.is_nan());
+    assert_eq!(frexpf(f32::INFINITY).0, f32::INFINITY);
+    for x in [f64::from_bits(1), f64::MIN_POSITIVE, f64::MAX, -f64::MAX] {
+        let (m, e) = frexp(x);
+        assert!((0.5..1.0).contains(&m.abs()));
+        assert_eq!(ldexp(m, e).to_bits(), x.to_bits());
+    }
+    for x in [f32::from_bits(1), f32::MIN_POSITIVE, f32::MAX, -f32::MAX] {
+        let (m, e) = frexpf(x);
+        assert!((0.5..1.0).contains(&m.abs()));
+        assert_eq!(ldexpf(m, e).to_bits(), x.to_bits());
+    }
+}

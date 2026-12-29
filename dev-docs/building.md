@@ -35,7 +35,7 @@ Of course, we aspire to have cross-compilation work cleanly for all platforms, b
 
 You need [git](https://git-scm.com/), [the Rust toolchain](https://www.rust-lang.org/tools/install), [CMake](https://cmake.org/), and your platform's standard C and C++ compilers.
 
-First check out the git repo with `git clone`. Also make sure you get the submodules (`git submodule update --init` should be enough). (**If you intend to make commits**, you please also read the “Setting up the repo” section of [the contributing guide](CONTRIBUTING.md).)
+First check out the git repo with `git clone`. Also make sure you get the submodules (`git submodule update --init` should be enough). (**If you intend to make commits**, please also read [the contributing guide](../CONTRIBUTING.md).)
 
 There is one special external dependency, Boost:
 
@@ -101,5 +101,13 @@ cargo ndk -t arm64-v8a build
 The `PomeHLE_dylibs` directory contains files that the resulting binary will need at runtime, so you'll need to copy it if you want to distribute the result. You also should include the license files.
 
 PomeHLE bundles no fonts: text is drawn with fonts the app itself provides or with fonts the host operating system already has installed.
+
+## On-device testing notes (on-demand reference)
+
+Not auto-loaded into agent context; kept here because the 18-trial ablation tested script maintenance only and did not evaluate physical-device interaction rules:
+
+- Installing test APKs on a connected device is allowed without separate confirmation.
+- Limit device UI actions to two taps per task without user help.
+- When the game is paused, capture gameplay with **Screenshot** in PomeHLE's pause menu and leave the game paused.
 
 If you're building PomeHLE for the purpose of contributing, you might want to generate HTML documentation with `cargo doc --workspace --no-deps --open`. The code has been extensively commented with `cargo doc` in mind.

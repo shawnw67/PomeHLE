@@ -61,6 +61,9 @@ pub(super) struct CALayerHostObject {
     pub(super) drawable_properties: id,
     /// For CAEAGLLayer only (internal state for compositor)
     pub(super) presented_pixels: Option<(Vec<u8>, u32, u32)>,
+    /// For CAEAGLLayer only: last time this layer was direct-presented by an
+    /// `EAGLContext` without going through CPU pixel readback.
+    pub(super) last_direct_present: Option<std::time::Instant>,
     /// Internal, only exposed when calling `drawLayer:inContext:`
     pub(super) cg_context: Option<CGContextRef>,
     /// Internal state for compositor
@@ -160,6 +163,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         contents: nil,
         drawable_properties: nil,
         presented_pixels: None,
+        last_direct_present: None,
         cg_context: None,
         gles_texture: None,
         gles_texture_is_up_to_date: false,

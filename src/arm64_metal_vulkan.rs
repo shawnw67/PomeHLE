@@ -31,6 +31,8 @@ use crate::objc64::Objc64Runtime;
 
 use self::vk_state::{DrawCall, ReflectedBlock, RenderPassKey, StageTexture, VkState};
 
+#[cfg(test)]
+mod gpu_tests;
 mod vk_state;
 
 const HANDLE_BASE: u64 = 0x50_0000_0000;
@@ -61,16 +63,7 @@ struct BufferData {
 
 #[derive(Clone, Debug)]
 struct TextureData {
-    width: u32,
-    height: u32,
-    depth: u32,
-    mip_levels: u32,
-    array_length: u32,
-    sample_count: u32,
-    pixel_format: u32,
-    texture_type: u32,
-    storage_mode: u32,
-    usage: u32,
+    desc: TexDesc,
     vk_image: u64,
     vk_view: u64,
     vk_memory: u64,
@@ -81,19 +74,26 @@ struct TextureData {
     vk_is_depth: bool,
 }
 
+// A texture owns an immutable snapshot, independent of subsequent descriptor edits.
+impl std::ops::Deref for TextureData {
+    type Target = TexDesc;
+    fn deref(&self) -> &TexDesc {
+        &self.desc
+    }
+}
+
 impl TextureData {
     fn from_desc(d: &TexDesc) -> Self {
         Self {
-            width: d.width.max(1),
-            height: d.height.max(1),
-            depth: d.depth.max(1),
-            mip_levels: d.mip_levels.max(1),
-            array_length: d.array_length.max(1),
-            sample_count: d.sample_count.max(1),
-            pixel_format: d.pixel_format,
-            texture_type: d.texture_type,
-            storage_mode: d.storage_mode,
-            usage: d.usage,
+            desc: TexDesc {
+                width: d.width.max(1),
+                height: d.height.max(1),
+                depth: d.depth.max(1),
+                mip_levels: d.mip_levels.max(1),
+                array_length: d.array_length.max(1),
+                sample_count: d.sample_count.max(1),
+                ..*d
+            },
             vk_image: 0,
             vk_view: 0,
             vk_memory: 0,
@@ -282,18 +282,31 @@ struct CompiledShader {
     ubo_plans: Vec<UboPlan>,
     /// Pre-sorted, deduplicated texture slot indices (<16) for this stage.
     tex_indices: Vec<u32>,
+    /// Vertex stage observes gl_VertexIndex/gl_BaseVertex.
+    uses_vertex_index: bool,
+    /// Vertex stage observes gl_InstanceIndex/gl_BaseInstance.
+    uses_instance_index: bool,
 }
 
 #[derive(Clone, Debug)]
 struct PipelineState {
-    vertex: CompiledShader,
-    fragment: CompiledShader,
+    vertex: Arc<CompiledShader>,
+    fragment: Arc<CompiledShader>,
     attrs: Vec<VertexAttrBinding>,
     layouts: HashMap<u32, VertexLayoutDesc>,
     blend: BlendState,
     depth_format: u32,
     stencil_format: u32,
     sample_count: u32,
+}
+
+/// Value snapshot retained by the encoder, even if the guest changes or
+/// releases either the descriptor or the original stencil objects.
+#[derive(Clone, Copy, Debug)]
+struct DepthState {
+    compare: u32,
+    write: bool,
+    faces: [Option<StencilDesc>; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -304,7 +317,7 @@ struct EncoderData {
     target_h: u32,
     has_depth: bool,
     pipeline: u64,
-    depth_state: u64,
+    depth_state: Option<DepthState>,
     vb_binds: [(u64, u64); 16],
     fb_binds: [(u64, u64); 16],
     vt_textures: [u64; 16],
@@ -319,7 +332,7 @@ struct EncoderData {
     winding: u32,
     depth_bias: [f32; 3],
     blend_color: [f32; 4],
-    stencil_ref: u32,
+    stencil_ref: [u32; 2],
     triangle_fill: u32,
     vk_cmd: u64,
     vk_render_pass: u64,
@@ -341,7 +354,7 @@ impl EncoderData {
             target_h: h,
             has_depth: false,
             pipeline: 0,
-            depth_state: 0,
+            depth_state: None,
             vb_binds: [(0, 0); 16],
             fb_binds: [(0, 0); 16],
             vt_textures: [0; 16],
@@ -356,7 +369,7 @@ impl EncoderData {
             winding: 0,
             depth_bias: [0.0; 3],
             blend_color: [0.0; 4],
-            stencil_ref: 0,
+            stencil_ref: [0; 2],
             triangle_fill: 0,
             vk_cmd: 0,
             vk_render_pass: 0,
@@ -371,12 +384,12 @@ impl EncoderData {
 
 #[derive(Clone, Debug)]
 struct LibraryData {
-    shader: CompiledShader,
+    shader: Arc<CompiledShader>,
 }
 
 #[derive(Clone, Debug)]
 struct FunctionData {
-    shader: CompiledShader,
+    shader: Arc<CompiledShader>,
     name: String,
 }
 
@@ -396,7 +409,7 @@ enum Obj {
     RenderPipeline(Arc<PipelineState>),
     PipelineColorAttachment(BlendState),
     DepthStencilDesc(DepthDesc),
-    DepthStencilState(DepthDesc),
+    DepthStencilState(DepthState),
     StencilDesc(StencilDesc),
     SamplerDesc(SamplerDesc),
     SamplerState(SamplerDesc),
@@ -454,6 +467,9 @@ pub struct HostMetal {
     frame_draws: u64,
     frame_no: u64,
     shader_counter: u32,
+    // Source uniquely determines translation under this backend's fixed dialect.
+    // Keep a small MRU of immutable artifacts across release/recreate cycles.
+    shader_cache: std::collections::VecDeque<(String, Arc<CompiledShader>)>,
     draw_log_budget: u32,
     screen_tex: u64,
     unknown_selectors: HashSet<String>,
@@ -505,52 +521,10 @@ impl HostMetal {
             draw_trace,
             frame_trace,
             dump_shaders,
-            objects: HashMap::new(),
-            classes: HashMap::new(),
-            host_objects: HashSet::new(),
-            alias: HashMap::new(),
-            next_handle: 1,
-            shadow_next: SHADOW_BASE,
-            shadow_free: Vec::new(),
-            latest_frame: None,
-            pending_swapchain_present: None,
-            completed_block_queue: Vec::new(),
-            object_refs: HashMap::new(),
-            released_objects: Vec::new(),
-            autorelease_pools: vec![Vec::new()],
-            dbg_pool_push: 0,
-            dbg_pool_pop: 0,
-            dbg_autoreleased: 0,
-            dbg_buf_created: 0,
-            dbg_retained: 0,
-            dbg_released: 0,
-            buffer_last_use: HashMap::new(),
-            transient_last_use: HashMap::new(),
-            pending_texture_destroy: Vec::new(),
-            dbg_objc_stats: String::new(),
-            device_token: 0,
-            frame_draws: 0,
-            frame_no: 0,
-            shader_counter: 0,
             draw_log_budget: 40,
-            screen_tex: 0,
-            unknown_selectors: HashSet::new(),
-            warned_formats: HashSet::new(),
-            warned_vertex_formats: HashSet::new(),
             vk: Some(vk),
-            drawable_pool: None,
             prof: std::env::var("POMEHLE_ARM64_VK_PROFILE").as_deref() == Ok("1"),
-            prof_start: Instant::now(),
-            prof_frames: 0,
-            prof_draws: 0,
-            prof_encode: 0.0,
-            prof_submit: 0.0,
-            prof_readback: 0.0,
-            prof_desc_allocs: 0,
-            prof_upload_bytes: 0,
-            prof_staging_allocs: 0,
-            prof_cmd_allocs: 0,
-            prof_dyn_bytes: 0,
+            ..Self::new_disabled()
         })
     }
 
@@ -589,6 +563,7 @@ impl HostMetal {
             frame_draws: 0,
             frame_no: 0,
             shader_counter: 0,
+            shader_cache: Default::default(),
             draw_log_budget: 0,
             screen_tex: 0,
             unknown_selectors: HashSet::new(),
@@ -630,6 +605,12 @@ impl HostMetal {
                 | Obj::Encoder(_)
                 | Obj::PipelineColorAttachment(_)
         );
+        if matches!(
+            obj,
+            Obj::DepthStencilDesc(_) | Obj::StencilDesc(_) | Obj::DepthStencilState(_)
+        ) {
+            self.object_refs.insert(token, 1);
+        }
         self.objects.insert(token, obj);
         if transient {
             self.transient_last_use.insert(token, self.frame_no);
@@ -734,11 +715,7 @@ impl HostMetal {
             "MTLRenderPassDescriptor" => {
                 let mut colors = Vec::new();
                 for _ in 0..8u8 {
-                    let att = self.new_obj(Obj::Attachment(AttachmentData {
-                        kind: 0,
-                        clear_color: [0.0, 0.0, 0.0, 1.0],
-                        ..Default::default()
-                    }));
+                    let att = self.new_obj(Obj::Attachment(AttachmentData::default()));
                     colors.push(att);
                 }
                 for &att in &colors {
@@ -748,7 +725,6 @@ impl HostMetal {
                 self.object_refs.insert(color_array, 1);
                 let depth = self.new_obj(Obj::Attachment(AttachmentData {
                     kind: 1,
-                    clear_depth: 1.0,
                     ..Default::default()
                 }));
                 self.object_refs.insert(depth, 1);
@@ -763,14 +739,9 @@ impl HostMetal {
                     stencil_attachment: stencil,
                 })
             }
-            "MTLRenderPassColorAttachmentDescriptor" => Obj::Attachment(AttachmentData {
-                kind: 0,
-                clear_color: [0.0, 0.0, 0.0, 1.0],
-                ..Default::default()
-            }),
+            "MTLRenderPassColorAttachmentDescriptor" => Obj::Attachment(AttachmentData::default()),
             "MTLRenderPassDepthAttachmentDescriptor" => Obj::Attachment(AttachmentData {
                 kind: 1,
-                clear_depth: 1.0,
                 ..Default::default()
             }),
             "MTLRenderPassStencilAttachmentDescriptor" => {
@@ -779,26 +750,19 @@ impl HostMetal {
             "MTLRenderPipelineDescriptor" => {
                 let mut colors = Vec::new();
                 for _ in 0..8 {
-                    let att = self.new_obj(Obj::PipelineColorAttachment(BlendState {
-                        write_mask: 0xf,
-                        ..Default::default()
-                    }));
+                    let att = self.new_obj(Obj::PipelineColorAttachment(BlendState::default()));
                     colors.push(att);
                 }
                 let color_array = self.new_obj(Obj::ObjectArray(colors));
                 Obj::RenderPipelineDesc(PipelineDescData {
                     color_array,
-                    sample_count: 1,
                     ..Default::default()
                 })
             }
             "MTLRenderPipelineColorAttachmentDescriptor" => {
-                Obj::PipelineColorAttachment(BlendState {
-                    write_mask: 0xf,
-                    ..Default::default()
-                })
+                Obj::PipelineColorAttachment(BlendState::default())
             }
-            "MTLTextureDescriptor" => Obj::TexDesc(TexDesc::new()),
+            "MTLTextureDescriptor" => Obj::TexDesc(TexDesc::default()),
             "MTLSamplerDescriptor" => Obj::SamplerDesc(SamplerDesc::new()),
             "MTLDepthStencilDescriptor" => Obj::DepthStencilDesc(DepthDesc::default()),
             "MTLStencilDescriptor" => Obj::StencilDesc(StencilDesc::default()),
@@ -811,11 +775,7 @@ impl HostMetal {
                 })
             }
             "MTLVertexAttributeDescriptor" => Obj::VertexAttrDesc(VertexAttrDesc::default()),
-            "MTLVertexBufferLayoutDescriptor" => Obj::VertexLayoutDesc(VertexLayoutDesc {
-                stride: 0,
-                step_function: 1,
-                step_rate: 1,
-            }),
+            "MTLVertexBufferLayoutDescriptor" => Obj::VertexLayoutDesc(VertexLayoutDesc::default()),
             "MTLCompileOptions" => Obj::CompileOptions,
             "CAMetalLayer" => Obj::Layer(LayerData {
                 pixel_format: 80,
@@ -901,14 +861,9 @@ impl HostMetal {
             this.new_obj(Obj::Texture(TextureData::from_desc(&TexDesc {
                 width,
                 height,
-                mip_levels: 1,
-                array_length: 1,
-                sample_count: 1,
                 pixel_format: format,
-                texture_type: 2,
-                storage_mode: 0,
                 usage: 5,
-                ..TexDesc::new()
+                ..TexDesc::default()
             })))
         };
         let first = make(self);
@@ -1031,6 +986,7 @@ impl HostMetal {
                 | Some(Obj::RenderPipelineDesc(_))
                 | Some(Obj::PipelineColorAttachment(_))
                 | Some(Obj::DepthStencilDesc(_))
+                | Some(Obj::DepthStencilState(_))
                 | Some(Obj::StencilDesc(_))
                 | Some(Obj::SamplerDesc(_))
                 | Some(Obj::RenderPassDesc(_))
@@ -1079,6 +1035,11 @@ impl HostMetal {
             Obj::Texture(t) => {
                 if !self.is_pooled_texture(token) && t.vk_image != 0 {
                     self.pending_texture_destroy.push((self.frame_no, t));
+                }
+            }
+            Obj::DepthStencilDesc(d) => {
+                for face in d.faces {
+                    self.release_host_object(face);
                 }
             }
             Obj::Attachment(d) => {
@@ -1217,26 +1178,11 @@ impl HostMetal {
             return None;
         }
         let n = len.min(data.length - start);
-        let addr = data.guest_ptr + offset;
+        let addr = data.guest_ptr.checked_add(offset)?;
         if let Some(slice) = mem.native_slice(addr, n) {
             return Some(Cow::Borrowed(slice));
         }
         mem.read_bytes(addr, n).map(Cow::Owned)
-    }
-
-    fn read_buffer_bytes(
-        &self,
-        token: u64,
-        offset: u64,
-        len: usize,
-        mem: &Mem64,
-    ) -> Option<Vec<u8>> {
-        let slice = Self::read_buffer_slice(&self.objects, token, offset, len, mem)?;
-        let mut out = slice.into_owned();
-        if out.len() < len {
-            out.resize(len, 0);
-        }
-        Some(out)
     }
 
     fn create_internal_buffer(&mut self, bytes: Vec<u8>) -> u64 {
@@ -1398,22 +1344,26 @@ impl HostMetal {
                     let token = self.allocate_instance("MTLVertexDescriptor").unwrap_or(0);
                     return reply(token);
                 }
-                "texture2DDescriptorWithPixelFormat:width:height:mipmapped:" => {
-                    let w = a1 as u32;
-                    let h = a2 as u32;
-                    let mips = if a3 != 0 {
-                        32 - (w.max(h).max(1)).leading_zeros() + 1
+                "texture2DDescriptorWithPixelFormat:width:height:mipmapped:"
+                | "textureCubeDescriptorWithPixelFormat:size:mipmapped:" => {
+                    let width = a1 as u32;
+                    let (texture_type, height, mapped) = if selector.starts_with("textureCube") {
+                        (5, width, a2)
                     } else {
-                        1
+                        (2, a2 as u32, a3)
                     };
-                    let token = self.new_obj(Obj::TexDesc(TexDesc {
-                        width: w,
-                        height: h,
-                        mip_levels: mips,
+                    return reply(self.new_obj(Obj::TexDesc(TexDesc {
+                        width,
+                        height,
+                        texture_type,
+                        mip_levels: if mapped != 0 {
+                            TexDesc::mip_count(width, height, 1)
+                        } else {
+                            1
+                        },
                         pixel_format: a0 as u32,
-                        ..TexDesc::new()
-                    }));
-                    return reply(token);
+                        ..TexDesc::default()
+                    })));
                 }
                 "init" => return reply(receiver),
                 "initialize" => return reply(0),
@@ -1529,11 +1479,18 @@ impl HostMetal {
                     return reply(token);
                 }
                 "newDepthStencilStateWithDescriptor:" => {
-                    let desc = match self.objects.get(&a0) {
-                        Some(Obj::DepthStencilDesc(d)) => d.clone(),
-                        _ => DepthDesc::default(),
+                    let Some(Obj::DepthStencilDesc(d)) = self.objects.get(&a0) else {
+                        return Err("invalid depth/stencil descriptor".into());
                     };
-                    let token = self.new_obj(Obj::DepthStencilState(desc));
+                    let state = DepthState {
+                        compare: d.compare,
+                        write: d.write,
+                        faces: d.faces.map(|token| match self.objects.get(&token) {
+                            Some(Obj::StencilDesc(s)) => Some(*s),
+                            _ => None,
+                        }),
+                    };
+                    let token = self.new_obj(Obj::DepthStencilState(state));
                     return reply(token);
                 }
                 "newLibraryWithSource:options:error:" => {
@@ -1782,6 +1739,43 @@ impl HostMetal {
         _mem: &mut Mem64,
     ) -> Result<Option<MetalReply>, String> {
         let a0 = args.first().copied().unwrap_or(0);
+        // MTLDepthStencilDescriptor owns copies. A getter returns the same
+        // mutable child until reassignment. Assigning nil resets the face.
+        if let Some(Obj::DepthStencilDesc(d)) = self.objects.get(&receiver) {
+            let index = match selector {
+                "setFrontFaceStencil:" | "frontFaceStencil" => Some(0),
+                "setBackFaceStencil:" | "backFaceStencil" => Some(1),
+                _ => None,
+            };
+            if let Some(i) = index {
+                let old = d.faces[i];
+                let set = selector.ends_with(':');
+                if !set && old != 0 {
+                    return Ok(Some(MetalReply {
+                        x0: old,
+                        ..Default::default()
+                    }));
+                }
+                let face = if set && a0 != 0 {
+                    let Some(Obj::StencilDesc(face)) = self.objects.get(&a0) else {
+                        return Err("invalid stencil face".into());
+                    };
+                    *face
+                } else {
+                    StencilDesc::default()
+                };
+                let child = self.new_obj(Obj::StencilDesc(face));
+                let Some(Obj::DepthStencilDesc(d)) = self.objects.get_mut(&receiver) else {
+                    unreachable!()
+                };
+                d.faces[i] = child;
+                self.release_host_object(old);
+                return Ok(Some(MetalReply {
+                    x0: if set { 0 } else { child },
+                    ..Default::default()
+                }));
+            }
+        }
         // Handle refcounted attachment texture setters before taking a single
         // mutable borrow of self.objects.
         if matches!(selector, "setTexture:" | "setResolveTexture:") {
@@ -2079,120 +2073,101 @@ impl HostMetal {
                 ..Default::default()
             })
         };
+        let Some(Obj::Texture(texture)) = self.objects.get(&receiver) else {
+            return self.unimplemented(selector, receiver);
+        };
+        if let Some(value) = texture.property(selector) {
+            return reply(value);
+        }
         match selector {
-            "textureType" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.texture_type as u64);
-                }
-            }
-            "sampleCount" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.sample_count as u64);
-                }
-            }
-            "storageMode" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.storage_mode as u64);
-                }
-            }
-            "pixelFormat" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.pixel_format as u64);
-                }
-            }
-            "width" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.width as u64);
-                }
-            }
-            "height" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.height as u64);
-                }
-            }
-            "mipmapLevelCount" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.mip_levels as u64);
-                }
-            }
-            "arrayLength" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.vk_layers.max(1) as u64);
-                }
-            }
-            "replaceRegion:mipmapLevel:withBytes:bytesPerRow:" => {
+            "replaceRegion:mipmapLevel:withBytes:bytesPerRow:"
+            | "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:" => {
+                let (slice, address, row, image) = if selector.contains(":slice:") {
+                    (a2 as u32, a3, a4, a5)
+                } else {
+                    (0, a2, a3, 0)
+                };
                 let region = read_region(mem, a0)?;
-                let row = a3 as usize;
-                let rows = region.size[1].max(1) as usize;
-                let len = row.saturating_mul(rows);
-                let pixels = mem
-                    .read_bytes(a2, len)
-                    .ok_or_else(|| format!("replaceRegion: unreadable {len} bytes at {a2:#x}"))?;
-                self.upload_region(receiver, 0, a1 as u32, region, &pixels, row)?;
-                return reply(0);
-            }
-            "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:" => {
-                let region = read_region(mem, a0)?;
-                let row = a4 as usize;
-                let rows = region.size[1].max(1) as usize;
-                let len = row.saturating_mul(rows);
-                let pixels = mem.read_bytes(a3, len).ok_or_else(|| {
-                    format!("replaceRegion(slice): unreadable {len} bytes at {a3:#x}")
-                })?;
-                self.upload_region(receiver, a2 as u32, a1 as u32, region, &pixels, row)?;
-                return reply(0);
-            }
-            "getBytes:bytesPerRow:fromRegion:mipmapLevel:" => {
-                if self.textrace {
-                    log!("[textrace] getBytes tex={receiver:#x} bpr={a1} region={a2:#x}");
+                let rows = region.layout(texture, row, image)?;
+                let len = rows.span;
+                if len == 0 {
+                    return reply(0);
                 }
-                let region = read_region(mem, a2)?;
-                let row = a1 as usize;
-                let pixels = self.read_texture_region(receiver, region, row)?;
-                let _ = mem.write_bytes(a0, &pixels);
+                let invalid = || format!("replaceRegion: unreadable {len} bytes at {address:#x}");
+                let pixels = if mem.is_native() {
+                    Cow::Borrowed(mem.native_slice(address, len).ok_or_else(invalid)?)
+                } else {
+                    if len > mem.mapped_pages().saturating_mul(crate::mem64::PAGE_SIZE) {
+                        return Err(invalid());
+                    }
+                    Cow::Owned(mem.read_bytes(address, len).ok_or_else(invalid)?)
+                };
+                self.upload_region(receiver, slice, a1 as u32, region, &pixels, rows)?;
                 return reply(0);
             }
-            "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:" => {
+            "getBytes:bytesPerRow:fromRegion:mipmapLevel:"
+            | "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:" => {
+                let (region, level, slice, image) = if selector.ends_with("slice:") {
+                    (a3, a4, a5, a2)
+                } else {
+                    (a2, a3, 0, 0)
+                };
                 if self.textrace {
-                    log!("[textrace] getBytes(slice) tex={receiver:#x} bpr={a1}");
+                    log!("[textrace] getBytes tex={receiver:#x} bpr={a1} region={region:#x} level={level} slice={slice}");
                 }
-                let region = read_region(mem, a3)?;
-                let row = a1 as usize;
-                let pixels = self.read_texture_region(receiver, region, row)?;
-                let _ = mem.write_bytes(a0, &pixels);
+                let region = read_region(mem, region)?;
+                let rows = region.layout(texture, a1, image)?;
+                if rows.span == 0 {
+                    return reply(0);
+                }
+                a0.checked_add(rows.span as u64 - 1)
+                    .ok_or("getBytes address overflow")?;
+                let alpha = texture.pixel_format == 1;
+                let Some(Obj::Texture(t)) = self.objects.get_mut(&receiver) else {
+                    unreachable!()
+                };
+                self.vk
+                    .as_mut()
+                    .ok_or("vulkan not initialized")?
+                    .with_readback(
+                        t,
+                        slice as u32,
+                        level as u32,
+                        region,
+                        |raw, pitch, height| {
+                            let active = if alpha { pitch / 4 } else { pitch };
+                            let mut channel = Vec::new();
+                            // Never overwrite guest padding, including after the last row.
+                            if !alpha && rows.packed(pitch, height, raw.len()) {
+                                return mem.write_bytes(a0, raw).ok_or_else(|| {
+                                    format!("getBytes: unwritable buffer at {a0:#x}")
+                                });
+                            }
+                            for (i, row) in raw.chunks_exact(pitch).enumerate() {
+                                let row = if alpha {
+                                    channel.clear();
+                                    channel.extend(row.chunks_exact(4).map(|pixel| pixel[3]));
+                                    channel.as_slice()
+                                } else {
+                                    row
+                                };
+                                let addr = a0 + rows.offset(i, height) as u64;
+                                mem.write_bytes(addr, &row[..active.min(rows.row)])
+                                    .ok_or_else(|| {
+                                        format!("getBytes: unwritable row at {addr:#x}")
+                                    })?;
+                            }
+                            Ok(())
+                        },
+                    )?;
                 return reply(0);
             }
             "setLabel:" => return reply(0),
             "heap" => return reply(0),
             "setPurgeableState:" => return reply(a0),
-            "width" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.width as u64);
-                }
-            }
-            "height" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.height as u64);
-                }
-            }
-            "mipmapLevelCount" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.mip_levels as u64);
-                }
-            }
-            "arrayLength" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.array_length as u64);
-                }
-            }
-            "pixelFormat" => {
-                if let Some(Obj::Texture(t)) = self.objects.get(&receiver) {
-                    return reply(t.pixel_format as u64);
-                }
-            }
             _ => {}
         }
-        let _ = (a5, stack_sp);
+        let _ = stack_sp;
         self.unimplemented(selector, receiver)
     }
 
@@ -2203,10 +2178,13 @@ impl HostMetal {
         level: u32,
         region: Region,
         pixels: &[u8],
-        bytes_per_row: usize,
+        rows: ImageRows,
     ) -> Result<(), String> {
-        let mut t = self.get_texture_clone(tex_token)?;
-        if self.textrace && (region.size[0] * region.size[1]) <= 20000 {
+        let Some(Obj::Texture(t)) = self.objects.get_mut(&tex_token) else {
+            return Err(format!("texture token {tex_token:#x} missing"));
+        };
+        if self.textrace && region.size[0].saturating_mul(region.size[1]) <= 20000 {
+            let bytes_per_row = rows.row;
             let head: Vec<String> = pixels.iter().take(12).map(|b| format!("{b:02x}")).collect();
             log!(
                 "[textrace] upload tex={tex_token:#x} lvl={level} slice={slice} org=({},{}) size=({}x{}) bpr={bytes_per_row} fmt={} bytes={} head={}",
@@ -2214,30 +2192,7 @@ impl HostMetal {
             );
         }
         let vk = self.vk.as_mut().ok_or("vulkan not initialized")?;
-        vk.upload_texture_region(&mut t, slice, level, region, pixels, bytes_per_row)?;
-        if let Some(Obj::Texture(slot)) = self.objects.get_mut(&tex_token) {
-            *slot = t;
-        }
-        Ok(())
-    }
-
-    fn read_texture_region(
-        &mut self,
-        tex_token: u64,
-        region: Region,
-        row: usize,
-    ) -> Result<Vec<u8>, String> {
-        let mut t = self.get_texture_clone(tex_token)?;
-        let w = region.size[0].max(1) as usize;
-        let h = region.size[1].max(1) as usize;
-        let mut out = vec![0u8; row * h];
-        let vk = self.vk.as_mut().ok_or("vulkan not initialized")?;
-        vk.read_texture_region(&mut t, region, row, &mut out)?;
-        if let Some(Obj::Texture(slot)) = self.objects.get_mut(&tex_token) {
-            *slot = t;
-        }
-        let _ = w;
-        Ok(out)
+        vk.upload_texture_region(t, slice, level, region, pixels, rows)
     }
 
     unsafe fn create_library(&mut self, source: &str) -> Result<MetalReply, String> {
@@ -2249,15 +2204,17 @@ impl HostMetal {
         })
     }
 
-    unsafe fn compile_shader(&mut self, source: &str) -> Result<CompiledShader, String> {
+    fn compile_shader(&mut self, source: &str) -> Result<Arc<CompiledShader>, String> {
+        if let Some(i) = self.shader_cache.iter().position(|(s, _)| s == source) {
+            let entry = self.shader_cache.remove(i).unwrap();
+            let shader = Arc::clone(&entry.1);
+            self.shader_cache.push_front(entry);
+            return Ok(shader);
+        }
         let index = self.shader_counter;
         let stage = translate_msl(source, false, Dialect::Vulkan450)
             .map_err(|e| format!("MSL→Vulkan GLSL failed (shader {index}): {e}"))?;
-        let spv = self
-            .vk
-            .as_ref()
-            .ok_or("vulkan not initialized")?
-            .compile_stage(&stage)?;
+        let (spv, blocks) = VkState::compile_stage(&stage)?;
         self.shader_counter = self.shader_counter.wrapping_add(1);
         if self.dump_shaders {
             let dir = std::path::Path::new("/tmp/pme_shaders");
@@ -2278,11 +2235,6 @@ impl HostMetal {
                 stage.varyings.len()
             );
         }
-        let blocks = self
-            .vk
-            .as_ref()
-            .map(|vk| vk.reflect_uniform_blocks(&stage))
-            .unwrap_or_default();
         let ubo_plans = compile_ubo_plans(&stage, &blocks);
         let mut tex_indices: Vec<u32> = stage
             .textures
@@ -2292,12 +2244,22 @@ impl HostMetal {
             .collect();
         tex_indices.sort_unstable();
         tex_indices.dedup();
-        Ok(CompiledShader {
+        let uses_vertex_index = stage.is_vertex && glsl_uses_vertex_index(&stage.glsl);
+        let uses_instance_index = stage.is_vertex && glsl_uses_instance_index(&stage.glsl);
+        let shader = Arc::new(CompiledShader {
             stage,
             spv,
             ubo_plans,
             tex_indices,
-        })
+            uses_vertex_index,
+            uses_instance_index,
+        });
+        if source.len() + shader.stage.glsl.len() + shader.spv.len() * 4 <= 256 * 1024 {
+            self.shader_cache.truncate(31);
+            self.shader_cache
+                .push_front((source.to_owned(), Arc::clone(&shader)));
+        }
+        Ok(shader)
     }
 
     unsafe fn create_pipeline(&mut self, desc_token: u64) -> Result<u64, String> {
@@ -2339,7 +2301,7 @@ impl HostMetal {
                     let Some(Obj::VertexLayoutDesc(layout)) = self.objects.get(token) else {
                         continue;
                     };
-                    layouts.insert(index as u32, layout.clone());
+                    layouts.insert(index as u32, *layout);
                 }
             }
         }
@@ -2347,12 +2309,9 @@ impl HostMetal {
         if let Some(Obj::ObjectArray(items)) = self.objects.get(&desc.color_array) {
             if let Some(&first) = items.first() {
                 if let Some(Obj::PipelineColorAttachment(b)) = self.objects.get(&first) {
-                    blend = b.clone();
+                    blend = *b;
                 }
             }
-        }
-        if blend.write_mask == 0 {
-            blend.write_mask = 0xf;
         }
         let state = PipelineState {
             vertex,
@@ -2406,56 +2365,47 @@ impl HostMetal {
         let target_w = color_tex.width;
         let target_h = color_tex.height;
 
-        let mut depth_att = AttachmentData::default();
-        let mut depth_tex_token = 0u64;
-        if let Some(Obj::Attachment(a)) = self.objects.get(&pass.depth_attachment) {
-            depth_att = a.clone();
-            depth_tex_token = a.texture;
-        }
-        if depth_tex_token == 0 {
-            if let Some(Obj::Attachment(a)) = self.objects.get(&pass.stencil_attachment) {
-                if a.texture != 0 {
-                    depth_att = a.clone();
-                    depth_tex_token = a.texture;
-                }
-            }
-        }
-        let mut has_depth = false;
-        if depth_tex_token != 0 {
-            self.ensure_texture_token(depth_tex_token)?;
-            has_depth = true;
-        }
-
-        let key = RenderPassKey {
-            color_format: color_tex.vk_format,
-            color_load: map_load_op(color_att.load_action),
-            color_store: map_store_op(color_att.store_action),
-            depth_format: if has_depth {
-                let dtex = self.get_texture_clone(depth_tex_token)?;
-                dtex.vk_format
-            } else {
-                vk::Format::UNDEFINED.as_raw()
-            },
-            depth_load: map_load_op(depth_att.load_action),
-            depth_store: map_store_op(depth_att.store_action),
+        let attachment = |token| match self.objects.get(&token) {
+            Some(Obj::Attachment(a)) => a.clone(),
+            _ => AttachmentData::default(),
         };
-        let mut clear_color = [
-            color_att.clear_color[0] as f32,
-            color_att.clear_color[1] as f32,
-            color_att.clear_color[2] as f32,
-            color_att.clear_color[3] as f32,
-        ];
-        if color_att.load_action == 0 {
-            clear_color = [0.0; 4];
-        }
-        let clear_depth = depth_att.clear_depth as f32;
-        let clear_stencil = depth_att.clear_stencil;
-
+        let depth = attachment(pass.depth_attachment);
+        let stencil = attachment(pass.stencil_attachment);
+        // Vulkan binds one depth/stencil view. Preserve separate Metal load
+        // actions when both descriptors refer to the same packed texture.
+        let depth_tex_token = if depth.texture != 0 {
+            depth.texture
+        } else {
+            stencil.texture
+        };
+        let has_depth = depth_tex_token != 0;
         let depth_tex_opt = if has_depth {
+            self.ensure_texture_token(depth_tex_token)?;
             Some(self.get_texture_clone(depth_tex_token)?)
         } else {
             None
         };
+        let key = RenderPassKey {
+            color_format: color_tex.vk_format,
+            color_load: map_load_op(color_att.load_action),
+            depth_format: depth_tex_opt
+                .as_ref()
+                .map_or(vk::Format::UNDEFINED.as_raw(), |t| t.vk_format),
+            depth_load: if depth.texture != 0 {
+                map_load_op(depth.load_action)
+            } else {
+                vk::AttachmentLoadOp::LOAD
+            },
+            stencil_load: if has_depth && stencil.texture == depth_tex_token {
+                map_load_op(stencil.load_action)
+            } else {
+                vk::AttachmentLoadOp::LOAD
+            },
+        };
+        let clear_color = color_att.clear_color.map(|c| c as f32);
+        let clear_depth = depth.clear_depth as f32;
+        let clear_stencil = stencil.clear_stencil;
+
         let vk = self.vk.as_mut().ok_or("vulkan not initialized")?;
         let bp = vk.begin_render_pass(
             &key,
@@ -2559,88 +2509,22 @@ impl HostMetal {
         };
         if is_blit {
             match selector {
-                "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:" =>
-                {
-                    let src_buf = a0;
-                    if matches!(self.objects.get(&src_buf), Some(Obj::Buffer(_))) {
-                        self.buffer_last_use.insert(src_buf, self.frame_no);
-                    }
-                    let src_off = a1;
-                    let bpr = a2 as usize;
-                    let size_ptr = a4;
-                    let dest_tex = args.get(5).copied().unwrap_or(0);
-                    let mut words = [0u64; 6];
-                    if stack_sp != 0 {
-                        if let Some(bytes) = mem.read_bytes(stack_sp, 48) {
-                            for (i, w) in words.iter_mut().enumerate() {
-                                *w = u64::from_le_bytes(
-                                    bytes[i * 8..i * 8 + 8].try_into().unwrap(),
-                                );
-                            }
-                        }
-                    }
-                    let dest_slice = words[0] as u32;
-                    let dest_level = words[1] as u32;
-                    let origin_ptr = words[2];
-                    let region = if origin_ptr != 0 {
-                        let origin = mem
-                            .read_bytes(origin_ptr, 24)
-                            .map(|b| {
-                                [
-                                    u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                                    u64::from_le_bytes(b[8..16].try_into().unwrap()),
-                                    u64::from_le_bytes(b[16..24].try_into().unwrap()),
-                                ]
-                            })
-                            .unwrap_or([0, 0, 0]);
-                        let size = if size_ptr != 0 {
-                            mem.read_bytes(size_ptr, 24)
-                                .map(|b| {
-                                    [
-                                        u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                                        u64::from_le_bytes(b[8..16].try_into().unwrap()),
-                                        u64::from_le_bytes(b[16..24].try_into().unwrap()),
-                                    ]
-                                })
-                                .unwrap_or([1, 1, 1])
-                        } else {
-                            [1, 1, 1]
-                        };
-                        Region {
-                            origin,
-                            size,
-                            depth: 1,
-                        }
-                    } else {
-                        let size = if size_ptr != 0 {
-                            mem.read_bytes(size_ptr, 24)
-                                .map(|b| {
-                                    [
-                                        u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                                        u64::from_le_bytes(b[8..16].try_into().unwrap()),
-                                        u64::from_le_bytes(b[16..24].try_into().unwrap()),
-                                    ]
-                                })
-                                .unwrap_or([1, 1, 1])
-                        } else {
-                            [1, 1, 1]
-                        };
-                        Region {
-                            origin: [0, 0, 0],
-                            size,
-                            depth: 1,
-                        }
+                "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
+                | "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:" => {
+                    // AAPCS64: six explicit arguments in x2..x7, then the
+                    // destination subresource and indirect MTLOrigin on the stack.
+                    let dest = args.get(5).copied().ok_or("missing blit destination")?;
+                    let [slice, level, origin] = read_xyz(mem, stack_sp)?;
+                    let region = Region {origin: read_xyz(mem,origin)?,size:read_xyz(mem,a4)?};
+                    let Some(Obj::Texture(t))=self.objects.get(&dest) else {
+                        return Err("missing blit texture".into());
                     };
-                    let w = region.size[0].max(1) as usize;
-                    let h = region.size[1].max(1) as usize;
-                    let row = if bpr == 0 { w * 4 } else { bpr };
-                    let len = row.saturating_mul(h);
-                    let pixels = self
-                        .read_buffer_bytes(src_buf, src_off, len, mem)
-                        .unwrap_or_default();
-                    if pixels.len() >= len && len > 0 {
-                        self.upload_region(dest_tex, dest_slice, dest_level, region, &pixels, row)?;
-                    }
+                    let rows=region.layout(t,a2,a3)?;
+                    if rows.span == 0 {return reply(0);}
+                    let pixels=Self::read_buffer_slice(&self.objects,a0,a1,rows.span,mem)
+                        .filter(|p| p.len() == rows.span).ok_or("blit source out of bounds")?.into_owned();
+                    self.buffer_last_use.insert(a0, self.frame_no);
+                    self.upload_region(dest, slice as u32, level as u32, region, &pixels, rows)?;
                     return reply(0);
                 }
                 "fillBuffer:range:value:" => return reply(0),
@@ -2825,20 +2709,19 @@ impl HostMetal {
                 return reply(0);
             }
             "setDepthStencilState:" => {
+                let state = match self.objects.get(&a0) {
+                    Some(Obj::DepthStencilState(s)) => Some(*s),
+                    _ => None,
+                };
                 if let Some(Obj::Encoder(e)) = self.objects.get_mut(&receiver) {
-                    e.depth_state = a0;
+                    e.depth_state = state;
                 }
                 return reply(0);
             }
-            "setStencilReferenceValue:" => {
+            "setStencilReferenceValue:" | "setStencilFrontReferenceValue:backReferenceValue:" => {
+                let back = if selector == "setStencilReferenceValue:" {a0} else {a1};
                 if let Some(Obj::Encoder(e)) = self.objects.get_mut(&receiver) {
-                    e.stencil_ref = a0 as u32;
-                }
-                return reply(0);
-            }
-            "setStencilFrontReferenceValue:backReferenceValue:" => {
-                if let Some(Obj::Encoder(e)) = self.objects.get_mut(&receiver) {
-                    e.stencil_ref = a0 as u32;
+                    e.stencil_ref = [a0 as u32, back as u32];
                 }
                 return reply(0);
             }
@@ -2936,7 +2819,8 @@ impl HostMetal {
                 return reply(0);
             }
             "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:" => {
-                self.draw_indexed(mem, receiver, args, stack_sp, false)?;
+                // x7 is unspecified for this selector, even if the ABI supplied a full register file.
+                self.draw_indexed(mem, receiver, &args[..args.len().min(5)], stack_sp, false)?;
                 return reply(0);
             }
             "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:" => {
@@ -3257,38 +3141,312 @@ impl HostMetal {
 struct Region {
     origin: [u64; 3],
     size: [u64; 3],
-    depth: u32,
+}
+
+// Guest padding belongs to the caller. Only the last active byte must be
+// mapped, even when a row or image ends at the end of a guest page.
+#[derive(Clone, Copy, Debug)]
+struct ImageRows {
+    row: usize,
+    image: usize,
+    span: usize,
+}
+
+impl ImageRows {
+    // The clipped extents cannot exceed those validated by Region::layout.
+    fn offset(self, index: usize, height: usize) -> usize {
+        (index / height) * self.image + (index % height) * self.row
+    }
+
+    fn packed(self, pitch: usize, height: usize, len: usize) -> bool {
+        self.row == pitch && (len == pitch * height || self.image == pitch * height)
+    }
+}
+
+impl Region {
+    fn layout(self, t: &TexDesc, row: u64, image: u64) -> Result<ImageRows, String> {
+        let [w, h, d] = self.size;
+        let depth = if t.texture_type == 7 { d } else { 1 };
+        if w == 0 || h == 0 || depth == 0 {
+            return Ok(ImageRows {
+                row: 0,
+                image: 0,
+                span: 0,
+            });
+        }
+        let bpp = if t.pixel_format == 1 {
+            1
+        } else {
+            u64::from(vk_state::vk_format_for_pixel_format(t.pixel_format).bpp)
+        };
+        let active = w.checked_mul(bpp).ok_or("texture pitch overflow")?;
+        let row = if row == 0 { active } else { row };
+        let end = (h - 1)
+            .checked_mul(row)
+            .and_then(|n| n.checked_add(active.min(row)))
+            .ok_or("texture row overflow")?;
+        let image = if depth == 1 {
+            0
+        } else if image == 0 {
+            row.checked_mul(h).ok_or("texture image overflow")?
+        } else {
+            image
+        };
+        if depth > 1 && image < end {
+            return Err("overlapping texture images".into());
+        }
+        let span = (depth - 1)
+            .checked_mul(image)
+            .and_then(|n| n.checked_add(end))
+            .filter(|&n| n <= isize::MAX as u64)
+            .ok_or("texture span overflow")?;
+        Ok(ImageRows {
+            row: row as usize,
+            image: image as usize,
+            span: span as usize,
+        })
+    }
+}
+
+fn read_xyz(mem: &Mem64, ptr: u64) -> Result<[u64; 3], String> {
+    let word = |offset| {
+        ptr.checked_add(offset)
+            .and_then(|addr| mem.read_u64(addr))
+            .ok_or_else(|| format!("unreadable Metal coordinates at {ptr:#x}"))
+    };
+    Ok([word(0)?, word(8)?, word(16)?])
 }
 
 fn read_region(mem: &Mem64, ptr: u64) -> Result<Region, String> {
-    let bytes = mem
-        .read_bytes(ptr, 48)
-        .ok_or_else(|| format!("unreadable MTLRegion at {ptr:#x}"))?;
-    let mut vals = [0u64; 6];
-    for (i, v) in vals.iter_mut().enumerate() {
-        *v = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
-    }
     Ok(Region {
-        origin: [vals[0], vals[1], vals[2]],
-        size: [vals[3], vals[4], vals[5]],
-        depth: 1,
+        origin: read_xyz(mem, ptr)?,
+        size: read_xyz(mem, ptr.checked_add(24).ok_or("region address overflow")?)?,
     })
 }
 
-fn map_load_op(action: u64) -> i32 {
-    // Metal: 0 = DontCare, 1 = Load, 2 = Clear. Preserve contents on DontCare
-    // (matches the GLES backend, which never clears unless action == Clear).
+fn map_load_op(action: u64) -> vk::AttachmentLoadOp {
+    // Preserve contents for DontCare as before. Metal Clear is 2, while
+    // Vulkan CLEAR has a different representation.
     if action == 2 {
-        vk::AttachmentLoadOp::CLEAR.as_raw()
+        vk::AttachmentLoadOp::CLEAR
     } else {
-        vk::AttachmentLoadOp::LOAD.as_raw()
+        vk::AttachmentLoadOp::LOAD
     }
 }
 
-fn map_store_op(_action: u64) -> i32 {
-    // The GLES backend always keeps attachment contents; do the same here.
-    vk::AttachmentStoreOp::STORE.as_raw()
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InputUploadRange {
+    start: u64,
+    count: u64,
+    legacy: bool,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DrawRangePlan {
+    vertex: InputUploadRange,
+    instance: InputUploadRange,
+    vertex_offset: i32,
+    first_instance: u32,
+    legacy_vertex_count: u64,
+    legacy_vertex_offset: i32,
+    legacy_first_instance: u32,
+    instance_end: u64,
+}
+
+impl DrawRangePlan {
+    fn force_legacy_vertex(&mut self) {
+        self.vertex = InputUploadRange {
+            start: 0,
+            count: self.legacy_vertex_count,
+            legacy: true,
+        };
+        self.vertex_offset = self.legacy_vertex_offset;
+    }
+
+    fn force_legacy_instance(&mut self) {
+        self.instance = InputUploadRange {
+            start: 0,
+            count: self.instance_end,
+            legacy: true,
+        };
+        self.first_instance = self.legacy_first_instance;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct UploadBinding {
+    buffer_index: u32,
+    token: u64,
+    offset: u64,
+    stride: u32,
+    buffer_len: usize,
+    is_instance: bool,
+}
+
+fn glsl_uses_vertex_index(glsl: &str) -> bool {
+    glsl.contains("gl_VertexIndex")
+        || glsl.contains("gl_VertexID")
+        || glsl.contains("gl_BaseVertex")
+}
+
+fn glsl_uses_instance_index(glsl: &str) -> bool {
+    glsl.contains("gl_InstanceIndex")
+        || glsl.contains("gl_InstanceID")
+        || glsl.contains("gl_BaseInstance")
+}
+
+fn scan_index_bounds(index32: bool, bytes: &[u8]) -> Option<(u32, u32)> {
+    let width = if index32 { 4 } else { 2 };
+    if bytes.len() < width {
+        return None;
+    }
+    let mut min_index = u32::MAX;
+    let mut max_index = 0u32;
+    if index32 {
+        for c in bytes.chunks_exact(4) {
+            let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            min_index = min_index.min(v);
+            max_index = max_index.max(v);
+        }
+    } else {
+        for c in bytes.chunks_exact(2) {
+            let v = u16::from_le_bytes([c[0], c[1]]) as u32;
+            min_index = min_index.min(v);
+            max_index = max_index.max(v);
+        }
+    }
+    Some((min_index, max_index))
+}
+
+fn compute_draw_range_plan(
+    min_index: u32,
+    max_index: u32,
+    base_vertex: i64,
+    base_instance: u32,
+    instance_count: u32,
+    uses_vertex_index: bool,
+    uses_instance_index: bool,
+) -> DrawRangePlan {
+    let min_v = min_index as i128 + base_vertex as i128;
+    let max_v = max_index as i128 + base_vertex as i128;
+    let legacy_prefix_max = if max_v > 0 { max_v as u64 } else { 0 };
+    let legacy_vertex_count = legacy_prefix_max.saturating_add(1);
+    let legacy_vertex_offset = base_vertex as i32;
+    let legacy_first_instance = base_instance;
+
+    let mut vertex = InputUploadRange {
+        start: 0,
+        count: legacy_vertex_count,
+        legacy: true,
+    };
+    let mut vertex_offset = legacy_vertex_offset;
+    if !uses_vertex_index
+        && i32::try_from(base_vertex).is_ok()
+        && min_v >= 0
+        && max_v >= min_v
+        && max_v <= u32::MAX as i128
+    {
+        // Rebasing the upload to [min_v, max_v] changes only the fetched
+        // vertex address unless the shader observes gl_VertexIndex; in that
+        // case the untrimmed path stays active above.
+        let adjusted = base_vertex as i128 - min_v;
+        if let Ok(offset) = i32::try_from(adjusted) {
+            vertex = InputUploadRange {
+                start: min_v as u64,
+                count: (max_v - min_v + 1) as u64,
+                legacy: false,
+            };
+            vertex_offset = offset;
+        }
+    }
+
+    let instance_total = (base_instance as u64).saturating_add(instance_count as u64);
+    let instance = if instance_total <= (u32::MAX as u64) + 1 {
+        if !uses_instance_index {
+            InputUploadRange {
+                start: base_instance as u64,
+                count: instance_count as u64,
+                legacy: false,
+            }
+        } else {
+            InputUploadRange {
+                start: 0,
+                count: instance_total,
+                legacy: false,
+            }
+        }
+    } else {
+        InputUploadRange {
+            start: 0,
+            count: instance_total,
+            legacy: true,
+        }
+    };
+    let first_instance = if uses_instance_index || instance.legacy {
+        base_instance
+    } else {
+        0
+    };
+
+    DrawRangePlan {
+        vertex,
+        instance,
+        vertex_offset,
+        first_instance,
+        legacy_vertex_count,
+        legacy_vertex_offset,
+        legacy_first_instance,
+        instance_end: instance_total,
+    }
+}
+
+fn range_upload_fits(offset: u64, stride: u32, range: InputUploadRange, buffer_len: usize) -> bool {
+    if range.legacy {
+        return true;
+    }
+    let stride = stride as u64;
+    let Some(start_bytes) = range.start.checked_mul(stride) else {
+        return false;
+    };
+    let Some(len_bytes) = range.count.checked_mul(stride) else {
+        return false;
+    };
+    let Some(end) = offset
+        .checked_add(start_bytes)
+        .and_then(|v| v.checked_add(len_bytes))
+    else {
+        return false;
+    };
+    end <= buffer_len as u64
+}
+
+fn fit_draw_range_plan(plan: &mut DrawRangePlan, bindings: &[UploadBinding]) {
+    let has_vertex = bindings.iter().any(|b| !b.is_instance);
+    let has_instance = bindings.iter().any(|b| b.is_instance);
+    if !has_vertex {
+        plan.force_legacy_vertex();
+    }
+    if !has_instance {
+        plan.force_legacy_instance();
+    }
+    for binding in bindings {
+        let range = if binding.is_instance {
+            plan.instance
+        } else {
+            plan.vertex
+        };
+        if !range.legacy
+            && !range_upload_fits(binding.offset, binding.stride, range, binding.buffer_len)
+        {
+            if binding.is_instance {
+                plan.force_legacy_instance();
+            } else {
+                plan.force_legacy_vertex();
+            }
+        }
+    }
+}
+
 impl HostMetal {
     unsafe fn draw_indexed(
         &mut self,
@@ -3325,11 +3483,10 @@ impl HostMetal {
         let index_type = args.get(2).copied().unwrap_or(0);
         let index_buffer = args.get(3).copied().unwrap_or(0);
         let index_offset = args.get(4).copied().unwrap_or(0);
-        let instance_count = if args.len() > 5 {
-            args[5].max(1) as u32
-        } else {
-            1
-        };
+        let instance_count = args.get(5).copied().unwrap_or(1) as u32;
+        if instance_count == 0 {
+            return Ok(());
+        }
         let mut base_vertex: u64 = 0;
         let mut base_instance: u32 = 0;
         if has_base_args {
@@ -3355,26 +3512,6 @@ impl HostMetal {
             Some(Obj::RenderPipeline(p)) => Arc::clone(p),
             _ => return Ok(()),
         };
-        let depth_state = match self.objects.get(&enc.depth_state) {
-            Some(Obj::DepthStencilState(d)) => Some(*d),
-            _ => None,
-        };
-        let front_stencil = depth_state.and_then(|ds| {
-            if ds.front_stencil != 0 {
-                if let Some(Obj::StencilDesc(s)) = self.objects.get(&ds.front_stencil) {
-                    return Some(*s);
-                }
-            }
-            None
-        });
-        let back_stencil = depth_state.and_then(|ds| {
-            if ds.back_stencil != 0 {
-                if let Some(Obj::StencilDesc(s)) = self.objects.get(&ds.back_stencil) {
-                    return Some(*s);
-                }
-            }
-            None
-        });
         let color_format = match self.objects.get(&enc.target_tex) {
             Some(Obj::Texture(t)) => vk::Format::from_raw(t.vk_format),
             _ => return Err(format!("unknown texture token {:#x}", enc.target_tex)),
@@ -3445,23 +3582,9 @@ impl HostMetal {
             return Ok(());
         }
         let idx_slice = &raw_idx[..req_idx_bytes];
-        let mut max_index: u32 = 0;
-        if index_type == 0 {
-            for c in idx_slice.chunks_exact(2) {
-                let v = u16::from_le_bytes([c[0], c[1]]) as u32;
-                if v > max_index {
-                    max_index = v;
-                }
-            }
-        } else {
-            for c in idx_slice.chunks_exact(4) {
-                let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                if v > max_index {
-                    max_index = v;
-                }
-            }
-        }
-        let max_vertex = (max_index as i64 + base_vertex as i64).max(0) as usize;
+        let Some((min_index, max_index)) = scan_index_bounds(index_type != 0, idx_slice) else {
+            return Ok(());
+        };
         let is_fan = primitive == 5;
         let fan_buf: Vec<u8>;
         let (final_idx_bytes, final_index_count): (&[u8], u32) = if is_fan && index_count >= 3 {
@@ -3491,16 +3614,11 @@ impl HostMetal {
             return Ok(());
         }
 
-        // Split borrow: `self.vk` and `self.objects` are independent fields, so
-        // we can stream directly from guest RAM into the Vulkan dynamic staging
-        // buffer with ZERO intermediate heap allocations!
-        let vk = self.vk.as_mut().ok_or("vulkan not initialized")?;
-        let idx_alloc = vk.alloc_dyn(final_idx_bytes, 4)?;
-
-        // ----- vertex buffers: zero-copy direct stream into dyn_buf -----
+        // Collect each distinct bound input once so range planning can verify
+        // every trimmed upload against its buffer before recording the draw.
+        let mut upload_binds = [UploadBinding::default(); 16];
+        let mut bind_count = 0usize;
         let mut vb_seen = [false; 16];
-        let mut vertex_binds = [(0u32, vk::Buffer::null(), 0u64); 16];
-        let mut vb_count = 0usize;
         for attr in &pipe.attrs {
             let bidx = attr.buffer_index as usize;
             if bidx >= 16 || vb_seen[bidx] {
@@ -3511,11 +3629,10 @@ impl HostMetal {
             if vb_token == 0 {
                 continue;
             }
-            let stride = pipe
-                .layouts
-                .get(&attr.buffer_index)
-                .map(|l| l.stride)
-                .unwrap_or(0);
+            let (stride, is_instance) = match pipe.layouts.get(&attr.buffer_index) {
+                Some(layout) => (layout.stride, layout.step_function == 2),
+                None => (0, false),
+            };
             if stride == 0 {
                 continue;
             }
@@ -3527,21 +3644,61 @@ impl HostMetal {
                 .as_ref()
                 .map(|v| v.len())
                 .unwrap_or(buf_data.length);
-            let avail = buffer_len.saturating_sub(vb_offset as usize);
-            let needed = (max_vertex + 1).saturating_mul(stride as usize).min(avail);
+            upload_binds[bind_count] = UploadBinding {
+                buffer_index: attr.buffer_index,
+                token: vb_token,
+                offset: vb_offset,
+                stride,
+                buffer_len,
+                is_instance,
+            };
+            bind_count += 1;
+        }
+        let mut plan = compute_draw_range_plan(
+            min_index,
+            max_index,
+            base_vertex as i64,
+            base_instance,
+            instance_count,
+            pipe.vertex.uses_vertex_index,
+            pipe.vertex.uses_instance_index,
+        );
+        fit_draw_range_plan(&mut plan, &upload_binds[..bind_count]);
+
+        // Split borrow: `self.vk` and `self.objects` are independent fields, so
+        // we can stream directly from guest RAM into the Vulkan dynamic staging
+        // buffer with ZERO intermediate heap allocations!
+        let vk = self.vk.as_mut().ok_or("vulkan not initialized")?;
+        let idx_alloc = vk.alloc_dyn(final_idx_bytes, 4)?;
+
+        // ----- vertex buffers: zero-copy direct stream into dyn_buf -----
+        let mut vertex_binds = [(0u32, vk::Buffer::null(), 0u64); 16];
+        let mut vb_count = 0usize;
+        for binding in &upload_binds[..bind_count] {
+            let range = if binding.is_instance {
+                plan.instance
+            } else {
+                plan.vertex
+            };
+            let stride = binding.stride as usize;
+            let start_vertices = usize::try_from(range.start).unwrap_or(usize::MAX);
+            let start_bytes = start_vertices.saturating_mul(stride);
+            let start = (binding.offset as usize).saturating_add(start_bytes);
+            let avail = binding.buffer_len.saturating_sub(start);
+            let count = usize::try_from(range.count).unwrap_or(usize::MAX);
+            let needed = count.saturating_mul(stride).min(avail);
             if needed == 0 {
                 continue;
             }
+            let Some(Obj::Buffer(buf_data)) = self.objects.get(&binding.token) else {
+                continue;
+            };
             let (vk_buf, vk_off, dst) = vk.alloc_dyn_mut(needed, 4)?;
-            let start = vb_offset as usize;
             if let Some(inline) = &buf_data.inline {
-                let n = needed.min(inline.len().saturating_sub(start));
-                dst[..n].copy_from_slice(&inline[start..start + n]);
-                if n < needed {
-                    dst[n..].fill(0);
-                }
+                // needed was bounded by the available bytes in this very slice.
+                dst.copy_from_slice(&inline[start..start + needed]);
             } else if buf_data.guest_ptr != 0 {
-                let addr = buf_data.guest_ptr + vb_offset;
+                let addr = buf_data.guest_ptr.wrapping_add(start as u64);
                 if let Some(src) = mem.native_slice(addr, needed) {
                     dst.copy_from_slice(src);
                 } else if mem.read_into(addr, dst).is_none() {
@@ -3550,7 +3707,7 @@ impl HostMetal {
             } else {
                 dst.fill(0);
             }
-            vertex_binds[vb_count] = (attr.buffer_index, vk_buf, vk_off);
+            vertex_binds[vb_count] = (binding.buffer_index, vk_buf, vk_off);
             vb_count += 1;
         }
 
@@ -3608,9 +3765,6 @@ impl HostMetal {
             depth_format,
             pipeline: &pipe,
             encoder: enc,
-            depth_state: depth_state.as_ref(),
-            front_stencil: front_stencil.as_ref(),
-            back_stencil: back_stencil.as_ref(),
             vertex_binds: &vertex_binds[..vb_count],
             ubo_binds: &ubo_binds[..ubo_count],
             textures: &textures[..tex_count],
@@ -3618,8 +3772,8 @@ impl HostMetal {
             index32: index_type != 0,
             index_count: final_index_count,
             instance_count,
-            vertex_offset: base_vertex as i32,
-            base_instance,
+            vertex_offset: plan.vertex_offset,
+            base_instance: plan.first_instance,
             primitive: primitive as u32,
         };
         if let Err(e) = vk.record_draw(call) {
@@ -4091,5 +4245,512 @@ mod tests {
             elapsed_ms * 1000.0 / iters as f64,
             plan.ops.len()
         );
+    }
+
+    fn range_plan_for(
+        min_index: u32,
+        max_index: u32,
+        base_vertex: i64,
+        base_instance: u32,
+        instance_count: u32,
+        uses_vertex_index: bool,
+        uses_instance_index: bool,
+    ) -> DrawRangePlan {
+        compute_draw_range_plan(
+            min_index,
+            max_index,
+            base_vertex,
+            base_instance,
+            instance_count,
+            uses_vertex_index,
+            uses_instance_index,
+        )
+    }
+
+    fn vertex_source_slot(plan: &DrawRangePlan, index: u32) -> i128 {
+        plan.vertex.start as i128 + index as i128 + plan.vertex_offset as i128
+    }
+
+    fn legacy_vertex_source_slot(index: u32, base_vertex: i64) -> i128 {
+        index as i128 + base_vertex as i128
+    }
+
+    fn instance_source_slot(plan: &DrawRangePlan, ordinal: u32) -> i128 {
+        plan.instance.start as i128 + plan.first_instance as i128 + ordinal as i128
+    }
+
+    #[test]
+    fn scan_index_bounds_handles_u16_u32_empty_and_extremes() {
+        assert_eq!(scan_index_bounds(false, &[]), None);
+        assert_eq!(scan_index_bounds(true, &[]), None);
+        assert_eq!(scan_index_bounds(true, &[0u8; 3]), None);
+        let u16_bytes = [0xff, 0xff, 0x00, 0x00, 0x34, 0x12];
+        assert_eq!(scan_index_bounds(false, &u16_bytes), Some((0, 65535)));
+        let u32_bytes = [
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12,
+        ];
+        assert_eq!(scan_index_bounds(true, &u32_bytes), Some((0, u32::MAX)));
+        assert_eq!(
+            scan_index_bounds(true, &[0xff, 0xff, 0xff, 0xff]),
+            Some((u32::MAX, u32::MAX))
+        );
+    }
+
+    #[test]
+    fn draw_range_plan_vertex_ranges_compare_every_read_address() {
+        let stride: u64 = 32;
+        let cases = [
+            (0u32, 7u32, 0i64),
+            (10, 20, 0),
+            (10, 20, 100),
+            (10, 20, -5),
+            (1000, 1010, -1000),
+        ];
+        for &(min_i, max_i, base) in &cases {
+            let plan = range_plan_for(min_i, max_i, base, 0, 1, false, false);
+            assert!(!plan.vertex.legacy, "case {min_i}..{max_i} base={base}");
+            assert_eq!(
+                plan.vertex.start as i128,
+                min_i as i128 + base as i128,
+                "case {min_i}..{max_i} base={base}"
+            );
+            assert_eq!(plan.vertex.count, (max_i - min_i + 1) as u64);
+            for idx in min_i..=max_i {
+                assert_eq!(
+                    vertex_source_slot(&plan, idx),
+                    legacy_vertex_source_slot(idx, base),
+                    "address mismatch idx={idx} min={min_i} max={max_i} base={base}"
+                );
+            }
+            let max_vertex = (max_i as i64 + base).max(0) as u64;
+            let legacy_bytes = (max_vertex + 1).saturating_mul(stride);
+            let range_bytes = plan.vertex.count * stride;
+            assert!(
+                range_bytes <= legacy_bytes,
+                "range upload grew for {min_i}..{max_i} base={base}"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_range_plan_preserves_shader_vertex_index() {
+        let base = 37i64;
+        let plan = range_plan_for(10, 20, base, 0, 1, true, false);
+        assert!(plan.vertex.legacy);
+        assert_eq!(plan.vertex.start, 0);
+        assert_eq!(plan.vertex_offset, base as i32);
+        assert_eq!(plan.vertex.count, (20i64 + base + 1) as u64);
+        for idx in 10..=20u32 {
+            let old_gl = idx as i128 + base as i128;
+            let new_gl = idx as i128 + plan.vertex_offset as i128;
+            assert_eq!(new_gl, old_gl);
+            assert_eq!(vertex_source_slot(&plan, idx), old_gl);
+        }
+    }
+
+    #[test]
+    fn draw_range_plan_negative_vertex_falls_back() {
+        let base = -5i64;
+        let plan = range_plan_for(0, 10, base, 0, 1, false, false);
+        assert!(plan.vertex.legacy);
+        assert_eq!(plan.vertex.start, 0);
+        assert_eq!(plan.vertex_offset, base as i32);
+        assert_eq!(plan.vertex.count, 6);
+        for idx in 0..=10u32 {
+            assert_eq!(
+                vertex_source_slot(&plan, idx),
+                legacy_vertex_source_slot(idx, base)
+            );
+        }
+        let all_negative = range_plan_for(0, 3, -10, 0, 1, false, false);
+        assert!(all_negative.vertex.legacy);
+        assert_eq!(all_negative.vertex.count, 1);
+    }
+
+    #[test]
+    fn draw_range_plan_instances_and_shared_buffer_addresses() {
+        let stride_v: u64 = 20;
+        let stride_i: u64 = 16;
+        let base_vertex = 50i64;
+        let min_index = 100u32;
+        let max_index = 110u32;
+        let base_instance = 7u32;
+        let instance_count = 5u32;
+        let vb_offset: u64 = 64;
+        let ib_offset: u64 = 4096;
+        let guest_base: u64 = 0x1_0000_0000;
+
+        let plan = range_plan_for(
+            min_index,
+            max_index,
+            base_vertex,
+            base_instance,
+            instance_count,
+            false,
+            false,
+        );
+        assert!(!plan.vertex.legacy);
+        assert!(!plan.instance.legacy);
+        assert_eq!(plan.instance.start, base_instance as u64);
+        assert_eq!(plan.instance.count, instance_count as u64);
+        assert_eq!(plan.first_instance, 0);
+
+        for idx in min_index..=max_index {
+            let old_slot = legacy_vertex_source_slot(idx, base_vertex);
+            assert!(old_slot >= 0);
+            let old_addr = guest_base + vb_offset + (old_slot as u64) * stride_v;
+            let new_slot = vertex_source_slot(&plan, idx);
+            assert!(new_slot >= 0);
+            let new_addr = guest_base + vb_offset + (new_slot as u64) * stride_v;
+            assert_eq!(new_addr, old_addr);
+        }
+        for ordinal in 0..instance_count {
+            let old_slot = base_instance as u64 + ordinal as u64;
+            let old_addr = guest_base + ib_offset + old_slot * stride_i;
+            let new_slot = instance_source_slot(&plan, ordinal);
+            assert!(new_slot >= 0);
+            let new_addr = guest_base + ib_offset + (new_slot as u64) * stride_i;
+            assert_eq!(new_addr, old_addr);
+        }
+        let legacy_bytes = plan.legacy_vertex_count * (stride_v + stride_i);
+        let range_bytes = plan.vertex.count * stride_v + plan.instance.count * stride_i;
+        assert_eq!(range_bytes, 11 * stride_v + 5 * stride_i);
+        assert!(range_bytes * 16 < legacy_bytes);
+
+        // More instances than vertices: the old shared vertex-count estimate
+        // under-sized the per-instance upload.
+        let more_instances = range_plan_for(0, 2, 0, 0, 10, false, false);
+        assert_eq!(more_instances.vertex.count, 3);
+        assert_eq!(more_instances.instance.count, 10);
+        assert!(more_instances.instance.count > more_instances.legacy_vertex_count);
+        for ordinal in 0..10u32 {
+            assert_eq!(
+                instance_source_slot(&more_instances, ordinal),
+                ordinal as i128
+            );
+        }
+
+        // A shader consuming gl_InstanceIndex keeps firstInstance and uploads
+        // the full instance prefix instead of rebasing the binding.
+        let keep = range_plan_for(
+            min_index,
+            max_index,
+            base_vertex,
+            base_instance,
+            instance_count,
+            false,
+            true,
+        );
+        assert!(!keep.instance.legacy);
+        assert_eq!(keep.instance.start, 0);
+        assert_eq!(
+            keep.instance.count,
+            base_instance as u64 + instance_count as u64
+        );
+        assert_eq!(keep.first_instance, base_instance);
+        for ordinal in 0..instance_count {
+            let old_gl = base_instance as i128 + ordinal as i128;
+            let new_gl = keep.first_instance as i128 + ordinal as i128;
+            assert_eq!(new_gl, old_gl);
+            assert_eq!(instance_source_slot(&keep, ordinal), old_gl);
+        }
+    }
+
+    #[test]
+    fn draw_range_plan_extremes_do_not_overflow() {
+        let max_base = range_plan_for(0, 0, i64::MAX, 0, 1, false, false);
+        assert!(max_base.vertex.legacy);
+        assert_eq!(max_base.vertex.count, i64::MAX as u64 + 1);
+        assert_eq!(max_base.vertex_offset, i64::MAX as i32);
+
+        let min_base = range_plan_for(0, 0, i64::MIN, 0, 1, false, false);
+        assert!(min_base.vertex.legacy);
+        assert_eq!(min_base.vertex.count, 1);
+        assert_eq!(min_base.vertex_offset, i64::MIN as i32);
+
+        let full_u32 = range_plan_for(0, u32::MAX, 0, 0, 1, false, false);
+        assert!(!full_u32.vertex.legacy);
+        assert_eq!(full_u32.vertex.start, 0);
+        assert_eq!(full_u32.vertex.count, 1u64 << 32);
+        assert_eq!(full_u32.vertex_offset, 0);
+        assert_eq!(vertex_source_slot(&full_u32, u32::MAX), u32::MAX as i128);
+
+        let high_index = range_plan_for(u32::MAX, u32::MAX, 0, 0, 1, false, false);
+        assert!(high_index.vertex.legacy);
+        assert_eq!(high_index.vertex.count, 1u64 << 32);
+
+        let boundary_index = 1u32 << 31;
+        let boundary_base = -(1i64 << 31);
+        let boundary = range_plan_for(
+            boundary_index,
+            boundary_index,
+            boundary_base,
+            0,
+            1,
+            false,
+            false,
+        );
+        assert!(!boundary.vertex.legacy);
+        assert_eq!(boundary.vertex.start, 0);
+        assert_eq!(boundary.vertex.count, 1);
+        assert_eq!(boundary.vertex_offset, i32::MIN);
+        assert_eq!(vertex_source_slot(&boundary, boundary_index), 0);
+
+        let inst_extreme = range_plan_for(0, 0, 0, u32::MAX, 2, false, false);
+        assert!(inst_extreme.instance.legacy);
+        assert_eq!(inst_extreme.instance.start, 0);
+        assert_eq!(inst_extreme.instance.count, u32::MAX as u64 + 2);
+        assert_eq!(inst_extreme.first_instance, u32::MAX);
+        for ordinal in 0..2u32 {
+            assert_eq!(
+                instance_source_slot(&inst_extreme, ordinal),
+                u32::MAX as i128 + ordinal as i128
+            );
+        }
+
+        let inst_boundary = range_plan_for(0, 0, 0, u32::MAX - 1, 2, false, false);
+        assert!(!inst_boundary.instance.legacy);
+        assert_eq!(inst_boundary.instance.start, u32::MAX as u64 - 1);
+        assert_eq!(inst_boundary.instance.count, 2);
+        assert_eq!(inst_boundary.first_instance, 0);
+        for ordinal in 0..2u32 {
+            assert_eq!(
+                instance_source_slot(&inst_boundary, ordinal),
+                u32::MAX as i128 - 1 + ordinal as i128
+            );
+        }
+
+        let inst_full = range_plan_for(0, 0, 0, u32::MAX - 1, 2, false, true);
+        assert!(!inst_full.instance.legacy);
+        assert_eq!(inst_full.instance.start, 0);
+        assert_eq!(inst_full.instance.count, u32::MAX as u64 + 1);
+        assert_eq!(inst_full.first_instance, u32::MAX - 1);
+        for ordinal in 0..2u32 {
+            assert_eq!(
+                instance_source_slot(&inst_full, ordinal),
+                u32::MAX as i128 - 1 + ordinal as i128
+            );
+        }
+
+        let inst_full_overflow = range_plan_for(0, 0, 0, u32::MAX, 2, false, true);
+        assert!(inst_full_overflow.instance.legacy);
+        assert_eq!(inst_full_overflow.instance.start, 0);
+        assert_eq!(inst_full_overflow.instance.count, u32::MAX as u64 + 2);
+        assert_eq!(inst_full_overflow.first_instance, u32::MAX);
+    }
+
+    #[test]
+    fn range_upload_fits_checks_offsets_and_multiplication() {
+        let fit = InputUploadRange {
+            start: 10,
+            count: 3,
+            legacy: false,
+        };
+        assert!(range_upload_fits(100, 12, fit, 100 + (10 + 3) * 12));
+        assert!(!range_upload_fits(100, 12, fit, 100 + (10 + 3) * 12 - 1));
+        assert!(!range_upload_fits(u64::MAX, 12, fit, usize::MAX));
+        let huge = InputUploadRange {
+            start: u64::MAX,
+            count: 2,
+            legacy: false,
+        };
+        assert!(!range_upload_fits(0, 4, huge, usize::MAX));
+        let overflow_count = InputUploadRange {
+            start: 1,
+            count: u64::MAX,
+            legacy: false,
+        };
+        assert!(!range_upload_fits(0, 4, overflow_count, usize::MAX));
+        let legacy = InputUploadRange {
+            start: 0,
+            count: u64::MAX,
+            legacy: true,
+        };
+        assert!(range_upload_fits(0, 4, legacy, 0));
+    }
+
+    #[test]
+    fn fit_draw_range_plan_uses_legacy_when_range_does_not_fit() {
+        let vertex_ok = UploadBinding {
+            buffer_index: 0,
+            token: 1,
+            offset: 64,
+            stride: 16,
+            buffer_len: 400,
+            is_instance: false,
+        };
+        let instance_ok = UploadBinding {
+            buffer_index: 1,
+            token: 2,
+            offset: 4,
+            stride: 16,
+            buffer_len: 164,
+            is_instance: true,
+        };
+
+        let mut fitted = range_plan_for(10, 20, 0, 7, 3, false, false);
+        fit_draw_range_plan(&mut fitted, &[vertex_ok, instance_ok]);
+        assert!(!fitted.vertex.legacy);
+        assert_eq!(fitted.vertex.start, 10);
+        assert_eq!(fitted.vertex_offset, -10);
+        assert!(!fitted.instance.legacy);
+        assert_eq!(fitted.instance.start, 7);
+        assert_eq!(fitted.first_instance, 0);
+
+        let vertex_short = UploadBinding {
+            buffer_len: 399,
+            ..vertex_ok
+        };
+        let mut short_vertex = range_plan_for(10, 20, 0, 7, 3, false, false);
+        fit_draw_range_plan(&mut short_vertex, &[vertex_short, instance_ok]);
+        assert!(short_vertex.vertex.legacy);
+        assert_eq!(short_vertex.vertex.start, 0);
+        assert_eq!(short_vertex.vertex.count, 21);
+        assert_eq!(short_vertex.vertex_offset, 0);
+        assert!(!short_vertex.instance.legacy);
+        assert_eq!(short_vertex.instance.start, 7);
+
+        let instance_short = UploadBinding {
+            buffer_len: 163,
+            ..instance_ok
+        };
+        let mut short_instance = range_plan_for(10, 20, 0, 7, 3, false, false);
+        fit_draw_range_plan(&mut short_instance, &[vertex_ok, instance_short]);
+        assert!(!short_instance.vertex.legacy);
+        assert_eq!(short_instance.vertex.start, 10);
+        assert!(short_instance.instance.legacy);
+        assert_eq!(short_instance.instance.start, 0);
+        assert_eq!(short_instance.instance.count, 10);
+        assert_eq!(short_instance.first_instance, 7);
+
+        let mut no_bindings = range_plan_for(10, 20, 9, 7, 3, false, false);
+        fit_draw_range_plan(&mut no_bindings, &[]);
+        assert!(no_bindings.vertex.legacy);
+        assert_eq!(no_bindings.vertex.start, 0);
+        assert_eq!(no_bindings.vertex_offset, 9);
+        assert!(no_bindings.instance.legacy);
+        assert_eq!(no_bindings.instance.start, 0);
+        assert_eq!(no_bindings.first_instance, 7);
+    }
+
+    #[test]
+    fn shader_builtin_usage_detection() {
+        assert!(glsl_uses_vertex_index(
+            "void main() { int i = gl_VertexIndex; }"
+        ));
+        assert!(glsl_uses_vertex_index("int b = gl_BaseVertex;"));
+        assert!(!glsl_uses_vertex_index(
+            "void main() { gl_Position = vec4(0.0); }"
+        ));
+        assert!(glsl_uses_instance_index(
+            "void main() { int i = gl_InstanceIndex; }"
+        ));
+        assert!(glsl_uses_instance_index("int b = gl_BaseInstance;"));
+        assert!(!glsl_uses_instance_index("int i = instanceIndex;"));
+    }
+
+    #[test]
+    fn draw_range_empty_instance_set_needs_no_upload() {
+        let plan = range_plan_for(7, 19, 32, 5, 0, false, false);
+        assert_eq!(plan.instance.count, 0);
+    }
+
+    #[test]
+    fn bench_draw_range_upload_bytes() {
+        const BATCHES: u64 = 256;
+        const VERTS_PER_BATCH: u64 = 300;
+        const VERTEX_STRIDE: u64 = 32;
+        const INSTANCE_STRIDE: u64 = 16;
+        const INSTANCES_PER_BATCH: u64 = 8;
+        let mut legacy_bytes = 0u64;
+        let mut range_bytes = 0u64;
+        for batch in 0..BATCHES {
+            let base_vertex = (batch * VERTS_PER_BATCH) as i64;
+            let plan = range_plan_for(
+                0,
+                (VERTS_PER_BATCH - 1) as u32,
+                base_vertex,
+                0,
+                INSTANCES_PER_BATCH as u32,
+                false,
+                false,
+            );
+            assert!(!plan.vertex.legacy);
+            assert!(!plan.instance.legacy);
+            // Compare the previous prefix uploader with a compact, eight-slot
+            // instance buffer. The old uploader also clamps to available bytes.
+            legacy_bytes += plan.legacy_vertex_count * VERTEX_STRIDE
+                + plan.legacy_vertex_count.min(INSTANCES_PER_BATCH) * INSTANCE_STRIDE;
+            range_bytes +=
+                plan.vertex.count * VERTEX_STRIDE + plan.instance.count * INSTANCE_STRIDE;
+        }
+        assert_eq!(
+            range_bytes,
+            BATCHES * (VERTS_PER_BATCH * VERTEX_STRIDE + INSTANCES_PER_BATCH * INSTANCE_STRIDE)
+        );
+        assert!(legacy_bytes > range_bytes * 64);
+        eprintln!(
+            "[bench] draw range upload bytes: legacy={legacy_bytes} ({:.2} MiB) range={range_bytes} ({:.2} MiB) reduction={:.1}x",
+            legacy_bytes as f64 / (1024.0 * 1024.0),
+            range_bytes as f64 / (1024.0 * 1024.0),
+            legacy_bytes as f64 / range_bytes as f64
+        );
+    }
+}
+
+#[cfg(test)]
+mod shader_reuse {
+    use super::*;
+    use crate::arm64_msl::tests::{FRAGMENT, VERTEX};
+
+    #[test]
+    fn reuses_released_stages_and_evicts_old_entries() {
+        let mut host = HostMetal::new_disabled();
+        let a = host.compile_shader(VERTEX).unwrap();
+        let b = host.compile_shader(FRAGMENT).unwrap();
+        assert!(a.stage.is_vertex && !b.stage.is_vertex);
+        assert!(!a.spv.is_empty() && !b.spv.is_empty());
+        assert!(Arc::ptr_eq(&a, &host.compile_shader(VERTEX).unwrap()));
+        assert_eq!(host.shader_counter, 2);
+        let expected = a.spv.clone();
+        let old = Arc::downgrade(&a);
+        drop(a);
+        assert_eq!(host.compile_shader(VERTEX).unwrap().spv, expected);
+        assert_eq!(host.shader_counter, 2);
+        for i in 0..32 {
+            host.compile_shader(&format!("{FRAGMENT}\n// variant {i}"))
+                .unwrap();
+        }
+        assert_eq!(host.shader_cache.len(), 32);
+        assert!(old.upgrade().is_none());
+        assert!(!b.spv.is_empty());
+    }
+
+    #[test]
+    #[ignore = "CPU timing for repeated MSL library requests; no GPU required"]
+    fn bench_msl_reuse() {
+        const N: usize = 128;
+        for source in [VERTEX, FRAGMENT] {
+            let mut host = HostMetal::new_disabled();
+            let live = host.compile_shader(source).unwrap();
+            let start = Instant::now();
+            for _ in 0..N {
+                host.shader_cache.clear();
+                let stage = host.compile_shader(std::hint::black_box(source)).unwrap();
+                assert_eq!(stage.spv, live.spv);
+            }
+            let cold = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..N {
+                let stage = host.compile_shader(std::hint::black_box(source)).unwrap();
+                assert_eq!(stage.spv, live.spv);
+            }
+            let warm = start.elapsed();
+            println!(
+                "MSL stage vertex={} requests={N} recompile={cold:?} cached={warm:?} speedup={:.2}",
+                live.stage.is_vertex,
+                cold.as_secs_f64() / warm.as_secs_f64()
+            );
+        }
     }
 }

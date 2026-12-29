@@ -89,6 +89,21 @@ fn delegate_responds(env: &mut Environment, delegate: id, selector: &str) -> boo
             .object_has_method_named(&env.mem, delegate, selector)
 }
 
+fn sync_text_preview(env: &mut Environment, this: id) {
+    let &UITextViewHostObject { editing, text, .. } = env.objc.borrow(this);
+    if !editing {
+        return;
+    }
+    let preview = if text == nil {
+        String::new()
+    } else {
+        to_rust_string(env, text).into_owned()
+    };
+    env.on_parent_stack_in_coroutine(|window, _| {
+        window.set_text_input_preview(Some(&preview));
+    });
+}
+
 /// Replace the characters in `range` with `replacement` as if the user typed
 /// it, if the delegate allows it.
 fn replace_text(
@@ -134,8 +149,12 @@ pub fn handle_backspace(env: &mut Environment, text_view: id) {
     if length == 0 {
         return;
     }
+    let last_char_len: NSUInteger = to_rust_string(env, current)
+        .chars()
+        .last()
+        .map_or(1, |c| c.len_utf16() as NSUInteger);
     let empty = ns_string::get_static_str(env, "");
-    replace_text(env, text_view, length - 1, 1, empty);
+    replace_text(env, text_view, length - last_char_len, last_char_len, empty);
 }
 /// The return key types a newline (apps' delegates often check for it to end
 /// editing).
@@ -212,6 +231,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, new_text);
     release(env, old_text);
     update_scroll(env,this);
+    sync_text_preview(env, this);
     () = msg![env; this setNeedsDisplay];
 }
 
@@ -259,6 +279,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)becomeFirstResponder {
     let &UITextViewHostObject { editable, editing, delegate, .. } = env.objc.borrow(this);
     if editing {
+        env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
+        sync_text_preview(env, this);
         return true;
     }
     if !editable {
@@ -286,6 +308,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.framework_state.uikit.ui_responder.first_responder = this;
     env.objc.borrow_mut::<UITextViewHostObject>(this).editing = true;
     env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
+    sync_text_preview(env, this);
     let name = ns_string::get_static_str(env, UIKeyboardDidShowNotification);
     () = msg![env; center postNotificationName:name object:this userInfo:nil];
 

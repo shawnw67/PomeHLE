@@ -433,20 +433,21 @@ pub fn preferred_arm64_text_vmaddr(bytes: &[u8]) -> Result<u64, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const TEXT_VMADDR: u64 = 0x1_0000_0000;
     const CODE_OFFSET: u64 = 0x100;
 
     /// Build a minimal 64-bit Mach-O: one `__TEXT` segment plus `LC_MAIN`.
-    fn minimal_arm64_image(code: &[u32]) -> Vec<u8> {
+    pub(crate) fn minimal_arm64_image(code: &[u32]) -> Vec<u8> {
         let mut bytes = vec![0u8; CODE_OFFSET as usize];
         for word in code {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
         // Pad the file to the segment's file size.
-        bytes.resize(0x200, 0);
+        bytes.resize(bytes.len().max(0x200), 0);
+        let text_size = bytes.len() as u64;
 
         let mut header = Vec::new();
         // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds,
@@ -462,9 +463,9 @@ mod tests {
         name[..6].copy_from_slice(b"__TEXT");
         header.extend_from_slice(&name);
         header.extend_from_slice(&TEXT_VMADDR.to_le_bytes());
-        header.extend_from_slice(&0x200u64.to_le_bytes()); // vmsize
+        header.extend_from_slice(&text_size.to_le_bytes()); // vmsize
         header.extend_from_slice(&0u64.to_le_bytes()); // fileoff
-        header.extend_from_slice(&0x200u64.to_le_bytes()); // filesize
+        header.extend_from_slice(&text_size.to_le_bytes()); // filesize
         for word in [7u32, 5, 0, 0] {
             header.extend_from_slice(&word.to_le_bytes());
         }

@@ -7,8 +7,8 @@
 
 use super::ui_device::*;
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
-use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str};
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str};
 use crate::frameworks::foundation::{ns_array, ns_string, NSInteger, NSUInteger};
 use crate::mem::MutPtr;
 use crate::objc::{
@@ -23,10 +23,11 @@ pub struct State {
     /// [UIApplication sharedApplication]
     shared_application: Option<id>,
     pub(super) status_bar_hidden: bool,
-    /// Orientation requested by `setStatusBarOrientation:` before a view
-    /// controller was attached to a window. Applied (or rejected) once the
-    /// root view is mounted.
-    pending_status_bar_orientation: Option<UIInterfaceOrientation>,
+    /// Status bar orientation applied before a view controller was attached to
+    /// a window, along with the device orientation prior to the first
+    /// unverified request. Checked (and reverted if rejected) once a root view
+    /// controller is mounted.
+    unverified_status_bar_orientation: Option<(DeviceOrientation, UIInterfaceOrientation)>,
     /// Whether the app was told it will resign active (see
     /// [will_resign_active]) and hasn't become active again since.
     resigned_active: bool,
@@ -75,6 +76,27 @@ struct UIUserNotificationSettingsHostObject {
 
 impl HostObject for UIUserNotificationSettingsHostObject {}
 
+fn rotate_to_device_orientation(env: &mut Environment, target: DeviceOrientation) {
+    let prev_orientation = env.window().current_rotation();
+    env.on_parent_stack_in_coroutine(|window, _| window.rotate_device(target));
+    if prev_orientation != env.window().current_rotation() {
+        generate_device_orientation_notification(env);
+    }
+}
+
+/// Decide whether an unverified pre-controller `setStatusBarOrientation:`
+/// rotation should be reverted once a view controller mounts.
+fn unverified_orientation_revert_target(
+    prev_device: DeviceOrientation,
+    vc_supports_requested: bool,
+) -> Option<DeviceOrientation> {
+    if vc_supports_requested {
+        None
+    } else {
+        Some(prev_device)
+    }
+}
+
 pub(crate) fn apply_status_bar_orientation(
     env: &mut Environment,
     vc: id,
@@ -86,32 +108,33 @@ pub(crate) fn apply_status_bar_orientation(
     if !super::ui_view::ui_window::view_controller_supports_orientation(env, vc, orientation) {
         return false;
     }
-    let prev_orientation = env.window().current_rotation();
-    env.on_parent_stack_in_coroutine(|window, _| window.rotate_device(target));
-    if prev_orientation != env.window().current_rotation() {
-        generate_device_orientation_notification(env);
-    }
+    rotate_to_device_orientation(env, target);
     true
 }
 
-/// Apply a `setStatusBarOrientation:` request that arrived before the view
-/// controller was mounted, if that controller supports the orientation.
+/// Reconcile a `setStatusBarOrientation:` request that was applied before any
+/// view controller was mounted. If the newly mounted controller rejects that
+/// orientation, revert to the orientation before the unverified request.
 pub(crate) fn apply_pending_status_bar_orientation(env: &mut Environment, vc: id) {
-    let Some(orientation) = env
+    let Some((prev_device, orientation)) = env
         .framework_state
         .uikit
         .ui_application
-        .pending_status_bar_orientation
+        .unverified_status_bar_orientation
         .take()
     else {
         return;
     };
-    if !apply_status_bar_orientation(env, vc, orientation) {
+    let supported =
+        super::ui_view::ui_window::view_controller_supports_orientation(env, vc, orientation);
+    if let Some(revert_to) = unverified_orientation_revert_target(prev_device, supported) {
         log_dbg!(
-            "Ignoring pending status bar orientation {} rejected by view controller {:?}",
+            "Reverting unverified status bar orientation {} rejected by view controller {:?} back to {:?}",
             orientation,
-            vc
+            vc,
+            revert_to
         );
+        rotate_to_device_orientation(env, revert_to);
     }
 }
 
@@ -221,21 +244,35 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 - (())setStatusBarOrientation:(UIInterfaceOrientation)orientation {
-    let Some(_) = interface_orientation_to_device_orientation(orientation) else {
+    let Some(target) = interface_orientation_to_device_orientation(orientation) else {
         log!("Ignoring invalid status bar orientation {}", orientation);
         return;
     };
-    // On iOS, setting the status bar orientation asks the interface to
-    // rotate, but UIKit still consults the view controller's supported
-    // orientations. If no view controller is mounted yet, remember the
-    // request and apply it when the controller's view joins a window.
+    // On iOS, when a view controller is mounted, UIKit consults its supported
+    // orientations before rotating. Pre-iOS 4 games (e.g. OpenGL apps that add
+    // an EAGLView directly to UIWindow without any UIViewController) still rely
+    // on `setStatusBarOrientation:` to rotate the window immediately, so apply
+    // the rotation right away when no controller is mounted and revert it if a
+    // controller later mounts and rejects the orientation.
     let Some(vc) = super::ui_view::ui_window::active_root_view_controller(env) else {
+        let prev_device = env
+            .framework_state
+            .uikit
+            .ui_application
+            .unverified_status_bar_orientation
+            .map(|(prev, _)| prev)
+            .unwrap_or_else(|| env.window().current_rotation());
         env.framework_state
             .uikit
             .ui_application
-            .pending_status_bar_orientation = Some(orientation);
+            .unverified_status_bar_orientation = Some((prev_device, orientation));
+        rotate_to_device_orientation(env, target);
         return;
     };
+    env.framework_state
+        .uikit
+        .ui_application
+        .unverified_status_bar_orientation = None;
     if !apply_status_bar_orientation(env, vc, orientation) {
         log_dbg!(
             "Ignoring status bar orientation {} rejected by view controller {:?}",
@@ -554,11 +591,10 @@ pub(super) fn UIApplicationMain(
         let _: () = msg![env; pool drain];
     }
 
-    // Call layoutSubviews on all views in the view hierarchy.
-    // See https://medium.com/geekculture/uiview-lifecycle-part-5-faa2d44511c9
+    // Flush pending layout passes on views created during launch.
     let views = env.framework_state.uikit.ui_view.views.clone();
     for view in views {
-        () = msg![env; view layoutSubviews];
+        () = msg![env; view layoutIfNeeded];
     }
 
     // Send applicationDidBecomeActive now that the application is ready to
@@ -869,5 +905,17 @@ mod status_bar_orientation_tests {
         );
         assert_eq!(interface_orientation_to_device_orientation(0), None);
         assert_eq!(interface_orientation_to_device_orientation(99), None);
+    }
+
+    #[test]
+    fn unverified_orientation_reverts_only_when_controller_rejects() {
+        assert_eq!(
+            unverified_orientation_revert_target(DeviceOrientation::Portrait, true),
+            None
+        );
+        assert_eq!(
+            unverified_orientation_revert_target(DeviceOrientation::Portrait, false),
+            Some(DeviceOrientation::Portrait)
+        );
     }
 }

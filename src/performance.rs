@@ -54,9 +54,14 @@ pub fn configure(options: &mut Options) {
 #[derive(Default)]
 pub struct State {
     pub cpu: Duration,
+    pub host_svc: Duration,
+    pub idle_sleep: Duration,
     pub gl: Duration,
     pub gl_calls: u64,
     pub short_reads: u64,
+    pub thread_cpu: std::collections::HashMap<usize, (Duration, u64, u64)>,
+    pub svc_stats: std::collections::HashMap<&'static str, (u64, Duration)>,
+    pub hot_pcs: std::collections::HashMap<(usize, u32), Duration>,
     last_frame: Option<Instant>,
     start: Option<Instant>,
     intervals: Vec<f64>,
@@ -112,9 +117,14 @@ impl State {
 
     fn clear_window(&mut self, now: Instant) {
         self.cpu = Duration::ZERO;
+        self.host_svc = Duration::ZERO;
+        self.idle_sleep = Duration::ZERO;
         self.gl = Duration::ZERO;
         self.gl_calls = 0;
         self.short_reads = 0;
+        self.thread_cpu.clear();
+        self.svc_stats.clear();
+        self.hot_pcs.clear();
         self.present = Duration::ZERO;
         self.readback = Duration::ZERO;
         self.requested_wait = Duration::ZERO;
@@ -178,14 +188,53 @@ pub fn frame(
     let frames = state.intervals.len() as f64;
     let per_frame = |time: Duration| time.as_secs_f64() * 1000.0 / frames;
     let line = format!(
-        "session={} mode={mode:?} seconds={:.1} frames={} FPS={:.2} frame_p50_ms={:.2} frame_p95_ms={:.2} CPU_ms/frame={:.2} GL_ms/frame={:.2} GL_calls/frame={:.1} present_ms/frame={:.2} readback_path_ms/frame={:.2} slow_frames={} requested_wait_ms/frame={:.2} short_reads={}",
+        "session={} mode={mode:?} seconds={:.1} frames={} FPS={:.2} frame_p50_ms={:.2} frame_p95_ms={:.2} CPU_ms/frame={:.2} host_svc_ms/frame={:.2} idle_sleep_ms/frame={:.2} GL_ms/frame={:.2} GL_calls/frame={:.1} present_ms/frame={:.2} readback_path_ms/frame={:.2} slow_frames={} requested_wait_ms/frame={:.2} short_reads={}",
         state.session.unwrap(), elapsed.as_secs_f64(), state.intervals.len(),
         frames / elapsed.as_secs_f64(), percentile(&state.intervals, 0.5),
-        percentile(&state.intervals, 0.95), per_frame(state.cpu), per_frame(state.gl),
+        percentile(&state.intervals, 0.95), per_frame(state.cpu), per_frame(state.host_svc),
+        per_frame(state.idle_sleep), per_frame(state.gl),
         state.gl_calls as f64 / frames, per_frame(state.present), per_frame(state.readback),
         state.slow_frames, per_frame(state.requested_wait), state.short_reads,
     );
     state.append(&line);
+    if !state.thread_cpu.is_empty() {
+        let mut threads: Vec<_> = state.thread_cpu.iter().map(|(&t, &v)| (t, v)).collect();
+        threads.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let t_str: Vec<String> = threads
+            .iter()
+            .take(6)
+            .map(|(t, (d, svcs, yields))| {
+                format!(
+                    "T{t}:{:.2}ms({:.0}svc/{:.0}yld)",
+                    per_frame(*d),
+                    *svcs as f64 / frames,
+                    *yields as f64 / frames
+                )
+            })
+            .collect();
+        let mut svcs: Vec<_> = state.svc_stats.iter().map(|(&s, &v)| (s, v)).collect();
+        svcs.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+        let s_str: Vec<String> = svcs
+            .iter()
+            .take(8)
+            .map(|(s, (cnt, d))| {
+                format!("{s}:{:.2}ms({:.0}/f)", per_frame(*d), *cnt as f64 / frames)
+            })
+            .collect();
+        let mut pcs: Vec<_> = state.hot_pcs.iter().map(|(&k, &d)| (k, d)).collect();
+        pcs.sort_by(|a, b| b.1.cmp(&a.1));
+        let p_str: Vec<String> = pcs
+            .iter()
+            .take(6)
+            .map(|((t, pc), d)| format!("T{t}@{pc:#x}:{:.2}ms", per_frame(*d)))
+            .collect();
+        state.append(&format!(
+            "  threads=[{}] top_svc_time=[{}] hot_pcs=[{}]",
+            t_str.join(", "),
+            s_str.join(", "),
+            p_str.join(", ")
+        ));
+    }
     state.clear_window(now);
 }
 

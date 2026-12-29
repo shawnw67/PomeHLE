@@ -12,7 +12,7 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct XmlNode {
     pub name: String,
     pub attributes: Vec<(String, String)>,
@@ -20,7 +20,7 @@ pub struct XmlNode {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct XmlDocument {
     pub nodes: Vec<XmlNode>,
     pub root: usize,

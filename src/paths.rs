@@ -111,7 +111,13 @@ pub const SANDBOX_DIR: &str = "PomeHLE_sandbox";
 /// Get a platform-specific base path needed for accessing PomeHLE's
 /// user-modifiable files. This is empty on platforms other than Android.
 pub fn user_data_base_path() -> Cow<'static, Path> {
-    #[cfg(target_os = "android")]
+    // A standalone Android test process has no SDL Activity or Java VM.
+    // Keep its logs and fixtures in the runner's isolated working directory.
+    #[cfg(all(target_os = "android", test))]
+    {
+        Cow::from(Path::new("."))
+    }
+    #[cfg(all(target_os = "android", not(test)))]
     unsafe {
         // This is an exception to the rule that SDL2 should only be used
         // directly from src/window.rs. This is just too distant from windowing

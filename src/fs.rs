@@ -442,9 +442,154 @@ impl Drop for PipeEnd {
 }
 
 #[derive(Debug)]
+/// Read-buffered wrapper around a host [`File`].
+///
+/// Android's `/storage/emulated/0/Android/data` is FUSE-mounted, so thousands
+/// of tiny `fread`/`fseek`/`fgetc` calls (e.g. FreeType and gameswf loading
+/// fonts/SWF menus) otherwise pay a FUSE round-trip per call. Caching a 64 KiB
+/// read window and handling `Start`/`Current` seeks in userspace eliminates
+/// almost all syscalls while preserving exact POSIX read/write/seek semantics.
+pub struct BufferedHostFile {
+    file: File,
+    pos: u64,
+    os_pos: u64,
+    buf_start: u64,
+    buf: Vec<u8>,
+    buf_invalidated: std::cell::Cell<bool>,
+}
+
+impl BufferedHostFile {
+    const READ_BUF_SIZE: usize = 64 * 1024;
+
+    pub fn new(file: File) -> Self {
+        BufferedHostFile {
+            file,
+            pos: 0,
+            os_pos: 0,
+            buf_start: 0,
+            buf: Vec::new(),
+            buf_invalidated: std::cell::Cell::new(false),
+        }
+    }
+
+    pub fn sync_all(&self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+
+    pub fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.buf_invalidated.set(true);
+        self.file.set_len(len)
+    }
+
+    fn clear_if_invalidated(&mut self) {
+        if self.buf_invalidated.replace(false) {
+            self.buf.clear();
+        }
+    }
+}
+
+impl Read for BufferedHostFile {
+    fn read(&mut self, mut dst: &mut [u8]) -> std::io::Result<usize> {
+        self.clear_if_invalidated();
+        let mut total = 0;
+        while !dst.is_empty() {
+            let buf_end = self.buf_start.saturating_add(self.buf.len() as u64);
+            if self.pos >= self.buf_start && self.pos < buf_end {
+                let off = (self.pos - self.buf_start) as usize;
+                let n = (self.buf.len() - off).min(dst.len());
+                dst[..n].copy_from_slice(&self.buf[off..off + n]);
+                self.pos += n as u64;
+                total += n;
+                dst = &mut dst[n..];
+                continue;
+            }
+
+            if self.os_pos != self.pos {
+                self.file.seek(std::io::SeekFrom::Start(self.pos))?;
+                self.os_pos = self.pos;
+            }
+            if dst.len() >= Self::READ_BUF_SIZE {
+                let n = self.file.read(dst)?;
+                self.pos += n as u64;
+                self.os_pos = self.pos;
+                total += n;
+                if n == 0 {
+                    break;
+                }
+                dst = &mut dst[n..];
+                continue;
+            }
+
+            self.buf.resize(Self::READ_BUF_SIZE, 0);
+            let n = self.file.read(&mut self.buf)?;
+            self.buf.truncate(n);
+            self.buf_start = self.pos;
+            self.os_pos = self.pos + n as u64;
+            if n == 0 {
+                break;
+            }
+            let to_copy = n.min(dst.len());
+            dst[..to_copy].copy_from_slice(&self.buf[..to_copy]);
+            self.pos += to_copy as u64;
+            total += to_copy;
+            dst = &mut dst[to_copy..];
+        }
+        Ok(total)
+    }
+}
+
+impl Write for BufferedHostFile {
+    fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+        self.buf.clear();
+        self.buf_invalidated.set(false);
+        if self.os_pos != self.pos {
+            self.file.seek(std::io::SeekFrom::Start(self.pos))?;
+            self.os_pos = self.pos;
+        }
+        let n = self.file.write(src)?;
+        // Querying stream_position handles O_APPEND accurately where the OS
+        // advances the offset to EOF regardless of `self.pos`.
+        self.os_pos = self.file.stream_position().unwrap_or(self.pos + n as u64);
+        self.pos = self.os_pos;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for BufferedHostFile {
+    fn seek(&mut self, seek_from: std::io::SeekFrom) -> std::io::Result<u64> {
+        match seek_from {
+            std::io::SeekFrom::Start(target) => {
+                self.pos = target;
+                Ok(target)
+            }
+            std::io::SeekFrom::Current(delta) => {
+                let Some(target) = self.pos.checked_add_signed(delta) else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    ));
+                };
+                self.pos = target;
+                Ok(target)
+            }
+            std::io::SeekFrom::End(delta) => {
+                let target = self.file.seek(std::io::SeekFrom::End(delta))?;
+                self.os_pos = target;
+                self.pos = target;
+                Ok(target)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum GuestFile {
     Directory,
-    File(File),
+    File(BufferedHostFile),
     ResourceFile(paths::ResourceFile),
     Socket,
     PipeRead(PipeEnd),
@@ -470,7 +615,7 @@ impl GuestFile {
         }
     }
     fn from_host_file(file: File) -> GuestFile {
-        GuestFile::File(file)
+        GuestFile::File(BufferedHostFile::new(file))
     }
 
     fn from_resource_file(file: paths::ResourceFile) -> GuestFile {
@@ -1354,7 +1499,7 @@ impl Fs {
                                     .open(host_path),
                                 host_path,
                             );
-                            return Ok(GuestFile::File(file));
+                            return Ok(GuestFile::from_host_file(file));
                         }
                         FileLocation::ResourceFilePath(name) => {
                             assert!(!(writeable || append || write));
@@ -1427,7 +1572,7 @@ impl Fs {
                 writeable: true,
             },
         );
-        Ok(GuestFile::File(file))
+        Ok(GuestFile::from_host_file(file))
     }
 
     /// Removes a file or a directory. If the node is a directory, it must be
@@ -1654,5 +1799,103 @@ mod directory_order_tests {
                 "HelveticaNeueLTStd-MdCn.ttf",
             ]
         );
+    }
+
+    #[test]
+    fn buffered_host_file_read_seek_write_and_truncate() {
+        let dir = std::env::temp_dir().join(format!(
+            "pomehle_buffered_host_file_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.bin");
+        let payload: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let raw = File::options().read(true).write(true).open(&path).unwrap();
+        let mut f = BufferedHostFile::new(raw);
+
+        // Sequential small reads across buffer boundary.
+        let mut out = vec![0u8; 4096];
+        f.read_exact(&mut out).unwrap();
+        assert_eq!(&out[..], &payload[..4096]);
+
+        // Backward seek inside buffered window.
+        assert_eq!(f.seek(std::io::SeekFrom::Start(123)).unwrap(), 123);
+        let mut tiny = [0u8; 16];
+        f.read_exact(&mut tiny).unwrap();
+        assert_eq!(&tiny[..], &payload[123..139]);
+
+        // Negative seek fails cleanly.
+        assert!(f.seek(std::io::SeekFrom::Current(-1000)).is_err());
+
+        // Write invalidates read buffer and updates contents.
+        assert_eq!(f.seek(std::io::SeekFrom::Start(200)).unwrap(), 200);
+        f.write_all(&[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        assert_eq!(f.seek(std::io::SeekFrom::Start(200)).unwrap(), 200);
+        let mut check = [0u8; 4];
+        f.read_exact(&mut check).unwrap();
+        assert_eq!(check, [0xde, 0xad, 0xbe, 0xef]);
+
+        // SeekFrom::End and set_len invalidation.
+        assert_eq!(
+            f.seek(std::io::SeekFrom::End(-4)).unwrap(),
+            payload.len() as u64 - 4
+        );
+        f.read_exact(&mut check).unwrap();
+        assert_eq!(&check[..], &payload[payload.len() - 4..]);
+
+        f.set_len(204).unwrap();
+        assert_eq!(f.seek(std::io::SeekFrom::End(0)).unwrap(), 204);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn buffered_host_file_never_short_reads_across_buffer_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "pomehle_buffered_host_file_short_read_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("vfs.bin");
+        let payload: Vec<u8> = (0..220_000u32).map(|i| ((i * 31) % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let raw = File::open(&path).unwrap();
+        let mut f = BufferedHostFile::new(raw);
+
+        // Prime the 64 KiB read buffer with a small header read.
+        let mut header = [0u8; 100];
+        assert_eq!(f.read(&mut header).unwrap(), 100);
+        assert_eq!(&header[..], &payload[..100]);
+
+        // A single POSIX read() crossing the 64 KiB buffer boundary must return
+        // the full requested length (not a short read stopping at 64 KiB).
+        let mut big = vec![0u8; 100 * 1024];
+        assert_eq!(f.read(&mut big).unwrap(), 100 * 1024);
+        assert_eq!(&big[..], &payload[100..100 + 100 * 1024]);
+
+        // A medium read straddling the end of a freshly populated buffer must
+        // also return the full requested length in one read() call.
+        assert_eq!(f.seek(std::io::SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(f.read(&mut header).unwrap(), 100);
+        assert_eq!(f.seek(std::io::SeekFrom::Start(65_000)).unwrap(), 65_000);
+        let mut medium = vec![0u8; 10_000];
+        assert_eq!(f.read(&mut medium).unwrap(), 10_000);
+        assert_eq!(&medium[..], &payload[65_000..75_000]);
+
+        // Reading past EOF returns all remaining bytes cleanly.
+        assert_eq!(
+            f.seek(std::io::SeekFrom::Start(payload.len() as u64 - 50))
+                .unwrap(),
+            payload.len() as u64 - 50
+        );
+        let mut tail = [0u8; 100];
+        assert_eq!(f.read(&mut tail).unwrap(), 50);
+        assert_eq!(&tail[..50], &payload[payload.len() - 50..]);
+        assert_eq!(f.read(&mut tail).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

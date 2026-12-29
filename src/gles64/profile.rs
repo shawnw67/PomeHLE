@@ -1,0 +1,86 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The host's ES 3.x driver runs both programmable EAGL profiles. A game
+//! selects its shader dialect and entry points using the bound guest context.
+use super::*;
+use crate::objc64::{eagl::Api, Objc64Runtime};
+
+const VERSION: u32 = 0x1f02;
+const SHADING_LANGUAGE_VERSION: u32 = 0x8b8c;
+const MAJOR_VERSION: u32 = 0x821b;
+const MINOR_VERSION: u32 = 0x821c;
+
+impl Gles64 {
+    pub(crate) fn handle_in_context(
+        &mut self,
+        objc: &mut Objc64Runtime,
+        name: &str,
+        args: &[u64],
+        floats: &[f32],
+        stack: &[u64],
+        mem: &mut Mem64,
+    ) -> Result<u64, String> {
+        if name.starts_with("glGet") {
+            if let Some(context) = objc.current_eagl_state() {
+                if let Some(result) = self.profile_query(context, name, args, mem)? {
+                    self.calls += 1;
+                    return Ok(result);
+                }
+            }
+        }
+        self.handle(name, args, floats, stack, mem)
+    }
+
+    fn profile_query(
+        &self,
+        context: &mut crate::objc64::eagl::Context,
+        name: &str,
+        args: &[u64],
+        mem: &mut Mem64,
+    ) -> Result<Option<u64>, String> {
+        let index = match context.api {
+            Api::Fixed => return Ok(None),
+            Api::Es2 => 0,
+            Api::Es3 => 1,
+        };
+        if name == "glGetError" && std::mem::take(&mut context.invalid_enum) {
+            return Ok(Some(0x0500));
+        }
+        let Some(&key) = args.first() else {
+            return Ok(None);
+        };
+        let key = key as u32;
+        if name == "glGetString" {
+            return Ok(match key {
+                VERSION => Some(self.version_strings[index][0]),
+                SHADING_LANGUAGE_VERSION => Some(self.version_strings[index][1]),
+                _ => None,
+            });
+        }
+        if !matches!(key, MAJOR_VERSION | MINOR_VERSION)
+            || !matches!(
+                name,
+                "glGetIntegerv" | "glGetInteger64v" | "glGetBooleanv" | "glGetFloatv"
+            )
+        {
+            return Ok(None);
+        }
+        if context.api == Api::Es2 {
+            // The ES2 profile does not define either query. Leave the output alone.
+            context.invalid_enum = true;
+            return Ok(Some(0));
+        }
+        let ptr = *args.get(1).ok_or("Missing GL version output")?;
+        let value = if key == MAJOR_VERSION { 3u32 } else { 0 };
+        match name {
+            "glGetBooleanv" => mem.write_u8(ptr, u8::from(value != 0)),
+            "glGetFloatv" => mem.write_u32(ptr, (value as f32).to_bits()),
+            "glGetInteger64v" => mem.write_u64(ptr, u64::from(value)),
+            _ => mem.write_u32(ptr, value),
+        }
+        .ok_or_else(|| format!("Unmapped {name} output at {ptr:#x}"))?;
+        Ok(Some(0))
+    }
+}

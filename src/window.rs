@@ -587,7 +587,39 @@ fn cached_gl_proc_address(
     if let Some(&address) = cache.borrow().get(procname) {
         return address as *const _;
     }
-    let mut address = video_ctx.gl_get_proc_address(procname);
+    // Prefer libGLESv3.so exported entry points on Android: some devices'
+    // eglGetProcAddress returns GLES 1.x stubs from libGLESv1_CM.so even for a
+    // GLES 3.0 context, which mis-index the dispatch table after flush/context
+    // switches (e.g. glGenTextures silently writing 0).
+    static H_GLES3: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static H_GLES2: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let h3 = *H_GLES3.get_or_init(|| unsafe {
+        std::ffi::CString::new("libGLESv3.so")
+            .ok()
+            .map(|n| libc::dlopen(n.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) as usize)
+            .unwrap_or(0)
+    });
+    let h2 = *H_GLES2.get_or_init(|| unsafe {
+        std::ffi::CString::new("libGLESv2.so")
+            .ok()
+            .map(|n| libc::dlopen(n.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) as usize)
+            .unwrap_or(0)
+    });
+    let mut address: *const std::ffi::c_void = std::ptr::null();
+    if let Ok(c_name) = std::ffi::CString::new(procname) {
+        for h in [h3, h2] {
+            if h != 0 {
+                let p = unsafe { libc::dlsym(h as *mut std::ffi::c_void, c_name.as_ptr()) };
+                if !p.is_null() {
+                    address = p as *const std::ffi::c_void;
+                    break;
+                }
+            }
+        }
+    }
+    if address.is_null() {
+        address = video_ctx.gl_get_proc_address(procname) as *const std::ffi::c_void;
+    }
     if address.is_null() {
         // SDL's Android GL loader delegates to eglGetProcAddress, which some
         // drivers only honour for extension entry points. Core GLES3 symbols
@@ -950,13 +982,15 @@ impl Window {
                     bundle.startup_orientation(options.device_family.unwrap());
             }
         } else {
-            // The app picker keeps its legacy geometry, without auto-selection.
-            options.device_screen_size = Some(
+            // The app picker keeps its legacy geometry, without auto-selection,
+            // while callers that pre-configured a specific guest geometry (such
+            // as ARM64 widescreen apps) keep their requested size.
+            options.device_screen_size.get_or_insert_with(|| {
                 options
                     .device_family
                     .unwrap_or(DeviceFamily::iPhone)
-                    .portrait_size(),
-            );
+                    .portrait_size()
+            });
         }
 
         // The "hidapi" feature of rust-sdl2 is enabled so that sdl2::sensor
@@ -1085,10 +1119,11 @@ impl Window {
             }
         }
 
-        // Resolve the camera/microphone bridge's JNI class and method IDs here:
-        // FindClass needs the app class loader, which is only reachable from
-        // this stack before guest code starts running on a coroutine stack.
+        // Resolve the Android JNI class and method IDs here: FindClass needs
+        // the app class loader, which is only reachable from this stack before
+        // guest code starts running on a coroutine stack.
         crate::android_media::populate_jni_cache();
+        crate::android_text_input::populate_jni_cache();
 
         #[cfg(target_os = "macos")]
         let max_height = window.size().1;
@@ -2024,6 +2059,12 @@ impl Window {
                 return true;
             }
         }
+    }
+
+    pub fn peek_event(&self) -> Option<&Event> {
+        self.high_priority_event
+            .as_ref()
+            .or_else(|| self.event_queue.front())
     }
 
     pub fn pop_event(&mut self) -> Option<Event> {
@@ -3067,9 +3108,15 @@ impl Window {
 
     pub fn stop_text_input(&self) {
         assert!(self.on_main_stack);
+        crate::android_text_input::set_preview(None);
         unsafe {
             sdl2_sys::SDL_StopTextInput();
         }
+    }
+
+    pub fn set_text_input_preview(&self, text: Option<&str>) {
+        assert!(self.on_main_stack);
+        crate::android_text_input::set_preview(text);
     }
 
     pub fn on_main_stack(&self) -> bool {

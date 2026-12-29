@@ -52,17 +52,12 @@ pub const FAST_OP_MUTEX_LOCK: u8 = 9;
 pub const FAST_OP_MUTEX_TRYLOCK: u8 = 10;
 pub const FAST_OP_CPP_MUTEX_TRYLOCK: u8 = 11;
 pub const FAST_OP_MUTEX_UNLOCK: u8 = 12;
-pub const FAST_OP_MUTEX_DESTROY: u8 = 13;
 pub const FAST_OP_COND_WAIT: u8 = 14;
-pub const FAST_OP_COND_TIMEDWAIT_REL: u8 = 15;
-pub const FAST_OP_COND_TIMEDWAIT: u8 = 16;
 pub const FAST_OP_COND_SIGNAL: u8 = 17;
 pub const FAST_OP_COND_BROADCAST: u8 = 18;
-pub const FAST_OP_CPP_COND_WAIT: u8 = 19;
-pub const FAST_OP_CPP_COND_TIMEDWAIT: u8 = 20;
 pub const FAST_OP_DISPATCH_SEM_SIGNAL: u8 = 21;
 pub const FAST_OP_MACH_SEM_SIGNAL: u8 = 22;
-pub const FAST_OP_DISPATCH_SEM_WAIT: u8 = 23;
+pub const FAST_OP_POSIX_SEM_POST: u8 = 23;
 pub const FAST_OP_POSIX_SEM_WAIT: u8 = 24;
 pub const FAST_OP_MACH_SEM_WAIT: u8 = 25;
 pub const FAST_OP_PTHREAD_JOIN: u8 = 26;
@@ -115,25 +110,16 @@ pub fn fast_op_for_symbol(name: &str) -> u8 {
         "_pthread_mutex_trylock" => FAST_OP_MUTEX_TRYLOCK,
         "__ZNSt3__15mutex8try_lockEv" => FAST_OP_CPP_MUTEX_TRYLOCK,
         "_pthread_mutex_unlock" | "__ZNSt3__15mutex6unlockEv" => FAST_OP_MUTEX_UNLOCK,
-        "_pthread_mutex_destroy" => FAST_OP_MUTEX_DESTROY,
         "_pthread_cond_wait" => FAST_OP_COND_WAIT,
-        "_pthread_cond_timedwait_relative_np" => FAST_OP_COND_TIMEDWAIT_REL,
-        "_pthread_cond_timedwait" => FAST_OP_COND_TIMEDWAIT,
         "_pthread_cond_signal" | "__ZNSt3__118condition_variable10notify_oneEv" => {
             FAST_OP_COND_SIGNAL
         }
         "_pthread_cond_broadcast" | "__ZNSt3__118condition_variable10notify_allEv" => {
             FAST_OP_COND_BROADCAST
         }
-        "__ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE" => {
-            FAST_OP_CPP_COND_WAIT
-        }
-        "__ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_5ratioILl1ELl1000000000EEEEEEE" => {
-            FAST_OP_CPP_COND_TIMEDWAIT
-        }
-        "_dispatch_semaphore_signal" | "_sem_post" => FAST_OP_DISPATCH_SEM_SIGNAL,
+        "_dispatch_semaphore_signal" => FAST_OP_DISPATCH_SEM_SIGNAL,
+        "_sem_post" => FAST_OP_POSIX_SEM_POST,
         "_semaphore_signal" => FAST_OP_MACH_SEM_SIGNAL,
-        "_dispatch_semaphore_wait" => FAST_OP_DISPATCH_SEM_WAIT,
         "_sem_wait" => FAST_OP_POSIX_SEM_WAIT,
         "_semaphore_wait" => FAST_OP_MACH_SEM_WAIT,
         "_pthread_join" => FAST_OP_PTHREAD_JOIN,
@@ -443,6 +429,10 @@ pub struct RawSessionLock {
 
 thread_local! {
     static OWNS_SESSION_LOCK: Cell<bool> = const { Cell::new(false) };
+    /// Counts how many times `without_lock` released a held session lock on
+    /// this thread. Slow-path HLE dispatch checks it to detect dispatches that
+    /// released `NATIVE_SESSION_LOCK` mid-handler.
+    pub static WITHOUT_LOCK_RELEASES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl RawSessionLock {
@@ -539,6 +529,7 @@ impl RawSessionLock {
         }
         let was_held = self.is_held_by_current_thread();
         if was_held {
+            WITHOUT_LOCK_RELEASES.with(|c| c.set(c.get().wrapping_add(1)));
             self.unlock();
         }
         let _relock = Relock {
@@ -580,6 +571,26 @@ pub unsafe fn jump_to_native_landing_pad(pc: u64, sp: u64, regs: &[u64; 31]) -> 
     );
 }
 
+// Innermost host assembly call on this thread. A fatal HLE call must return
+// through Rust normally before leaving the guest's (possibly deep) stack.
+#[cfg(target_arch = "aarch64")]
+thread_local! {
+    static HOST_RETURN: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn dispatch_with_boundary(frame: &mut NativeCallFrame, dispatch: impl FnOnce() -> bool) {
+    // Don't expose a return target across host frames, including foreign
+    // library callbacks. Nested guest calls establish their own boundary.
+    let [sp, pc] = HOST_RETURN.take();
+    let fatal = dispatch();
+    HOST_RETURN.set([sp, pc]);
+    if fatal && pc != 0 {
+        frame.x[0] = sp;
+        frame.lr = pc;
+    }
+}
+
 /// Invoke a native AArch64 guest entry point with full AAPCS64 register state
 /// (`x0..x8` and `q0..q7` in and out).
 #[cfg(target_arch = "aarch64")]
@@ -600,8 +611,25 @@ pub unsafe fn call_native_guest_frame_with_stack(
 ) {
     let ptr = frame as *mut NativeCallFrame;
     let sptr = stack_args.as_ptr();
+    let previous = HOST_RETURN.get();
+    let boundary = HOST_RETURN.with(|c| c.as_ptr());
     core::arch::asm!(
-        "sub sp, sp, #128",
+        // The first 128 bytes belong to the guest. Save the nonvolatile
+        // AAPCS64 registers above them in case no guest epilogue runs.
+        "sub sp, sp, #288",
+        "stp x19, x20, [sp, #128]",
+        "stp x21, x22, [sp, #144]",
+        "stp x23, x24, [sp, #160]",
+        "stp x25, x26, [sp, #176]",
+        "stp x27, x28, [sp, #192]",
+        "stp x29, x30, [sp, #208]",
+        "stp d8, d9, [sp, #224]",
+        "stp d10, d11, [sp, #240]",
+        "stp d12, d13, [sp, #256]",
+        "stp d14, d15, [sp, #272]",
+        "mov x9, sp",
+        "adr x10, 2f",
+        "stp x9, x10, [x23]",
         "ldp x9, x10, [x22, #0x00]",
         "stp x9, x10, [sp, #0x00]",
         "ldp x9, x10, [x22, #0x10]",
@@ -628,7 +656,6 @@ pub unsafe fn call_native_guest_frame_with_stack(
         "ldp q4, q5, [x20, #0xa0]",
         "ldp q6, q7, [x20, #0xc0]",
         "blr x21",
-        "add sp, sp, #128",
         "stp x0, x1, [x20, #0x00]",
         "stp x2, x3, [x20, #0x10]",
         "stp x4, x5, [x20, #0x20]",
@@ -638,11 +665,30 @@ pub unsafe fn call_native_guest_frame_with_stack(
         "stp q2, q3, [x20, #0x80]",
         "stp q4, q5, [x20, #0xa0]",
         "stp q6, q7, [x20, #0xc0]",
+        "b 3f",
+        // The HLE bridge returned here instead of to a noreturn caller.
+        "2:",
+        "mov sp, x0",
+        "ldp x19, x20, [sp, #128]",
+        "ldp x21, x22, [sp, #144]",
+        "ldp x23, x24, [sp, #160]",
+        "ldp x25, x26, [sp, #176]",
+        "ldp x27, x28, [sp, #192]",
+        "ldp x29, x30, [sp, #208]",
+        "ldp d8, d9, [sp, #224]",
+        "ldp d10, d11, [sp, #240]",
+        "ldp d12, d13, [sp, #256]",
+        "ldp d14, d15, [sp, #272]",
+        "str xzr, [x20]",
+        "3:",
+        "add sp, sp, #288",
         in("x20") ptr,
         in("x21") entry,
         in("x22") sptr,
+        in("x23") boundary,
         clobber_abi("C"),
     );
+    HOST_RETURN.set(previous);
 }
 
 /// Invoke a native AArch64 guest entry point directly on the current host CPU
@@ -685,7 +731,7 @@ pub fn scan_darwin_text(code: &[u8]) -> DarwinTextScan {
 }
 
 fn encode_arm64_b(from_pc: u64, to_pc: u64, link: bool) -> Result<u32, String> {
-    let delta = (to_pc as i64) - (from_pc as i64);
+    let delta = i128::from(to_pc) - i128::from(from_pc);
     if delta % 4 != 0 || delta < -(1 << 27) || delta >= (1 << 27) {
         return Err(format!(
             "ARM64 branch out of +/-128 MiB range: from={from_pc:#x} to={to_pc:#x}"
@@ -693,6 +739,93 @@ fn encode_arm64_b(from_pc: u64, to_pc: u64, link: bool) -> Result<u32, String> {
     }
     let op = if link { 0x9400_0000 } else { 0x1400_0000 };
     Ok(op | (((delta >> 2) as u32) & 0x03ff_ffff))
+}
+
+// Entered from a patched MRS with x16 and the original link register
+// already saved below Darwin's 128-byte red zone. The host call preserves
+// x19..x29, but even the upper halves of v8..v15 are volatile. Leave the
+// platform register x18 alone. Only the site's final LDR changes a guest GPR.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn read_guest_tpidr() {
+    core::arch::naked_asm!(
+        "hint #34", // BTI c
+        "sub sp, sp, #688",
+        "stp x0, x1, [sp, #0]",
+        "stp x2, x3, [sp, #16]",
+        "stp x4, x5, [sp, #32]",
+        "stp x6, x7, [sp, #48]",
+        "stp x8, x9, [sp, #64]",
+        "stp x10, x11, [sp, #80]",
+        "stp x12, x13, [sp, #96]",
+        "stp x14, x15, [sp, #112]",
+        "stp x17, x30, [sp, #128]",
+        "mrs x16, nzcv",
+        "mrs x17, fpcr",
+        "stp x16, x17, [sp, #144]",
+        "mrs x16, fpsr",
+        "str x16, [sp, #160]",
+        "stp q0, q1, [sp, #176]",
+        "stp q2, q3, [sp, #208]",
+        "stp q4, q5, [sp, #240]",
+        "stp q6, q7, [sp, #272]",
+        "stp q8, q9, [sp, #304]",
+        "stp q10, q11, [sp, #336]",
+        "stp q12, q13, [sp, #368]",
+        "stp q14, q15, [sp, #400]",
+        "stp q16, q17, [sp, #432]",
+        "stp q18, q19, [sp, #464]",
+        "stp q20, q21, [sp, #496]",
+        "stp q22, q23, [sp, #528]",
+        "stp q24, q25, [sp, #560]",
+        "stp q26, q27, [sp, #592]",
+        "stp q28, q29, [sp, #624]",
+        "stp q30, q31, [sp, #656]",
+        "bl {tid}",
+        "str x0, [sp, #704]", // caller's result slot at 688 + 16
+        "ldp q0, q1, [sp, #176]",
+        "ldp q2, q3, [sp, #208]",
+        "ldp q4, q5, [sp, #240]",
+        "ldp q6, q7, [sp, #272]",
+        "ldp q8, q9, [sp, #304]",
+        "ldp q10, q11, [sp, #336]",
+        "ldp q12, q13, [sp, #368]",
+        "ldp q14, q15, [sp, #400]",
+        "ldp q16, q17, [sp, #432]",
+        "ldp q18, q19, [sp, #464]",
+        "ldp q20, q21, [sp, #496]",
+        "ldp q22, q23, [sp, #528]",
+        "ldp q24, q25, [sp, #560]",
+        "ldp q26, q27, [sp, #592]",
+        "ldp q28, q29, [sp, #624]",
+        "ldp q30, q31, [sp, #656]",
+        "ldr x16, [sp, #160]",
+        "msr fpsr, x16",
+        "ldp x16, x17, [sp, #144]",
+        "msr fpcr, x17",
+        "msr nzcv, x16",
+        "ldp x17, x30, [sp, #128]",
+        "ldp x0, x1, [sp, #0]",
+        "ldp x2, x3, [sp, #16]",
+        "ldp x4, x5, [sp, #32]",
+        "ldp x6, x7, [sp, #48]",
+        "ldp x8, x9, [sp, #64]",
+        "ldp x10, x11, [sp, #80]",
+        "ldp x12, x13, [sp, #96]",
+        "ldp x14, x15, [sp, #112]",
+        "add sp, sp, #688",
+        "ret",
+        tid = sym get_current_guest_tid,
+    )
+}
+
+fn tls_reader_address() -> Result<u64, String> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Ok(read_guest_tpidr as *const () as usize as u64)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    Err("Native TLS patches require an AArch64 host".into())
 }
 
 /// Patch every `mrs xRd, tpidrro_el0` and `mrs xRd, tpidr_el0` instruction in
@@ -723,113 +856,55 @@ pub fn patch_darwin_tpidr_text(
     if sites.is_empty() {
         return Ok(0);
     }
-    // Each site needs 5 instructions (20 bytes), plus ~512 bytes for the shared
-    // common helper.
-    let needed = (512 + sites.len() * 20 + 0xffff) & !0xffff;
+    let reader = tls_reader_address()?;
+    const STUB_SIZE: usize = 16;
+    const SITE_SIZE: usize = 24;
+    let needed = (STUB_SIZE + sites.len() * SITE_SIZE).next_multiple_of(0x1_0000);
+    // Preflight every branch before mapping or modifying the image. Looking
+    // from the last MRS first rejects out-of-range candidates cheaply.
+    let fits = |base: u64| {
+        sites.iter().enumerate().rev().all(|(index, &(pc, _))| {
+            let slot = base + (STUB_SIZE + index * SITE_SIZE) as u64;
+            encode_arm64_b(pc, slot, false).is_ok()
+                && encode_arm64_b(slot + 4, base, true).is_ok()
+                && encode_arm64_b(slot + 20, pc + 4, false).is_ok()
+        })
+    };
     let mut helper_base = None;
     for step in 1u64..=1024 {
         let cand = text_base.saturating_sub(step * 0x1_0000);
-        if cand >= 0x1000_0000 && mem.read_bytes(cand, 4).is_none() {
-            if mem.map_zeroed_range(cand, needed as u64).is_ok() {
-                helper_base = Some(cand);
-                break;
-            }
+        if cand >= 0x1000_0000
+            && cand.checked_add(needed as u64).is_some()
+            && fits(cand)
+            && (0..needed)
+                .step_by(crate::mem64::PAGE_SIZE)
+                .all(|i| !mem.is_mapped(cand + i as u64))
+            && mem.map_zeroed_range(cand, needed as u64).is_ok()
+        {
+            helper_base = Some(cand);
+            break;
         }
     }
     let helper_base =
         helper_base.ok_or_else(|| format!("Could not map TLS patch page near {text_base:#x}"))?;
 
-    // Shared common helper at `helper_base`:
-    // Entry state: [sp+0]=orig_x16, [sp+8]=orig_x30, w16=rd (0..30),
-    // x30=ret_to_trampoline.
-    let fn_addr = get_current_guest_tid as *const () as usize as u64;
-    let lo = (fn_addr & 0xffff) as u32;
-    let mid1 = ((fn_addr >> 16) & 0xffff) as u32;
-    let mid2 = ((fn_addr >> 32) & 0xffff) as u32;
-    let hi = ((fn_addr >> 48) & 0xffff) as u32;
-    let common: [u32; 66] = [
-        0xd106_43ff,               // 0:  sub sp, sp, #400
-        0xa900_07e0,               // 1:  stp x0, x1, [sp, #0x000]
-        0xa901_0fe2,               // 2:  stp x2, x3, [sp, #0x010]
-        0xa902_17e4,               // 3:  stp x4, x5, [sp, #0x020]
-        0xa903_1fe6,               // 4:  stp x6, x7, [sp, #0x030]
-        0xa904_27e8,               // 5:  stp x8, x9, [sp, #0x040]
-        0xa905_2fea,               // 6:  stp x10, x11, [sp, #0x050]
-        0xa906_37ec,               // 7:  stp x12, x13, [sp, #0x060]
-        0xa907_3fee,               // 8:  stp x14, x15, [sp, #0x070]
-        0xa908_47f0,               // 9:  stp x16, x17, [sp, #0x080] (x16 = rd)
-        0xa909_4ff2,               // 10: stp x18, x19, [sp, #0x090]
-        0xa90a_57f4,               // 11: stp x20, x21, [sp, #0x0a0]
-        0xa90b_5ff6,               // 12: stp x22, x23, [sp, #0x0b0]
-        0xa90c_67f8,               // 13: stp x24, x25, [sp, #0x0c0]
-        0xa90d_6ffa,               // 14: stp x26, x27, [sp, #0x0d0]
-        0xa90e_77fc,               // 15: stp x28, x29, [sp, #0x0e0]
-        0xd53b_4211,               // 16: mrs x17, nzcv
-        0xa90f_47fe,               // 17: stp x30, x17, [sp, #0x0f0]
-        0xad08_07e0,               // 18: stp q0, q1, [sp, #0x100]
-        0xad09_0fe2,               // 19: stp q2, q3, [sp, #0x120]
-        0xad0a_17e4,               // 20: stp q4, q5, [sp, #0x140]
-        0xad0b_1fe6,               // 21: stp q6, q7, [sp, #0x160]
-        0xd280_0011 | (lo << 5),   // 22: movz x17, #lo
-        0xf2a0_0011 | (mid1 << 5), // 23: movk x17, #mid1, lsl #16
-        0xf2c0_0011 | (mid2 << 5), // 24: movk x17, #mid2, lsl #32
-        0xf2e0_0011 | (hi << 5),   // 25: movk x17, #hi, lsl #48
-        0xd63f_0220,               // 26: blr x17 -> x0 = guest_tid
-        0xb940_83f0,               // 27: ldr w16, [sp, #0x080] (rd)
-        0x7100_421f,               // 28: cmp w16, #16
-        0x5400_0061,               // 29: b.ne +12 (to insn 32)
-        0xf900_cbe0,               // 30: str x0, [sp, #0x190] (orig_x16 = 400)
-        0x1400_0007,               // 31: b +28 (to insn 38)
-        0x7100_7a1f,               // 32: cmp w16, #30
-        0x5400_0061,               // 33: b.ne +12 (to insn 36)
-        0xf900_cfe0,               // 34: str x0, [sp, #0x198] (orig_x30 = 408)
-        0x1400_0003,               // 35: b +12 (to insn 38)
-        0x9100_03f1,               // 36: mov x17, sp
-        0xf830_7a20,               // 37: str x0, [x17, x16, lsl #3]
-        0xad48_07e0,               // 38: ldp q0, q1, [sp, #0x100]
-        0xad49_0fe2,               // 39: ldp q2, q3, [sp, #0x120]
-        0xad4a_17e4,               // 40: ldp q4, q5, [sp, #0x140]
-        0xad4b_1fe6,               // 41: ldp q6, q7, [sp, #0x160]
-        0xa94f_47fe,               // 42: ldp x30, x17, [sp, #0x0f0]
-        0xd51b_4211,               // 43: msr nzcv, x17
-        0xa94e_77fc,               // 44: ldp x28, x29, [sp, #0x0e0]
-        0xa94d_6ffa,               // 45: ldp x26, x27, [sp, #0x0d0]
-        0xa94c_67f8,               // 46: ldp x24, x25, [sp, #0x0c0]
-        0xa94b_5ff6,               // 47: ldp x22, x23, [sp, #0x0b0]
-        0xa94a_57f4,               // 48: ldp x20, x21, [sp, #0x0a0]
-        0xa949_4ff2,               // 49: ldp x18, x19, [sp, #0x090]
-        0xa948_47f0,               // 50: ldp x16, x17, [sp, #0x080]
-        0xa947_3fee,               // 51: ldp x14, x15, [sp, #0x070]
-        0xa946_37ec,               // 52: ldp x12, x13, [sp, #0x060]
-        0xa945_2fea,               // 53: ldp x10, x11, [sp, #0x050]
-        0xa944_27e8,               // 54: ldp x8, x9, [sp, #0x040]
-        0xa943_1fe6,               // 55: ldp x6, x7, [sp, #0x030]
-        0xa942_17e4,               // 56: ldp x4, x5, [sp, #0x020]
-        0xa941_0fe2,               // 57: ldp x2, x3, [sp, #0x010]
-        0xa940_07e0,               // 58: ldp x0, x1, [sp, #0x000]
-        0x9106_43ff,               // 59: add sp, sp, #400
-        0xd65f_03c0,               // 60: ret
-        0xd503_201f,               // 61: nop
-        0xd503_201f,               // 62: nop
-        0xd503_201f,               // 63: nop
-        0xd503_201f,               // 64: nop
-        0xd503_201f,               // 65: nop
-    ];
-    for (i, &w) in common.iter().enumerate() {
-        mem.write_bytes(helper_base + (i * 4) as u64, &w.to_le_bytes())
-            .ok_or("write TLS common helper failed")?;
-    }
-    let mut cursor = helper_base + 512;
+    // The Rust helper need not be within BL range of guest code.
+    mem.write_u32(helper_base, 0x5800_0050) // ldr x16, pc+8
+        .and_then(|_| mem.write_u32(helper_base + 4, 0xd61f_0200)) // br x16
+        .and_then(|_| mem.write_u64(helper_base + 8, reader))
+        .ok_or("write TLS helper stub failed")?;
+    let mut cursor = helper_base + STUB_SIZE as u64;
     for &(site_pc, rd) in &sites {
         let b_to_tramp = encode_arm64_b(site_pc, cursor, false)?;
-        let bl_common = encode_arm64_b(cursor + 8, helper_base, true)?;
-        let b_back = encode_arm64_b(cursor + 16, site_pc + 4, false)?;
-        let tramp: [u32; 5] = [
-            0xa9bf_7bf0,                    // stp x16, x30, [sp, #-16]!
-            0x5280_0010 | ((rd & 31) << 5), // movz w16, #rd
-            bl_common,                      // bl common_helper
-            0xa8c1_7bf0,                    // ldp x16, x30, [sp], #16
-            b_back,                         // b site_pc + 4
+        // Reserve 32 bytes below the guest red zone. Reload the destination
+        // last, so x16 and x30 work without special cases or flag changes.
+        let tramp: [u32; SITE_SIZE / 4] = [
+            0xa9b6_7bf0, // stp x16, x30, [sp, #-160]!
+            encode_arm64_b(cursor + 4, helper_base, true)?,
+            0xa940_7bf0,      // ldp x16, x30, [sp]
+            0xf940_0be0 | rd, // ldr xRd, [sp, #16]
+            0x9102_83ff,      // add sp, sp, #160
+            encode_arm64_b(cursor + 20, site_pc + 4, false)?,
         ];
         for (i, &w) in tramp.iter().enumerate() {
             mem.write_bytes(cursor + (i * 4) as u64, &w.to_le_bytes())
@@ -837,7 +912,7 @@ pub fn patch_darwin_tpidr_text(
         }
         mem.write_bytes(site_pc, &b_to_tramp.to_le_bytes())
             .ok_or("patch mrs tpidr site failed")?;
-        cursor += 20;
+        cursor += SITE_SIZE as u64;
     }
     mem.make_executable(helper_base, needed as u64)?;
     Ok(sites.len())
@@ -884,9 +959,9 @@ pub fn host_thread_stack_bounds() -> (u64, u64) {
 /// `pthread_cond_t`, `dispatch_semaphore_t`, and `pthread_create`/`join` when
 /// running guest threads on parallel host `std::thread`s.
 pub struct NativeThreadRuntime {
-    mutexes: Mutex<HashMap<u64, Arc<(Mutex<NativeMutexState>, Condvar)>>>,
+    mutexes: Mutex<HashMap<u64, Arc<NativeMutex>>>,
     conds: Mutex<HashMap<u64, Arc<(Mutex<u64>, Condvar)>>>,
-    semaphores: Mutex<HashMap<u64, Arc<(Mutex<i64>, Condvar)>>>,
+    semaphores: Mutex<HashMap<u64, Arc<GuestSemaphore>>>,
     threads: Mutex<HashMap<u64, std::thread::JoinHandle<u64>>>,
     stacks: Mutex<HashMap<u64, (u64, u64)>>,
 }
@@ -896,6 +971,66 @@ struct NativeMutexState {
     owner: u64,
     depth: u32,
     recursive: bool,
+}
+
+// Darwin pthread/pthread_impl.h. libc++ uses the same static initializer.
+pub const NORMAL: u32 = 0x32aa_aba7;
+pub const ERRORCHECK: u32 = 0x32aa_aba1;
+pub const RECURSIVE: u32 = 0x32aa_aba2;
+const FIRSTFIT: u32 = 0x32aa_aba3;
+
+#[derive(Default)]
+struct NativeMutex {
+    state: Mutex<NativeMutexState>,
+    ready: Condvar,
+}
+
+impl NativeMutex {
+    fn lock(&self, tid: u64, try_only: bool) -> i32 {
+        let mut state = self.state.lock().unwrap();
+        while state.depth != 0 {
+            if state.owner == tid && state.recursive {
+                if state.depth == u16::MAX as u32 {
+                    return 35; // Darwin EAGAIN
+                }
+                break;
+            }
+            if try_only {
+                return 16; // EBUSY
+            }
+            if state.owner == tid {
+                return 11; // EDEADLK
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+        state.owner = tid;
+        state.depth += 1;
+        0
+    }
+
+    fn unlock(&self, tid: u64) -> i32 {
+        let mut state = self.state.lock().unwrap();
+        if state.depth == 0 || state.owner != tid {
+            return 1; // EPERM
+        }
+        state.depth -= 1;
+        if state.depth == 0 {
+            self.ready.notify_one();
+        }
+        0
+    }
+}
+
+#[derive(Default)]
+struct GuestSemaphore {
+    state: Mutex<SemaphoreState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct SemaphoreState {
+    permits: i64,
+    waiters: i64,
 }
 
 impl NativeThreadRuntime {
@@ -924,106 +1059,58 @@ impl NativeThreadRuntime {
         host_thread_stack_bounds()
     }
 
-    fn get_mutex(&self, addr: u64, recursive: bool) -> Arc<(Mutex<NativeMutexState>, Condvar)> {
-        let mut map = self.mutexes.lock().unwrap();
-        map.entry(addr)
-            .or_insert_with(|| {
-                // Recognize Darwin's PTHREAD_RECURSIVE_MUTEX_INITIALIZER
-                // (0x32aaaba2).
-                let is_static_recursive =
-                    addr >= 0x1000 && unsafe { *(addr as *const u32) } == 0x32aa_aba2;
-                Arc::new((
-                    Mutex::new(NativeMutexState {
-                        owner: 0,
-                        depth: 0,
-                        recursive: recursive || is_static_recursive,
-                    }),
-                    Condvar::new(),
-                ))
-            })
-            .clone()
-    }
-
-    pub fn mutex_init(&self, addr: u64, recursive: bool) {
-        let mut map = self.mutexes.lock().unwrap();
-        map.insert(
-            addr,
-            Arc::new((
-                Mutex::new(NativeMutexState {
-                    owner: 0,
-                    depth: 0,
-                    recursive,
+    /// First use of a static mutex goes through the session's checked guest
+    /// memory reader. Subsequent operations only need this shared registry.
+    pub fn register_mutex(&self, addr: u64, signature: u32) -> bool {
+        if addr == 0 || !matches!(signature, NORMAL | ERRORCHECK | RECURSIVE | FIRSTFIT) {
+            return false;
+        }
+        self.mutexes.lock().unwrap().entry(addr).or_insert_with(|| {
+            Arc::new(NativeMutex {
+                state: Mutex::new(NativeMutexState {
+                    recursive: signature == RECURSIVE,
+                    ..Default::default()
                 }),
-                Condvar::new(),
-            )),
-        );
+                ..Default::default()
+            })
+        });
+        true
     }
 
-    pub fn mutex_lock(&self, addr: u64, tid: u64, recursive: bool) -> i32 {
-        let pair = self.get_mutex(addr, recursive);
-        let (lock, cv) = &*pair;
-        let mut st = lock.lock().unwrap();
-        let mut warned = false;
-        loop {
-            if st.depth == 0 {
-                st.owner = tid;
-                st.depth = 1;
-                return 0;
-            }
-            if st.owner == tid {
-                if st.recursive {
-                    st.depth += 1;
-                    return 0;
-                }
-                return 11; // EDEADLK: never self-deadlock on same-thread relock
-            }
-            let (g, res) = cv.wait_timeout(st, Duration::from_secs(3)).unwrap();
-            st = g;
-            if res.timed_out() && st.depth != 0 && !warned {
-                warned = true;
-                log!(
-                    "[arm64-native] STALL >3s mutex_lock addr={addr:#x} tid={tid:#x} owner={:#x} depth={} rec={}",
-                    st.owner,
-                    st.depth,
-                    st.recursive
-                );
-            }
-        }
+    pub fn mutex_op(&self, op: u8, addr: u64, tid: u64) -> Option<u64> {
+        let mutex = self.mutexes.lock().unwrap().get(&addr)?.clone();
+        Some(match op {
+            FAST_OP_MUTEX_LOCK => mutex.lock(tid, false) as u64,
+            FAST_OP_MUTEX_TRYLOCK => mutex.lock(tid, true) as u64,
+            FAST_OP_CPP_MUTEX_TRYLOCK => (mutex.lock(tid, true) == 0) as u64,
+            FAST_OP_MUTEX_UNLOCK => mutex.unlock(tid) as u64,
+            _ => return None,
+        })
     }
 
-    pub fn mutex_unlock(&self, addr: u64, tid: u64) -> i32 {
-        let pair = self.get_mutex(addr, false);
-        let (lock, cv) = &*pair;
-        let mut st = lock.lock().unwrap();
-        if st.depth == 0 || (st.owner != 0 && st.owner != tid) {
-            return 1; // EPERM
+    pub fn mutex_destroy(&self, addr: u64) -> i32 {
+        let mut map = self.mutexes.lock().unwrap();
+        let Some(mutex) = map.get(&addr) else {
+            return 22;
+        };
+        // Waiters retain their Arc, including across cond_wait's unlock.
+        if Arc::strong_count(mutex) > 1 || mutex.state.lock().unwrap().depth != 0 {
+            return 16;
         }
-        st.depth -= 1;
-        if st.depth == 0 {
-            st.owner = 0;
-            cv.notify_one();
-        }
+        map.remove(&addr);
         0
     }
 
-    pub fn mutex_trylock(&self, addr: u64, tid: u64) -> i32 {
-        let pair = self.get_mutex(addr, false);
-        let (lock, _) = &*pair;
-        let mut st = lock.lock().unwrap();
-        if st.depth == 0 {
-            st.owner = tid;
-            st.depth = 1;
-            return 0;
+    pub fn cond_destroy(&self, addr: u64) -> i32 {
+        let mut map = self.conds.lock().unwrap();
+        if map
+            .get(&addr)
+            .is_some_and(|pair| Arc::strong_count(pair) > 1)
+        {
+            return 16;
         }
-        if st.owner == tid && st.recursive {
-            st.depth += 1;
-            return 0;
-        }
-        16 // EBUSY
-    }
-
-    pub fn mutex_destroy(&self, addr: u64) {
-        self.mutexes.lock().unwrap().remove(&addr);
+        map.remove(&addr);
+        0
     }
 
     pub fn cond_wait(
@@ -1033,17 +1120,27 @@ impl NativeThreadRuntime {
         tid: u64,
         timeout: Option<Duration>,
     ) -> i32 {
-        let cond_pair = {
-            let mut map = self.conds.lock().unwrap();
-            map.entry(cond_addr)
-                .or_insert_with(|| Arc::new((Mutex::new(0u64), Condvar::new())))
-                .clone()
+        if cond_addr == 0 {
+            return 22;
+        }
+        let Some(mutex) = self.mutexes.lock().unwrap().get(&mutex_addr).cloned() else {
+            return 22;
         };
+        let cond_pair = self
+            .conds
+            .lock()
+            .unwrap()
+            .entry(cond_addr)
+            .or_default()
+            .clone();
         let (c_lock, c_cv) = &*cond_pair;
         let seq_guard = c_lock.lock().unwrap();
         let start_seq = *seq_guard;
         // Release the guest mutex before sleeping on the condition variable.
-        let _ = self.mutex_unlock(mutex_addr, tid);
+        let err = mutex.unlock(tid);
+        if err != 0 {
+            return err;
+        }
         let timed_out = if let Some(dur) = timeout {
             let (g, res) = c_cv.wait_timeout(seq_guard, dur).unwrap();
             let to = res.timed_out() && *g == start_seq;
@@ -1057,7 +1154,10 @@ impl NativeThreadRuntime {
             drop(g);
             false
         };
-        let _ = self.mutex_lock(mutex_addr, tid, false);
+        let err = mutex.lock(tid, false);
+        if err != 0 {
+            return err;
+        }
         if timed_out {
             60 // ETIMEDOUT on Darwin
         } else {
@@ -1066,12 +1166,16 @@ impl NativeThreadRuntime {
     }
 
     pub fn cond_signal(&self, cond_addr: u64, broadcast: bool) -> i32 {
-        let cond_pair = {
-            let mut map = self.conds.lock().unwrap();
-            map.entry(cond_addr)
-                .or_insert_with(|| Arc::new((Mutex::new(0u64), Condvar::new())))
-                .clone()
-        };
+        if cond_addr == 0 {
+            return 22;
+        }
+        let cond_pair = self
+            .conds
+            .lock()
+            .unwrap()
+            .entry(cond_addr)
+            .or_default()
+            .clone();
         let (c_lock, c_cv) = &*cond_pair;
         let mut seq = c_lock.lock().unwrap();
         *seq = seq.wrapping_add(1);
@@ -1084,63 +1188,61 @@ impl NativeThreadRuntime {
     }
 
     pub fn semaphore_create(&self, handle: u64, initial: i64) {
+        let sem = GuestSemaphore::default();
+        sem.state.lock().unwrap().permits = initial;
         self.semaphores
             .lock()
             .unwrap()
-            .insert(handle, Arc::new((Mutex::new(initial), Condvar::new())));
+            .insert(handle, Arc::new(sem));
     }
 
-    pub fn semaphore_signal(&self, handle: u64) -> i64 {
-        let pair = {
-            let mut map = self.semaphores.lock().unwrap();
-            map.entry(handle)
-                .or_insert_with(|| Arc::new((Mutex::new(0), Condvar::new())))
-                .clone()
-        };
-        let (lock, cv) = &*pair;
-        let mut count = lock.lock().unwrap();
-        *count += 1;
-        cv.notify_one();
-        1
+    pub fn semaphore_destroy(&self, handle: u64) -> bool {
+        self.semaphores.lock().unwrap().remove(&handle).is_some()
     }
 
-    pub fn semaphore_wait(&self, handle: u64, timeout: Option<Duration>) -> bool {
-        let pair = {
-            let mut map = self.semaphores.lock().unwrap();
-            map.entry(handle)
-                .or_insert_with(|| Arc::new((Mutex::new(0), Condvar::new())))
-                .clone()
-        };
-        let (lock, cv) = &*pair;
-        let mut count = lock.lock().unwrap();
-        let deadline = timeout.map(|d| Instant::now() + d);
-        let mut warned = false;
-        while *count <= 0 {
-            if let Some(dl) = deadline {
-                let now = Instant::now();
-                if now >= dl {
-                    return false;
-                }
-                let (guard, res) = cv.wait_timeout(count, dl - now).unwrap();
-                count = guard;
-                if res.timed_out() && *count <= 0 {
-                    return false;
-                }
-            } else {
-                let (guard, res) = cv.wait_timeout(count, Duration::from_secs(3)).unwrap();
-                count = guard;
-                if res.timed_out() && *count <= 0 && !warned {
-                    warned = true;
-                    log!(
-                        "[arm64-native] STALL >3s semaphore_wait handle={handle:#x} tid={:#x} count={}",
-                        get_current_guest_tid(),
-                        *count
-                    );
-                }
-            }
+    // Only legacy POSIX sem_t addresses can be initialized lazily. Never
+    // resurrect released dispatch objects or destroyed Mach ports.
+    fn semaphore(&self, handle: u64, posix: bool) -> Option<Arc<GuestSemaphore>> {
+        let mut map = self.semaphores.lock().unwrap();
+        if posix {
+            return Some(map.entry(handle).or_default().clone());
         }
-        *count -= 1;
-        true
+        map.get(&handle).cloned()
+    }
+
+    pub fn semaphore_signal(&self, handle: u64, posix: bool) -> Option<bool> {
+        let sem = self.semaphore(handle, posix)?;
+        let mut state = sem.state.lock().unwrap();
+        let wake = state.waiters > state.permits;
+        state.permits = state.permits.checked_add(1)?;
+        if wake {
+            sem.ready.notify_one();
+        }
+        Some(wake)
+    }
+
+    pub fn semaphore_wait(
+        &self,
+        handle: u64,
+        timeout: Option<Duration>,
+        posix: bool,
+    ) -> Option<bool> {
+        let sem = self.semaphore(handle, posix)?;
+        let mut state = sem.state.lock().unwrap();
+        if state.permits == 0 && timeout != Some(Duration::ZERO) {
+            state.waiters += 1;
+            let empty = |s: &mut SemaphoreState| s.permits == 0;
+            state = match timeout {
+                Some(t) => sem.ready.wait_timeout_while(state, t, empty).unwrap().0,
+                None => sem.ready.wait_while(state, empty).unwrap(),
+            };
+            state.waiters -= 1;
+        }
+        if state.permits == 0 {
+            return Some(false);
+        }
+        state.permits -= 1;
+        Some(true)
     }
 
     /// Spawn a real host OS thread executing a native AArch64 guest entry
@@ -1159,7 +1261,9 @@ impl NativeThreadRuntime {
             .spawn(move || {
                 set_current_guest_tid(tid);
                 rt.register_current_thread_stack(tid);
-                unsafe { call_native_guest(entry, arg, 0, 0, 0) }
+                let ret = unsafe { call_native_guest(entry, arg, 0, 0, 0) };
+                log!("[arm64-native] guest thread tid={tid:#x} start={entry:#x} returned {ret:#x}");
+                ret
             })
             .map_err(|e| format!("spawn_native_thread failed: {e}"))?;
         self.threads.lock().unwrap().insert(tid, handle);
@@ -1174,6 +1278,72 @@ impl NativeThreadRuntime {
 
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
+    #[test]
+    fn without_lock_release_counter_tracks_only_real_unlocks() {
+        let lock = RawSessionLock::new();
+        let before = WITHOUT_LOCK_RELEASES.with(|c| c.get());
+        // Not holding the lock: without_lock must not touch lock ownership.
+        lock.without_lock(|| {
+            assert!(!lock.is_held_by_current_thread());
+        });
+        assert_eq!(WITHOUT_LOCK_RELEASES.with(|c| c.get()), before);
+
+        // Holding the lock: without_lock must release and re-acquire.
+        lock.lock();
+        assert!(lock.is_held_by_current_thread());
+        lock.without_lock(|| {
+            assert!(!lock.is_held_by_current_thread());
+            // A nested HLE call on the same thread can re-lock and unlock
+            // without deadlocking; the outer without_lock must still re-lock
+            // once on scope exit, never leaving OWNS=true with locked=false.
+            lock.lock();
+            assert!(lock.is_held_by_current_thread());
+            lock.unlock();
+            assert!(!lock.is_held_by_current_thread());
+        });
+        assert!(lock.is_held_by_current_thread());
+        assert_eq!(WITHOUT_LOCK_RELEASES.with(|c| c.get()), before + 1);
+        lock.unlock();
+        assert!(!lock.is_held_by_current_thread());
+    }
+
+    #[test]
+    fn dispatch_semaphore_wakes_only_pending_waiters_and_expires() {
+        use super::*;
+        let rt = Arc::new(NativeThreadRuntime::new());
+        let key = 17;
+        rt.semaphore_create(key, 0);
+        let thread_rt = rt.clone();
+        let waiter = std::thread::spawn(move || {
+            thread_rt.semaphore_wait(key, Some(Duration::from_secs(3)), false)
+        });
+        let sem = rt.semaphore(key, false).unwrap();
+        let start = std::time::Instant::now();
+        while sem.state.lock().unwrap().waiters == 0 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        assert_eq!(rt.semaphore_signal(key, false), Some(true));
+        assert_eq!(rt.semaphore_signal(key, false), Some(false));
+        assert_eq!(waiter.join().unwrap(), Some(true));
+        assert_eq!(
+            rt.semaphore_wait(key, Some(Duration::ZERO), false),
+            Some(true)
+        );
+        assert_eq!(
+            rt.semaphore_wait(key, Some(Duration::ZERO), false),
+            Some(false)
+        );
+        assert!(rt.semaphore_destroy(key));
+        assert_eq!(rt.semaphore_signal(key, false), None);
+        rt.semaphore_create(key, i64::MAX);
+        assert_eq!(rt.semaphore_signal(key, false), None);
+        assert_eq!(
+            rt.semaphore_wait(key, Some(Duration::ZERO), false),
+            Some(true)
+        );
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1188,6 +1358,35 @@ mod tests {
             let d0 = f64::from_bits(f.q[0][0]);
             f.q[0][0] = (d0 + 1.5).to_bits();
         }
+    }
+
+    #[test]
+    fn arm64_abort_returns_through_each_nested_host_frame() {
+        extern "C" fn dispatch(_: u32, frame: *mut NativeCallFrame) {
+            let f = unsafe { &mut *frame };
+            let (entry, depth) = (f.x[0], f.x[1]);
+            dispatch_with_boundary(f, || {
+                depth == 0 || unsafe { call_native_guest(entry, entry, depth - 1, 0, 0) == 0 }
+            });
+        }
+        let arena = NativeExecArena::new(64 * 1024).unwrap();
+        let bridge = emit_native_hle_bridge(&arena, 0, dispatch).unwrap();
+        emit_native_trampoline_slot(&arena, 0x100, 1, bridge).unwrap();
+        let entry = arena
+            .write_insns(
+                0x200,
+                &[
+                    0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+                    0x9100_03fd, // mov x29, sp
+                    0x97ff_ffbe, // bl trampoline
+                    0xd280_0540, // mov x0, #42 (must never run)
+                    0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+                    0xd65f_03c0, // ret
+                ],
+            )
+            .unwrap();
+        assert_eq!(unsafe { call_native_guest(entry, entry, 3, 0, 0) }, 0);
+        assert_eq!(HOST_RETURN.get(), [0, 0]);
     }
 
     #[test]
@@ -1249,10 +1448,14 @@ mod tests {
 
         // 2c. Verify real host mutex + semaphore across threads
         rt.semaphore_create(0x100, 0);
-        assert_eq!(rt.mutex_lock(0x200, 1, false), 0);
-        assert_eq!(rt.mutex_unlock(0x200, 1), 0);
-        rt.semaphore_signal(0x100);
-        assert!(rt.semaphore_wait(0x100, Some(Duration::from_millis(50))));
+        assert!(rt.register_mutex(0x200, NORMAL));
+        assert_eq!(rt.mutex_op(FAST_OP_MUTEX_LOCK, 0x200, 1), Some(0));
+        assert_eq!(rt.mutex_op(FAST_OP_MUTEX_UNLOCK, 0x200, 1), Some(0));
+        assert_eq!(rt.semaphore_signal(0x100, false), Some(false));
+        assert_eq!(
+            rt.semaphore_wait(0x100, Some(Duration::from_millis(50)), false),
+            Some(true)
+        );
 
         eprintln!(
             "ARM64 NATIVE BENCH (20M iters): Native-1T={nat1_ms:.2} ms vs Native-4T={nat4_ms:.2} ms"

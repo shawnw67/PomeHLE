@@ -374,7 +374,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     {
         () = msg![env; view setFrame:bounds];
     }
-    () = msg![env; view layoutSubviews];
+    () = msg![env; view layoutIfNeeded];
     let superview_after: id = msg![env; view superview];
     let hidden_after: bool = msg![env; view isHidden];
     let frame_after: CGRect = msg![env; view frame];

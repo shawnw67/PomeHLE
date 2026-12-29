@@ -1668,7 +1668,7 @@ SUP-AL90a（Android 12）重新构建安装后，冷启动到主菜单点击 New
   1. `点设置报错.txt`：`Object ... (class "UISlider") does not respond to selector "setValue:"!`（同时加载了 `UISegmentedControl` / `UISegment`）。
   2. `关于模块列表的调度.txt` & `有关任务界面中天空盒以及可能的光影问题.txt`：`Object ... (class "_PomeHLE_NSMutableSet") does not respond to selector "objectsPassingTest:"!`（`LR=0x7dc3f`）。
   3. `有关模块调取.txt`：`Object ... (class "BSManagedShip") does not respond to selector "addUnitsObject:"!`（`LR=0x8bee9`）。
-  4. `战舰打造无法打开.txt`：`com.jsbak.Warship 2.2.1.0`（`MinimumOSVersion=10.0`、`DTPlatformVersion=17.4`、声明 `arm64` 且无 32 位切片），PomeHLE 仅支持 32 位 ARM（armv6/armv7）故报 `Executable is not for an ARM CPU!`；同批下载的 `Warship1（32）.ipa` 为 `com.space.Warship 2.1.27.2`（`armv7`、`MinimumOSVersion=6.1`、`DTPlatformVersion=11.1`），属于 32 位版本。
+  4. `战舰打造无法打开.txt`：`com.jsbak.Warship 2.2.1.0`（`MinimumOSVersion=10.0`、`DTPlatformVersion=17.4`、声明 `arm64` 且无 32 位切片），当时的测试构建报错 `Executable is not for an ARM CPU!`；同批下载的 `Warship1（32）.ipa` 为 `com.space.Warship 2.1.27.2`（`armv7`、`MinimumOSVersion=6.1`、`DTPlatformVersion=11.1`），属于 32 位版本。
 - 通用共享框架修复（无游戏名/Bundle ID 特判）：
   - `src/frameworks/foundation/ns_set.rs`：为 `NSSet` / `NSMutableSet` 实现 `objectsPassingTest:` 与 `objectsWithOptions:passingTest:`（调用 guest Block 谓词并支持 `*stop = YES` 提前终止）。
   - `src/frameworks/foundation/ns_persistent_store_coordinator.rs`：在 `install_entity_accessors` 中为 Core Data 一对多关系动态合成 `add<Key>Object:`、`remove<Key>Object:`、`add<Key>:`、`remove<Key>:`，同步维护 `NSMutableSet` 与反向关系 `update_inverse_link`；同时在 `context_fetch_objects` 模板过滤中支持空串 `""` 匹配 `nil` 以及 `NSNumber`/`NSString` 数值串比较（修复 `AllShips` 模板 `filters=[type="", foreign="0"]` 误把玩家已有战舰全部过滤掉导致 `Customization` 显示「拥有战舰 0 艘」的问题）。

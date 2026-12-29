@@ -10,8 +10,12 @@ use crate::dyld::{export_c_func, export_c_func_aliased, FunctionExports};
 use crate::frameworks::opengles::eagl::{EAGLContextHostObject, GLShadowState};
 use crate::frameworks::opengles::matrix_palette::{self, ArrayPointer as PaletteArrayPointer};
 use crate::frameworks::opengles::software_vao::{self, ArrayPointer, FixedArray};
+use crate::gles::pixel_transfer::{Direction, Transfer};
 use crate::gles::{gles11_raw as gles11, GuestGlesCallGuard, GLES};
-use crate::mem::{ConstPtr, ConstVoidPtr, GuestISize, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr};
+use crate::mem::{
+    ConstPtr, ConstVoidPtr, GuestISize, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr, SafeRead,
+    SafeWrite,
+};
 use crate::objc::nil;
 use crate::parallel_jit::{GlCall, QueuedGlCall};
 use crate::window::DeviceFamily;
@@ -303,78 +307,7 @@ pub(super) fn with_ctx_and_mem<T, U: Default>(env: &mut Environment, f: T) -> U
 where
     T: FnOnce(&mut dyn GLES, &mut Mem) -> U,
 {
-    if env
-        .framework_state
-        .opengles
-        .current_ctx_for_thread(env.current_thread)
-        .is_none()
-    {
-        log_dbg!(
-            "Skipping GLES call without context (line {})",
-            std::panic::Location::caller().line()
-        );
-        return U::default();
-    }
-    let started = env
-        .options
-        .performance_test
-        .map(|_| std::time::Instant::now());
-    let trace = env.options.trace_gl_errors;
-    let caller = std::panic::Location::caller();
-    // `sync_context` now returns None when no GL context is bound to the
-    // calling thread. The guard above already short-circuits the common
-    // case where the *guest* never made a context current, but on edge
-    // cases (e.g. context destroyed mid-call, headless GLES driver missing,
-    // see HyperHLE log #5) we may still hit None here. Treat it the same
-    // as the no-context branch above: log once and return the default.
-    let Some(mut gles) = super::sync_context(
-        &mut env.framework_state.opengles,
-        &mut env.objc,
-        env.window
-            .as_mut()
-            .expect("OpenGL ES is not supported in headless mode"),
-        env.current_thread,
-    ) else {
-        log_dbg!(
-            "Skipping GLES call after sync_context returned None (line {})",
-            caller.line()
-        );
-        return U::default();
-    };
-    // Clear any sticky host-GL error before the call so that the post-call
-    // trace report only reflects errors raised by *this* dispatch, not
-    // leftovers from untraced internal code paths (EAGL present, context
-    // sync, etc.). Without this, one bad call makes every later traced
-    // call report the same code at the wrong line.
-    if trace {
-        unsafe { gles.GetError() };
-    }
-    let res = {
-        let _guest_call_guard = GuestGlesCallGuard::enter();
-        f(gles.as_mut(), &mut env.mem)
-    };
-    if trace {
-        let err = unsafe { gles.GetError() };
-        if err != 0 {
-            log!(
-                "[--trace-gl-errors] {} call reported glGetError() = {:#x} \
-                 dispatched from {}:{}",
-                gles.diagnostic_profile(),
-                err,
-                caller.file(),
-                caller.line()
-            );
-            if err == 0x506 {
-                log_incomplete_framebuffer(gles.as_mut());
-            }
-        }
-    }
-    drop(gles);
-    if let Some(started) = started {
-        env.framework_state.performance.gl += started.elapsed();
-        env.framework_state.performance.gl_calls += 1;
-    }
-    res
+    with_ctx_mem_and_shadow(env, |gles, mem, _| f(gles, mem))
 }
 
 /// Like [with_ctx_and_mem], but the closure also gets the current context's
@@ -450,69 +383,6 @@ where
     res
 }
 
-#[track_caller]
-fn with_ctx_and_mem_no_skip<T, U: Default>(env: &mut Environment, f: T) -> U
-where
-    T: FnOnce(&mut dyn GLES, &mut Mem) -> U,
-{
-    let started = env
-        .options
-        .performance_test
-        .map(|_| std::time::Instant::now());
-    let trace = env.options.trace_gl_errors;
-    let caller = std::panic::Location::caller();
-    // _no_skip historically panicked if there was no current context,
-    // but real games (HyperHLE log #5 / Resident Evil 4) hit this on
-    // worker threads that issue GL calls after `setCurrentContext:nil`.
-    // Apple's documented behaviour is "GL calls silently fail" — mirror
-    // that by returning the type's default instead of aborting the
-    // emulator. The trade-off vs. with_ctx_and_mem is unchanged: we still
-    // attempt the call when a context exists, even if it isn't the one
-    // the guest expects.
-    let Some(mut gles) = super::sync_context(
-        &mut env.framework_state.opengles,
-        &mut env.objc,
-        env.window
-            .as_mut()
-            .expect("OpenGL ES is not supported in headless mode"),
-        env.current_thread,
-    ) else {
-        log!(
-            "Warning: with_ctx_and_mem_no_skip dispatched from {}:{} found \
-             no current GL context; returning default.",
-            caller.file(),
-            caller.line()
-        );
-        return U::default();
-    };
-    let res = {
-        let _guest_call_guard = GuestGlesCallGuard::enter();
-        f(gles.as_mut(), &mut env.mem)
-    };
-    if trace {
-        let err = unsafe { gles.GetError() };
-        if err != 0 {
-            log!(
-                "[--trace-gl-errors] {} call reported glGetError() = {:#x} \
-                 dispatched from {}:{}",
-                gles.diagnostic_profile(),
-                err,
-                caller.file(),
-                caller.line()
-            );
-            if err == 0x506 {
-                log_incomplete_framebuffer(gles.as_mut());
-            }
-        }
-    }
-    drop(gles);
-    if let Some(started) = started {
-        env.framework_state.performance.gl += started.elapsed();
-        env.framework_state.performance.gl_calls += 1;
-    }
-    res
-}
-
 /// Runs `f` with the `OES_matrix_palette` emulation state of the current
 /// context, or returns [None] if there's no current context. `f` must not call
 /// this again.
@@ -561,6 +431,224 @@ fn read_matrixx(mem: &Mem, m: ConstPtr<GLfixed>) -> [f32; 16] {
 }
 fn fixed(value: GLfixed) -> f32 {
     value as f32 / 65536.0
+}
+
+/// Validate client spans before passing raw pointers to the driver. An empty
+/// call still reaches GL (including negative dimensions for GL validation).
+/// A non-empty span outside guest memory must never become a host pointer.
+#[track_caller]
+fn with_client_memory(
+    env: &mut Environment,
+    f: impl FnOnce(&mut dyn GLES, &mut Mem, &mut GLShadowState) -> Option<()>,
+) {
+    let invalid = with_ctx_mem_and_shadow(env, |gl, mem, shadow| f(gl, mem, shadow).is_none());
+    if invalid {
+        let state = &mut env.framework_state.opengles;
+        if let Some(ctx) = *state.current_ctx_for_thread(env.current_thread) {
+            state
+                .pending_errors
+                .entry(ctx)
+                .or_insert(gles11::INVALID_VALUE);
+        }
+    }
+}
+
+fn guest_span_len(count: i64, element_size: u32) -> Option<GuestUSize> {
+    GuestUSize::try_from(count.max(0))
+        .ok()?
+        .checked_mul(element_size)
+}
+
+fn guest_array_ptr<T: SafeRead>(mem: &Mem, ptr: ConstPtr<T>, count: i64) -> Option<*const T> {
+    guest_const_data_ptr(
+        mem,
+        ptr.cast_void(),
+        count,
+        crate::mem::guest_size_of::<T>(),
+    )
+    .map(|p| p.cast())
+}
+
+fn guest_mut_array_ptr<T: SafeRead + SafeWrite>(
+    mem: &mut Mem,
+    ptr: MutPtr<T>,
+    count: i64,
+) -> Option<*mut T> {
+    guest_mut_data_ptr(
+        mem,
+        ptr.cast_void(),
+        count,
+        crate::mem::guest_size_of::<T>(),
+    )
+    .map(|p| p.cast())
+}
+
+fn guest_const_data_ptr(
+    mem: &Mem,
+    ptr: ConstVoidPtr,
+    count: i64,
+    element_size: u32,
+) -> Option<*const GLvoid> {
+    let len = guest_span_len(count, element_size)?;
+    if count <= 0 {
+        return Some(std::ptr::null());
+    }
+    Some(mem.get_bytes_fallible(ptr, len)?.as_ptr().cast())
+}
+
+fn guest_mut_data_ptr(
+    mem: &mut Mem,
+    ptr: MutVoidPtr,
+    count: i64,
+    element_size: u32,
+) -> Option<*mut GLvoid> {
+    let len = guest_span_len(count, element_size)?;
+    if count <= 0 {
+        return Some(std::ptr::null_mut());
+    }
+    Some(
+        mem.get_bytes_fallible_mut(ptr.cast_const(), len)?
+            .as_mut_ptr()
+            .cast(),
+    )
+}
+
+// glDrawElements and its range/instanced variants share the same dual
+// interpretation. With an element buffer even offset zero is meaningful.
+fn client_indices(
+    mem: &Mem,
+    indices: ConstVoidPtr,
+    count: GLsizei,
+    ty: GLenum,
+    element_buffer: bool,
+) -> Option<*const GLvoid> {
+    if element_buffer {
+        return Some(indices.to_bits() as usize as *const GLvoid);
+    }
+    let width = match ty {
+        gles11::UNSIGNED_BYTE => 1,
+        gles11::UNSIGNED_SHORT => 2,
+        0x1405 => 4,                        // GL_UNSIGNED_INT
+        _ => return Some(std::ptr::null()), // GL validates the type before reading.
+    };
+    guest_const_data_ptr(mem, indices, i64::from(count), width)
+}
+
+// Older ES1 titles sometimes supply tight rows without setting alignment.
+// Keep that default only for those callers. Apply it before calculating the
+// client byte range so the driver and the memory check see identical rows.
+fn unpack_2d<T>(
+    gles: &mut dyn GLES,
+    explicit: bool,
+    upload: impl FnOnce(&mut dyn GLES, Transfer) -> T,
+) -> T {
+    if !explicit && gles.is_native_es1() {
+        let mut alignment = 0;
+        unsafe {
+            gles.GetIntegerv(gles11::UNPACK_ALIGNMENT, &mut alignment);
+        }
+        if alignment == 4 {
+            unsafe {
+                gles.PixelStorei(gles11::UNPACK_ALIGNMENT, 1);
+            }
+            let result = upload(gles, Transfer::client(Direction::Unpack2D, false, |_| 1));
+            unsafe {
+                gles.PixelStorei(gles11::UNPACK_ALIGNMENT, alignment);
+            }
+            return result;
+        }
+    }
+    let transfer = pixel_transfer(gles, Direction::Unpack2D);
+    upload(gles, transfer)
+}
+
+fn with_unpack_2d(
+    env: &mut Environment,
+    upload: impl FnOnce(&mut dyn GLES, &Mem, &mut GLShadowState, Transfer) -> Option<()>,
+) {
+    with_client_memory(env, |gles, mem, shadow| {
+        unpack_2d(gles, shadow.unpack_alignment_set, |gles, transfer| {
+            upload(gles, mem, shadow, transfer)
+        })
+    })
+}
+
+fn pixel_transfer(gles: &mut dyn GLES, direction: Direction) -> Transfer {
+    Transfer::query(direction, gles.is_es3(), |name| {
+        let mut value = 0;
+        unsafe { gles.GetIntegerv(name, &mut value) };
+        value
+    })
+}
+
+// Even a zero offset is a real data source with an unpack buffer bound.
+// Only allocation calls allow a null client pointer for a non-empty image.
+enum PixelSource<'a> {
+    Offset(usize),
+    Empty,
+    Client(std::borrow::Cow<'a, [u8]>),
+}
+
+impl PixelSource<'_> {
+    fn ptr(&self) -> *const GLvoid {
+        match self {
+            Self::Offset(offset) => *offset as *const GLvoid,
+            Self::Empty => std::ptr::null(),
+            Self::Client(bytes) => bytes.as_ptr().cast(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_pixels(
+    mem: &Mem,
+    transfer: Transfer,
+    pixels: ConstVoidPtr,
+    [width, height, depth]: [GLsizei; 3],
+    format: GLenum,
+    ty: GLenum,
+    allocation: bool,
+    convert_bgra: bool,
+) -> Option<PixelSource<'_>> {
+    if transfer.buffer_bound {
+        return Some(PixelSource::Offset(pixels.to_bits() as usize));
+    }
+    if allocation && pixels.is_null() {
+        return Some(PixelSource::Empty);
+    }
+    let layout = transfer.layout(width, height, depth, format, ty)?;
+    if layout.len == 0 {
+        return Some(PixelSource::Empty);
+    }
+    let bytes = mem.get_bytes_fallible(pixels, layout.len.try_into().ok()?)?;
+    Some(PixelSource::Client(if convert_bgra {
+        layout.bgra_to_rgba(bytes)?.into()
+    } else {
+        bytes.into()
+    }))
+}
+
+fn pack_pixels(
+    mem: &mut Mem,
+    transfer: Transfer,
+    pixels: MutVoidPtr,
+    width: GLsizei,
+    height: GLsizei,
+    format: GLenum,
+    ty: GLenum,
+) -> Option<*mut GLvoid> {
+    if transfer.buffer_bound {
+        return Some(pixels.to_bits() as usize as *mut GLvoid);
+    }
+    let layout = transfer.layout(width, height, 1, format, ty)?;
+    guest_mut_data_ptr(mem, pixels, i64::try_from(layout.len).ok()?, 1)
+}
+
+fn convert_bgra_face(transfer: Transfer, target: GLenum, format: GLenum, ty: GLenum) -> bool {
+    !transfer.buffer_bound
+        && (TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z).contains(&target)
+        && format == gles11::BGRA_EXT
+        && ty == gles11::UNSIGNED_BYTE
 }
 
 /// Whether the current context is an OpenGL ES 2.0 or 3.0 one, which has no
@@ -1436,10 +1524,10 @@ fn glIsBuffer(env: &mut Environment, buffer: GLuint) -> GLboolean {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.IsBuffer(buffer) })
 }
 fn glGenBuffers(env: &mut Environment, n: GLsizei, buffers: MutPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| {
-        let n_usize: GuestUSize = n.try_into().unwrap();
-        let buffers = mem.ptr_at_mut(buffers, n_usize);
-        unsafe { gles.GenBuffers(n, buffers) }
+    with_client_memory(env, |gles, mem, _shadow| {
+        let buffers = guest_mut_array_ptr(mem, buffers, i64::from(n))?;
+        unsafe { gles.GenBuffers(n, buffers) };
+        Some(())
     })
 }
 fn glDeleteBuffers(env: &mut Environment, n: GLsizei, buffers: ConstPtr<GLuint>) {
@@ -1558,7 +1646,7 @@ fn glBufferData(
     data: ConstPtr<GLvoid>,
     usage: GLenum,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
         debug_log_buffer_upload(gles, mem, "BufferData", target, 0, size, data);
         if crate::env_flag_cached!("POMEHLE_TRACE_DRAW")
             && target == ARRAY_BUFFER
@@ -1598,18 +1686,27 @@ fn glBufferData(
                 );
             }
         }
-        let data: *const GLvoid = if data.is_null() {
+        let data = if data.is_null() {
             std::ptr::null()
         } else {
-            mem.ptr_at(data.cast::<u8>(), size.try_into().unwrap())
-                .cast()
+            guest_const_data_ptr(mem, data, i64::from(size), 1)?
         };
-        gles.BufferData(target, size as HostGLsizeiptr, data, usage)
+        gles.BufferData(target, size as HostGLsizeiptr, data, usage);
+        Some(())
     });
     let buffer = _get_currently_bound_buffer_object_name(env, target);
     with_palette(env, |env, state| {
-        let size: GuestUSize = size.try_into().unwrap();
-        let data = (!data.is_null()).then(|| env.mem.bytes_at(data.cast(), size));
+        let Ok(size) = GuestUSize::try_from(size) else {
+            return;
+        };
+        let data = if data.is_null() || size == 0 {
+            None
+        } else {
+            let Some(bytes) = env.mem.get_bytes_fallible(data, size) else {
+                return;
+            };
+            Some(bytes)
+        };
         state.buffer_data(buffer, data, size as usize);
     });
 }
@@ -1620,7 +1717,7 @@ fn glBufferSubData(
     size: GuestGLsizeiptr,
     data: ConstPtr<GLvoid>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
         debug_log_buffer_upload(gles, mem, "BufferSubData", target, offset, size, data);
         if crate::env_flag_cached!("POMEHLE_TRACE_DRAW")
             && target == ARRAY_BUFFER
@@ -1644,19 +1741,21 @@ fn glBufferSubData(
                 }
             }
         }
-        let data = if data.is_null() {
+        let data = if offset < 0 {
             std::ptr::null()
         } else {
-            mem.ptr_at(data.cast::<u8>(), size.try_into().unwrap())
-                .cast()
+            guest_const_data_ptr(mem, data, i64::from(size), 1)?
         };
-        gles.BufferSubData(target, offset as HostGLintptr, size as HostGLsizeiptr, data)
+        gles.BufferSubData(target, offset as HostGLintptr, size as HostGLsizeiptr, data);
+        Some(())
     });
-    if !data.is_null() {
+    if !data.is_null() && offset >= 0 && size > 0 {
         let buffer = _get_currently_bound_buffer_object_name(env, target);
         with_palette(env, |env, state| {
-            let data = env.mem.bytes_at(data.cast(), size.try_into().unwrap());
-            state.buffer_sub_data(buffer, offset.try_into().unwrap(), data);
+            let Some(data) = env.mem.get_bytes_fallible(data, size as GuestUSize) else {
+                return;
+            };
+            state.buffer_sub_data(buffer, offset as usize, data);
         });
     }
 }
@@ -1961,6 +2060,99 @@ fn glGetMaterialxv(env: &mut Environment, face: GLenum, pname: GLenum, params: M
     })
 }
 
+const PIXEL_UNPACK_BUFFER: GLenum = 0x88EC;
+
+fn unpack_buffer(gles: &mut dyn GLES) -> GLuint {
+    let mut name = 0;
+    if gles.is_es3() {
+        unsafe { gles.GetIntegerv(0x88EF, &mut name) };
+    }
+    name as GLuint
+}
+
+// Compressed 2D backends can decode PVRTC and palettes on the CPU before
+// issuing an uncompressed upload. A PBO byte offset cannot be dereferenced.
+// Map only that span, then detach the PBO for the temporary client upload.
+fn with_compressed_2d(
+    env: &mut Environment,
+    data: ConstVoidPtr,
+    image_size: GLsizei,
+    allocation: bool,
+    upload: impl FnOnce(&mut dyn GLES, &mut GLShadowState, Option<&[u8]>),
+) {
+    with_client_memory(env, |gles, mem, shadow| {
+        compressed_source(gles, mem, data, image_size, allocation, |gles, bytes| {
+            upload(gles, shadow, bytes)
+        })
+    });
+}
+
+fn compressed_source(
+    gles: &mut dyn GLES,
+    mem: &Mem,
+    data: ConstVoidPtr,
+    image_size: GLsizei,
+    allocation: bool,
+    upload: impl FnOnce(&mut dyn GLES, Option<&[u8]>),
+) -> Option<()> {
+    unsafe {
+        let size = u32::try_from(image_size).ok()?;
+        let buffer = unpack_buffer(gles);
+        let mut copy = Vec::<u8>::new();
+        let bytes = if size == 0 {
+            None
+        } else if buffer != 0 {
+            let offset = HostGLintptr::try_from(data.to_bits()).ok()?;
+            let ptr = gles.MapBufferRange(
+                PIXEL_UNPACK_BUFFER,
+                offset,
+                image_size as HostGLsizeiptr,
+                1, /* MAP_READ_BIT */
+            );
+            if ptr.is_null() {
+                return Some(()); // The driver has queued its own error.
+            }
+            let reserved = copy.try_reserve_exact(size as usize);
+            if reserved.is_ok() {
+                copy.extend_from_slice(from_raw_parts(ptr.cast::<u8>(), size as usize));
+            }
+            if gles.UnmapBuffer(PIXEL_UNPACK_BUFFER) == 0 || reserved.is_err() {
+                return None;
+            }
+            Some(copy.as_slice())
+        } else if allocation && data.is_null() {
+            None
+        } else {
+            Some(mem.get_bytes_fallible(data, size)?)
+        };
+        if buffer != 0 {
+            gles.BindBuffer(PIXEL_UNPACK_BUFFER, 0);
+        }
+        // Compressed uploads ignore pixel store row settings. The decoded
+        // temporary image, however, is tightly packed, even for 1xN mipmaps.
+        let mut store = [(0x0CF5, 0), (0x0CF2, 0), (0x0CF3, 0), (0x0CF4, 0)];
+        let count = if gles.is_es3() { 4 } else { 1 };
+        for (name, value) in &mut store[..count] {
+            gles.GetIntegerv(*name, value);
+            let tight = if *name == 0x0CF5 { 1 } else { 0 };
+            if *value != tight {
+                gles.PixelStorei(*name, tight);
+            }
+        }
+        upload(gles, bytes);
+        for (name, value) in &store[..count] {
+            let tight = if *name == 0x0CF5 { 1 } else { 0 };
+            if *value != tight {
+                gles.PixelStorei(*name, *value);
+            }
+        }
+        if buffer != 0 {
+            gles.BindBuffer(PIXEL_UNPACK_BUFFER, buffer);
+        }
+        Some(())
+    }
+}
+
 fn glCompressedTexSubImage2D(
     env: &mut Environment,
     target: GLenum,
@@ -1973,24 +2165,9 @@ fn glCompressedTexSubImage2D(
     image_size: GLsizei,
     data: ConstVoidPtr,
 ) {
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
-        let image_size_usize = match usize::try_from(image_size) {
-            Ok(size) => size,
-            Err(_) => {
-                gles.CompressedTexSubImage2D(
-                    target,
-                    level,
-                    xoffset,
-                    yoffset,
-                    width,
-                    height,
-                    format,
-                    image_size,
-                    std::ptr::null(),
-                );
-                return;
-            }
-        };
+    with_compressed_2d(env, data, image_size, false, |gles, shadow, bytes| unsafe {
+        let image_size_usize = image_size as usize;
+        let data = bytes.map_or(std::ptr::null(), |b| b.as_ptr().cast::<GLvoid>());
         let bound_texture = current_bound_texture(gles, target);
         let texture_level =
             bound_texture.and_then(|texture| shadow.pvrtc_texture_level(target, texture, level));
@@ -1999,9 +2176,9 @@ fn glCompressedTexSubImage2D(
             && crate::gles::util::pvrtc_payload_size(format, width, height)
                 == Some(image_size_usize)
         {
-            if let Some((is_2bit, is_opaque)) = crate::gles::util::pvrtc_format_properties(format) {
-                let data = mem.ptr_at(data.cast::<u8>(), image_size_usize as GuestUSize);
-                let payload = std::slice::from_raw_parts(data, image_size_usize);
+            if let (Some((is_2bit, is_opaque)), Some(payload)) =
+                (crate::gles::util::pvrtc_format_properties(format), bytes)
+            {
                 let pixels = crate::image::decode_pvrtc_with_alpha(
                     payload,
                     is_2bit,
@@ -2075,12 +2252,6 @@ fn glCompressedTexSubImage2D(
                 return;
             }
         }
-        let data = if data.is_null() {
-            std::ptr::null()
-        } else {
-            mem.ptr_at(data.cast::<u8>(), image_size_usize as GuestUSize)
-                .cast()
-        };
         // DIAG: a PVRTC sub-update that did NOT take the decode path above
         // (partial / non-full-level) falls through to the raw driver call on
         // RGBA storage, which fails → that region of the atlas stays blank.
@@ -3082,13 +3253,14 @@ fn glDrawElements(
             return;
         }
     }
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
-        if count > 0 && indices.is_null() && !buffer_is_bound(gles, shadow, ELEMENT_ARRAY_BUFFER) {
-            log_once!(
-                "Skipping glDrawElements with positive count and null indices because no element buffer is bound"
-            );
-            return;
-        }
+    with_client_memory(env, |gles, mem, shadow| unsafe {
+        let host_indices = client_indices(
+            mem,
+            indices,
+            count,
+            type_,
+            buffer_is_bound(gles, shadow, ELEMENT_ARRAY_BUFFER),
+        )?;
         if count > 3 && crate::env_flag_cached!("POMEHLE_DEBUG_ES2_DRAW") {
             log!(
                 "ES2 first larger indexed draw: mode=0x{:x} count={} type=0x{:x} indices=0x{:x}",
@@ -3120,10 +3292,8 @@ fn glDrawElements(
             gles.Disable(0x0b44); // GL_CULL_FACE
         }
 
-        let indices =
-            translate_pointer_or_offset_to_host(gles, mem, shadow, indices, ELEMENT_ARRAY_BUFFER);
         draw_with_subpixel_offset(gles, offset, |gles| {
-            gles.DrawElements(mode, count, type_, indices)
+            gles.DrawElements(mode, count, type_, host_indices)
         });
         if count > 3 && crate::env_flag_cached!("POMEHLE_DEBUG_ES2_DRAW") {
             static FB_DUMPED: std::sync::atomic::AtomicBool =
@@ -3166,6 +3336,7 @@ fn glDrawElements(
         for index in disabled_arrays {
             gles.EnableVertexAttribArray(index);
         }
+        Some(())
     })
 }
 
@@ -3443,7 +3614,12 @@ fn glTranslatex(env: &mut Environment, x: GLfixed, y: GLfixed, z: GLfixed) {
 }
 
 fn glPixelStorei(env: &mut Environment, pname: GLenum, param: GLint) {
-    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.PixelStorei(pname, param) })
+    with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
+        if pname == gles11::UNPACK_ALIGNMENT && matches!(param, 1 | 2 | 4 | 8) {
+            shadow.unpack_alignment_set = true;
+        }
+        gles.PixelStorei(pname, param)
+    })
 }
 fn glReadPixels(
     env: &mut Environment,
@@ -3455,22 +3631,21 @@ fn glReadPixels(
     type_: GLenum,
     pixels: MutVoidPtr,
 ) {
-    with_ctx_and_mem(env, |gles, mem| {
-        let pixels = {
-            let pixel_count: GuestUSize = width.checked_mul(height).unwrap().try_into().unwrap();
-            let size = image_size_estimate(pixel_count, format, type_);
-            mem.ptr_at_mut(pixels.cast::<u8>(), size).cast::<GLvoid>()
-        };
-        unsafe { gles.ReadPixels(x, y, width, height, format, type_, pixels) }
+    with_client_memory(env, |gles, mem, _shadow| {
+        let transfer = pixel_transfer(gles, Direction::Pack);
+        let pixels = pack_pixels(mem, transfer, pixels, width, height, format, type_)?;
+        unsafe { gles.ReadPixels(x, y, width, height, format, type_, pixels) };
+        Some(())
     })
 }
 fn glGenTextures(env: &mut Environment, n: GLsizei, textures: MutPtr<GLuint>) {
-    if n <= 0 {
-        return;
-    }
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
-        let n_usize: GuestUSize = n.try_into().unwrap();
-        let textures = mem.ptr_at_mut(textures, n_usize);
+    with_client_memory(env, |gles, mem, shadow| {
+        let n_usize = n.max(0) as GuestUSize;
+        if n <= 0 {
+            unsafe { gles.GenTextures(n, std::ptr::null_mut()) };
+            return Some(());
+        }
+        let textures = guest_mut_array_ptr(mem, textures, i64::from(n))?;
         // Allocate host names first, then hand the guest small sequential
         // names from our own table. This decouples guest-visible names from
         // driver quirks (Huawei Maleoon returns 0xFFFFFFxx names once its
@@ -3490,14 +3665,17 @@ fn glGenTextures(env: &mut Environment, n: GLsizei, textures: MutPtr<GLuint>) {
             };
             unsafe { std::ptr::write_unaligned(textures.add(i), guest) };
         }
+        Some(())
     })
 }
 fn glDeleteTextures(env: &mut Environment, n: GLsizei, textures: ConstPtr<GLuint>) {
-    if n <= 0 {
-        return;
-    }
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
-        let n_usize: GuestUSize = n.try_into().unwrap();
+    with_client_memory(env, |gles, mem, shadow| {
+        let n_usize = n.max(0) as GuestUSize;
+        if n <= 0 {
+            unsafe { gles.DeleteTextures(n, std::ptr::null_mut()) };
+            return Some(());
+        }
+        guest_array_ptr(mem, textures, i64::from(n))?;
         // Copy the names out with unaligned reads: the guest array needn't be
         // 4-byte aligned (Costume Quest passes one that isn't), and a slice
         // over it would be undefined behaviour.
@@ -3519,6 +3697,7 @@ fn glDeleteTextures(env: &mut Environment, n: GLsizei, textures: ConstPtr<GLuint
         if !host_deleted.is_empty() {
             unsafe { gles.DeleteTextures(host_deleted.len() as GLsizei, host_deleted.as_ptr()) };
         }
+        Some(())
     })
 }
 fn glActiveTexture(env: &mut Environment, texture: GLenum) {
@@ -3773,41 +3952,6 @@ fn glTexParameterxv(
         gles.TexParameterxv(target, pname, params_ptr)
     })
 }
-fn image_size_estimate(pixel_count: GuestUSize, format: GLenum, type_: GLenum) -> GuestUSize {
-    // This is only an upper-bound estimate used for memory tracking, not
-    // anything OpenGL actually needs. Unknown combos should yield a
-    // conservative "don't try to copy guest pixels" sentinel (0) and log,
-    // not crash the host. The driver will catch real format issues.
-    let bytes_per_pixel: Option<GuestUSize> = match type_ {
-        gles11::UNSIGNED_BYTE => match format {
-            gles11::ALPHA | gles11::LUMINANCE => Some(1),
-            gles11::LUMINANCE_ALPHA => Some(2),
-            gles11::RGB => Some(3),
-            gles11::RGBA | gles11::BGRA_EXT => Some(4),
-            _ => None,
-        },
-        gles11::UNSIGNED_SHORT_5_6_5
-        | gles11::UNSIGNED_SHORT_4_4_4_4
-        | gles11::UNSIGNED_SHORT_5_5_5_1 => Some(2),
-        _ => None,
-    };
-    let Some(bpp) = bytes_per_pixel else {
-        log!(
-            "Warning: image_size_estimate(): unsupported format/type combination (format={:#x}, type={:#x}); treating as 0 bytes.",
-            format,
-            type_
-        );
-        return 0;
-    };
-    pixel_count.checked_mul(bpp).unwrap_or_else(|| {
-        log!(
-            "Warning: image_size_estimate(): pixel_count {} * bpp {} overflowed GuestUSize; returning u32::MAX.",
-            pixel_count,
-            bpp
-        );
-        GuestUSize::MAX
-    })
-}
 fn glTexImage2D(
     env: &mut Environment,
     target: GLenum,
@@ -3820,7 +3964,7 @@ fn glTexImage2D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
-    let (width, height) =
+    let allocation_size =
         if pixels.is_null() && target == gles11::TEXTURE_2D && level == 0 && border == 0 {
             super::p2g_wide::depth_texture_size(env, format, width, height)
         } else {
@@ -3855,39 +3999,28 @@ fn glTexImage2D(
             }
         }
     }
-    let guest_pixels = pixels;
     let fix_filter = env.options.fix_texture_min_filter && level == 0;
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+    with_unpack_2d(env, |gles, mem, shadow, transfer| unsafe {
         let bound_texture = current_bound_texture(gles, target);
         // Some ES drivers reject BGRA cube-map images even though they support
         // BGRA 2D textures. Convert those faces to portable RGBA bytes.
-        let convert_cube_bgra = (TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z)
-            .contains(&target)
-            && format == gles11::BGRA_EXT
-            && type_ == gles11::UNSIGNED_BYTE;
-        let pixels = if pixels.is_null() {
-            std::ptr::null()
+        let (width, height) = if transfer.buffer_bound {
+            (width, height)
         } else {
-            let pixel_count: GuestUSize = width.checked_mul(height).unwrap().try_into().unwrap();
-            let size = image_size_estimate(pixel_count, format, type_);
-            mem.ptr_at(pixels.cast::<u8>(), size).cast::<GLvoid>()
+            allocation_size
         };
-        let converted = if convert_cube_bgra && !pixels.is_null() {
-            let len = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(4))
-                .unwrap();
-            let mut bytes = std::slice::from_raw_parts(pixels.cast::<u8>(), len).to_vec();
-            for pixel in bytes.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-            Some(bytes)
-        } else {
-            None
-        };
-        let pixels = converted
-            .as_ref()
-            .map_or(pixels, |bytes| bytes.as_ptr().cast());
+        let convert_cube_bgra = convert_bgra_face(transfer, target, format, type_);
+        let source = unpack_pixels(
+            mem,
+            transfer,
+            pixels,
+            [width, height, 1],
+            format,
+            type_,
+            true,
+            convert_cube_bgra,
+        )?;
+        let pixels = source.ptr();
         let internalformat = if convert_cube_bgra {
             gles11::RGBA as GLint
         } else {
@@ -3916,7 +4049,7 @@ fn glTexImage2D(
             static TEX_DUMP_COUNT: std::sync::atomic::AtomicU32 =
                 std::sync::atomic::AtomicU32::new(0);
             let n = TEX_DUMP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 8 && !pixels.is_null() && level == 0 {
+            if n < 8 && level == 0 && matches!(source, PixelSource::Client(_)) {
                 let tex_id = {
                     let mut t: GLint = 0;
                     gles.GetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &mut t);
@@ -3928,14 +4061,13 @@ fn glTexImage2D(
                     (0x1907, 0x8363) => 2, // RGB UNSIGNED_SHORT_5_6_5
                     _ => 0,
                 };
-                if bytes_pp > 0 {
-                    let px_count = (width as usize) * (height as usize);
-                    let byte_size = px_count * bytes_pp;
-                    let buf: Vec<u8> = mem
-                        .bytes_at(guest_pixels.cast::<u8>(), byte_size as u32)
-                        .to_vec();
-                    let path = format!("/tmp/a8run/tex{}_id{}_{}x{}.ppm", n, tex_id, width, height);
-                    dump_rgb_ppm(&buf, width as u32, height as u32, format, type_, &path);
+                if let PixelSource::Client(bytes) = &source {
+                    // The debug PPM writer expects tight rows and no pixel skips.
+                    if bytes_pp > 0 && bytes.len() == width as usize * height as usize * bytes_pp {
+                        let path =
+                            format!("/tmp/a8run/tex{}_id{}_{}x{}.ppm", n, tex_id, width, height);
+                        dump_rgb_ppm(bytes, width as u32, height as u32, format, type_, &path);
+                    }
                 }
             }
         }
@@ -3958,7 +4090,8 @@ fn glTexImage2D(
                 gles11::TEXTURE_MIN_FILTER,
                 gles11::LINEAR as GLint,
             );
-        }
+        };
+        Some(())
     })
 }
 fn glTexSubImage2D(
@@ -3973,13 +4106,31 @@ fn glTexSubImage2D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let pixel_count: GuestUSize = width.checked_mul(height).unwrap().try_into().unwrap();
-        let size = image_size_estimate(pixel_count, format, type_);
-        let pixels = mem.ptr_at(pixels.cast::<u8>(), size).cast::<GLvoid>();
+    with_unpack_2d(env, |gles, mem, _shadow, transfer| unsafe {
+        let convert = convert_bgra_face(transfer, target, format, type_);
+        let source = unpack_pixels(
+            mem,
+            transfer,
+            pixels,
+            [width, height, 1],
+            format,
+            type_,
+            false,
+            convert,
+        )?;
+        let format = if convert { gles11::RGBA } else { format };
         gles.TexSubImage2D(
-            target, level, xoffset, yoffset, width, height, format, type_, pixels,
-        )
+            target,
+            level,
+            xoffset,
+            yoffset,
+            width,
+            height,
+            format,
+            type_,
+            source.ptr(),
+        );
+        Some(())
     })
 }
 fn glCompressedTexImage2D(
@@ -4010,7 +4161,7 @@ fn glCompressedTexImage2D(
         );
     }
     let fix_filter = env.options.fix_texture_min_filter && level == 0;
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+    with_compressed_2d(env, data, image_size, true, |gles, shadow, bytes| unsafe {
         let bound_texture = current_bound_texture(gles, target);
         if let Some(texture) = bound_texture {
             shadow.forget_pvrtc_texture_level(target, texture, level);
@@ -4038,27 +4189,9 @@ fn glCompressedTexImage2D(
             }
         }
 
-        let image_size_usize = match usize::try_from(image_size) {
-            Ok(size) => size,
-            Err(_) => return,
-        };
-        // A guest NULL data pointer is legal for (Compressed)TexImage2D: it
-        // allocates texture storage without initialising it (the app fills it
-        // later with CompressedTexSubImage2D). We MUST detect it on the GUEST
-        // pointer: `mem.ptr_at(NULL, image_size)` returns the 4 KiB null-stub
-        // page clamped to one page, and building an `image_size`-length slice
-        // over that (e.g. 512 KiB for a 1024x1024 PVRTC level) and handing it
-        // to the PVRTC decoder reads ~508 KiB off the end of the stub page —
-        // a host access violation outside the guest region that the
-        // lazy-commit handler can't satisfy, crashing the process. (Minecraft
-        // Story Mode allocates its 1024x1024 PVRTC atlases exactly this way.)
-        let data_was_null = data.is_null();
-        let data: *const GLvoid = if data_was_null {
-            std::ptr::null()
-        } else {
-            mem.ptr_at(data.cast::<u8>(), image_size_usize as GuestUSize)
-                .cast()
-        };
+        let image_size_usize = image_size as usize;
+        let data_was_null = bytes.is_none();
+        let data = bytes.map_or(std::ptr::null(), |b| b.as_ptr().cast::<GLvoid>());
         let is_pvrtc = matches!(
             internalformat,
             gles11::COMPRESSED_RGBA_PVRTC_2BPPV1_IMG
@@ -4113,8 +4246,7 @@ fn glCompressedTexImage2D(
             }
             return;
         }
-        if is_pvrtc && !data.is_null() && image_size > 0 {
-            let payload = std::slice::from_raw_parts(data.cast::<u8>(), image_size_usize);
+        if let (true, Some(payload)) = (is_pvrtc, bytes) {
             if crate::gles::try_decode_pvrtc(
                 gles,
                 target,
@@ -4338,10 +4470,10 @@ fn glGenFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<
             n
         );
     }
-    with_ctx_and_mem(env, |gles, mem| {
-        let n_usize: GuestUSize = n.try_into().unwrap();
-        let framebuffers = mem.ptr_at_mut(framebuffers, n_usize);
-        unsafe { gles.GenFramebuffersOES(n, framebuffers) }
+    with_client_memory(env, |gles, mem, _shadow| {
+        let framebuffers = guest_mut_array_ptr(mem, framebuffers, i64::from(n))?;
+        unsafe { gles.GenFramebuffersOES(n, framebuffers) };
+        Some(())
     })
 }
 fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<GLuint>) {
@@ -4352,10 +4484,10 @@ fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPt
             n
         );
     }
-    with_ctx_and_mem(env, |gles, mem| {
-        let n_usize: GuestUSize = n.try_into().unwrap();
-        let renderbuffers = mem.ptr_at_mut(renderbuffers, n_usize);
-        unsafe { gles.GenRenderbuffersOES(n, renderbuffers) }
+    with_client_memory(env, |gles, mem, _shadow| {
+        let renderbuffers = guest_mut_array_ptr(mem, renderbuffers, i64::from(n))?;
+        unsafe { gles.GenRenderbuffersOES(n, renderbuffers) };
+        Some(())
     })
 }
 fn glIsFramebufferOES(env: &mut Environment, framebuffer: GLuint) -> GLboolean {
@@ -4714,10 +4846,10 @@ fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: Cons
             .collect();
         super::p2g_wide::delete_objects(env, &objects, false);
     }
-    with_ctx_and_mem(env, |gles, mem| {
-        let n_usize: GuestUSize = n.try_into().unwrap();
-        let framebuffers = mem.ptr_at(framebuffers, n_usize);
-        unsafe { gles.DeleteFramebuffersOES(n, framebuffers) }
+    with_client_memory(env, |gles, mem, _shadow| {
+        let framebuffers = guest_array_ptr(mem, framebuffers, i64::from(n))?;
+        unsafe { gles.DeleteFramebuffersOES(n, framebuffers) };
+        Some(())
     })
 }
 fn glDeleteRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: ConstPtr<GLuint>) {
@@ -4727,10 +4859,10 @@ fn glDeleteRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: Co
             .collect();
         super::p2g_wide::delete_objects(env, &objects, true);
     }
-    with_ctx_and_mem(env, |gles, mem| {
-        let n_usize: GuestUSize = n.try_into().unwrap();
-        let renderbuffers = mem.ptr_at(renderbuffers, n_usize);
-        unsafe { gles.DeleteRenderbuffersOES(n, renderbuffers) }
+    with_client_memory(env, |gles, mem, _shadow| {
+        let renderbuffers = guest_array_ptr(mem, renderbuffers, i64::from(n))?;
+        unsafe { gles.DeleteRenderbuffersOES(n, renderbuffers) };
+        Some(())
     })
 }
 fn glGenerateMipmapOES(env: &mut Environment, target: GLenum) {
@@ -5163,7 +5295,7 @@ fn glBindAttribLocation(
     });
 }
 fn glGetAttribLocation(env: &mut Environment, program: GLuint, name: ConstPtr<GLubyte>) -> GLint {
-    with_ctx_and_mem_no_skip(env, |gles, mem| unsafe {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
         let cstr = read_guest_cstring(mem, name);
         gles.GetAttribLocation(program, cstr.as_ptr())
     })
@@ -5177,7 +5309,7 @@ fn glGetUniformLocation(env: &mut Environment, program: GLuint, name: ConstPtr<G
     location
 }
 fn get_uniform_location(env: &mut Environment, program: GLuint, name: ConstPtr<GLubyte>) -> GLint {
-    with_ctx_and_mem_no_skip(env, |gles, mem| unsafe {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
         let cstr = read_guest_cstring(mem, name);
         let loc = gles.GetUniformLocation(program, cstr.as_ptr());
         if crate::env_flag_cached!("POMEHLE_DEBUG_ES2_DRAW") {
@@ -5202,10 +5334,10 @@ fn glUniformMatrix2fv(
     transpose: GLboolean,
     value: ConstPtr<GLfloat>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 4;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 4)?;
         gles.UniformMatrix2fv(location, count, transpose, ptr);
+        Some(())
     });
 }
 fn glUniformMatrix3fv(
@@ -5215,10 +5347,10 @@ fn glUniformMatrix3fv(
     transpose: GLboolean,
     value: ConstPtr<GLfloat>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 9;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 9)?;
         gles.UniformMatrix3fv(location, count, transpose, ptr);
+        Some(())
     });
 }
 fn glUniformMatrix4fv(
@@ -5238,10 +5370,9 @@ fn glUniformMatrix4fv(
             return;
         }
     }
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 16;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
-        if crate::env_flag_cached!("POMEHLE_DEBUG_ES2_DRAW") && location >= 0 {
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 16)?;
+        if crate::env_flag_cached!("POMEHLE_DEBUG_ES2_DRAW") && count > 0 && location >= 0 {
             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if seen < 8 {
@@ -5257,6 +5388,7 @@ fn glUniformMatrix4fv(
             }
         }
         gles.UniformMatrix4fv(location, count, transpose, ptr);
+        Some(())
     });
 }
 fn glUseProgram(env: &mut Environment, program: GLuint) {
@@ -7356,64 +7488,63 @@ fn glUniform4f(
     });
 }
 fn glUniform1iv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = count as usize;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count))?;
         gles.Uniform1iv(location, count, ptr);
+        Some(())
     });
 }
 fn glUniform2iv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 2;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 2)?;
         gles.Uniform2iv(location, count, ptr);
+        Some(())
     });
 }
 fn glUniform3iv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 3;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 3)?;
         gles.Uniform3iv(location, count, ptr);
+        Some(())
     });
 }
 fn glUniform4iv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 4;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 4)?;
         gles.Uniform4iv(location, count, ptr);
+        Some(())
     });
 }
 fn glUniform1fv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLfloat>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = count as usize;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count))?;
         gles.Uniform1fv(location, count, ptr);
+        Some(())
     });
 }
 fn glUniform2fv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLfloat>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 2;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 2)?;
         gles.Uniform2fv(location, count, ptr);
+        Some(())
     });
 }
 fn glUniform3fv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLfloat>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 3;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 3)?;
         gles.Uniform3fv(location, count, ptr);
+        Some(())
     });
 }
 fn glUniform4fv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLfloat>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let n = (count as usize) * 4;
-        let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
-        if crate::env_flag_cached!("POMEHLE_TRACE_DRAW") && location >= 0 {
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_array_ptr(mem, value, i64::from(count) * 4)?;
+        if crate::env_flag_cached!("POMEHLE_TRACE_DRAW") && count > 0 && location >= 0 {
             use std::sync::atomic::{AtomicU32, Ordering};
             static UN: AtomicU32 = AtomicU32::new(0);
             let un = UN.fetch_add(1, Ordering::Relaxed);
             if un < 40 {
-                let mut v = vec![0.0f32; n.min(16)];
+                let mut v = vec![0.0f32; (count as usize * 4).min(16)];
                 std::ptr::copy_nonoverlapping(ptr, v.as_mut_ptr(), v.len());
                 log!("UNIFORM4FV loc={} count={} vals={:?}", location, count, v);
             }
@@ -7427,10 +7558,11 @@ fn glUniform4fv(env: &mut Environment, location: GLint, count: GLsizei, value: C
             if v[0] == 1.0 && v[1] == 0.0 && v[2] == 1.0 && v[3] == 1.0 {
                 let ident = [1.0f32, 0.0, 0.0, 1.0];
                 gles.Uniform4fv(location, 1, ident.as_ptr());
-                return;
+                return Some(());
             }
         }
         gles.Uniform4fv(location, count, ptr);
+        Some(())
     });
 }
 /// `void glShaderBinary(GLsizei count, const GLuint *shaders,
@@ -7702,9 +7834,10 @@ fn glStencilMaskSeparate(env: &mut Environment, face: GLenum, mask: GLuint) {
 fn glGenVertexArrays(env: &mut Environment, n: GLsizei, arrays: MutPtr<GLuint>) {
     let is_es3 = with_ctx_and_mem(env, |gles, _mem| gles.is_es3());
     if is_es3 {
-        with_ctx_and_mem(env, |gles, mem| unsafe {
-            let slice = mem.bytes_at_mut(arrays.cast(), (n as GuestUSize) * 4);
-            gles.GenVertexArrays(n, slice.as_mut_ptr().cast());
+        with_client_memory(env, |gles, mem, _shadow| unsafe {
+            let slice = guest_mut_data_ptr(mem, arrays.cast_void(), i64::from(n), 4)?;
+            gles.GenVertexArrays(n, slice.cast());
+            Some(())
         });
     } else {
         glGenVertexArraysOES(env, n, arrays)
@@ -7725,10 +7858,11 @@ fn glBindVertexArray(env: &mut Environment, array: GLuint) {
 fn glDeleteVertexArrays(env: &mut Environment, n: GLsizei, arrays: ConstPtr<GLuint>) {
     let is_es3 = with_ctx_and_mem(env, |gles, _mem| gles.is_es3());
     if is_es3 {
-        with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        with_client_memory(env, |gles, mem, shadow| unsafe {
             shadow.invalidate_vao_state();
-            let slice = mem.bytes_at(arrays.cast(), (n as GuestUSize) * 4);
-            gles.DeleteVertexArrays(n, slice.as_ptr().cast());
+            let ptr = guest_const_data_ptr(mem, arrays.cast_void(), i64::from(n), 4)?;
+            gles.DeleteVertexArrays(n, ptr.cast());
+            Some(())
         });
     } else {
         glDeleteVertexArraysOES(env, n, arrays)
@@ -7959,23 +8093,16 @@ fn glDrawRangeElements(
     type_: GLenum,
     indices: ConstVoidPtr,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        // ELEMENT_ARRAY_BUFFER bound: indices is a byte offset (small int)
-        // → pass through. Otherwise it's a guest pointer → translate.
-        let mut buf: GLint = 0;
-        gles.GetIntegerv(ELEMENT_ARRAY_BUFFER_BINDING, &mut buf);
-        let host_ptr: *const GLvoid = if buf != 0 {
-            indices.cast::<u8>().to_bits() as usize as *const GLvoid
-        } else {
-            let bytes_per_index = match type_ {
-                gles11::UNSIGNED_BYTE => 1,
-                gles11::UNSIGNED_SHORT => 2,
-                _ => 4,
-            };
-            let total_bytes = (count as GuestUSize) * bytes_per_index;
-            mem.bytes_at(indices.cast(), total_bytes).as_ptr().cast()
-        };
-        gles.DrawRangeElements(mode, start, end, count, type_, host_ptr)
+    with_client_memory(env, |gles, mem, shadow| unsafe {
+        let host_ptr = client_indices(
+            mem,
+            indices,
+            count,
+            type_,
+            buffer_is_bound(gles, shadow, ELEMENT_ARRAY_BUFFER),
+        )?;
+        gles.DrawRangeElements(mode, start, end, count, type_, host_ptr);
+        Some(())
     });
 }
 
@@ -7999,21 +8126,16 @@ fn glDrawElementsInstanced(
     indices: ConstVoidPtr,
     instance_count: GLsizei,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let mut buf: GLint = 0;
-        gles.GetIntegerv(ELEMENT_ARRAY_BUFFER_BINDING, &mut buf);
-        let host_ptr: *const GLvoid = if buf != 0 {
-            indices.cast::<u8>().to_bits() as usize as *const GLvoid
-        } else {
-            let bytes_per_index = match type_ {
-                gles11::UNSIGNED_BYTE => 1,
-                gles11::UNSIGNED_SHORT => 2,
-                _ => 4,
-            };
-            let total_bytes = (count as GuestUSize) * bytes_per_index;
-            mem.bytes_at(indices.cast(), total_bytes).as_ptr().cast()
-        };
-        gles.DrawElementsInstanced(mode, count, type_, host_ptr, instance_count)
+    with_client_memory(env, |gles, mem, shadow| unsafe {
+        let host_ptr = client_indices(
+            mem,
+            indices,
+            if instance_count > 0 { count } else { 0 },
+            type_,
+            buffer_is_bound(gles, shadow, ELEMENT_ARRAY_BUFFER),
+        )?;
+        gles.DrawElementsInstanced(mode, count, type_, host_ptr, instance_count);
+        Some(())
     });
 }
 
@@ -8029,9 +8151,10 @@ fn glReadBuffer(env: &mut Environment, src: GLenum) {
 }
 
 fn glDrawBuffers(env: &mut Environment, n: GLsizei, bufs: ConstPtr<GLenum>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(bufs.cast(), (n as GuestUSize) * 4);
-        gles.DrawBuffers(n, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, bufs.cast_void(), i64::from(n), 4)?;
+        gles.DrawBuffers(n, ptr.cast());
+        Some(())
     });
 }
 
@@ -8147,9 +8270,11 @@ fn glInvalidateFramebuffer(
     num_attachments: GLsizei,
     attachments: ConstPtr<GLenum>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(attachments.cast(), (num_attachments as GuestUSize) * 4);
-        gles.InvalidateFramebuffer(target, num_attachments, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr =
+            guest_const_data_ptr(mem, attachments.cast_void(), i64::from(num_attachments), 4)?;
+        gles.InvalidateFramebuffer(target, num_attachments, ptr.cast());
+        Some(())
     });
 }
 
@@ -8164,17 +8289,11 @@ fn glInvalidateSubFramebuffer(
     width: GLsizei,
     height: GLsizei,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(attachments.cast(), (num_attachments as GuestUSize) * 4);
-        gles.InvalidateSubFramebuffer(
-            target,
-            num_attachments,
-            slice.as_ptr().cast(),
-            x,
-            y,
-            width,
-            height,
-        )
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr =
+            guest_const_data_ptr(mem, attachments.cast_void(), i64::from(num_attachments), 4)?;
+        gles.InvalidateSubFramebuffer(target, num_attachments, ptr.cast(), x, y, width, height);
+        Some(())
     });
 }
 
@@ -8193,19 +8312,18 @@ fn glTexImage3D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        // PIXEL_UNPACK_BUFFER bound: pixels is a buffer offset. Otherwise
-        // it's a guest pointer to a host-readable image.
-        let mut buf: GLint = 0;
-        // `GL_PIXEL_UNPACK_BUFFER_BINDING` (0x88EF) is an ES 3.0 / GL 2.1+
-        // enum; not present in our gles11 binding. Use the literal value.
-        gles.GetIntegerv(0x88EF, &mut buf);
-        let host_pixels: *const GLvoid = if buf != 0 || pixels.is_null() {
-            pixels.cast::<u8>().to_bits() as usize as *const GLvoid
-        } else {
-            let total = (width as GuestUSize) * (height as GuestUSize) * (depth as GuestUSize) * 4;
-            mem.bytes_at(pixels.cast(), total).as_ptr().cast()
-        };
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let transfer = pixel_transfer(gles, Direction::Unpack3D);
+        let source = unpack_pixels(
+            mem,
+            transfer,
+            pixels,
+            [width, height, depth],
+            format,
+            type_,
+            true,
+            false,
+        )?;
         gles.TexImage3D(
             target,
             level,
@@ -8216,8 +8334,9 @@ fn glTexImage3D(
             border,
             format,
             type_,
-            host_pixels,
-        )
+            source.ptr(),
+        );
+        Some(())
     });
 }
 
@@ -8236,16 +8355,18 @@ fn glTexSubImage3D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let mut buf: GLint = 0;
-        // See `glTexImage3D` above for the rationale for the literal.
-        gles.GetIntegerv(0x88EF, &mut buf);
-        let host_pixels: *const GLvoid = if buf != 0 || pixels.is_null() {
-            pixels.cast::<u8>().to_bits() as usize as *const GLvoid
-        } else {
-            let total = (width as GuestUSize) * (height as GuestUSize) * (depth as GuestUSize) * 4;
-            mem.bytes_at(pixels.cast(), total).as_ptr().cast()
-        };
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let transfer = pixel_transfer(gles, Direction::Unpack3D);
+        let source = unpack_pixels(
+            mem,
+            transfer,
+            pixels,
+            [width, height, depth],
+            format,
+            type_,
+            false,
+            false,
+        )?;
         gles.TexSubImage3D(
             target,
             level,
@@ -8257,8 +8378,9 @@ fn glTexSubImage3D(
             depth,
             format,
             type_,
-            host_pixels,
-        )
+            source.ptr(),
+        );
+        Some(())
     });
 }
 
@@ -8361,16 +8483,18 @@ fn glTexStorage3D(
 
 // -- Query objects --
 fn glGenQueries(env: &mut Environment, n: GLsizei, ids: MutPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at_mut(ids.cast(), (n as GuestUSize) * 4);
-        gles.GenQueries(n, slice.as_mut_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_mut_data_ptr(mem, ids.cast_void(), i64::from(n), 4)?;
+        gles.GenQueries(n, ptr.cast());
+        Some(())
     });
 }
 
 fn glDeleteQueries(env: &mut Environment, n: GLsizei, ids: ConstPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(ids.cast(), (n as GuestUSize) * 4);
-        gles.DeleteQueries(n, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, ids.cast_void(), i64::from(n), 4)?;
+        gles.DeleteQueries(n, ptr.cast());
+        Some(())
     });
 }
 
@@ -8445,16 +8569,18 @@ fn glGetQueryObjectuivEXT(
 
 // -- Sampler objects --
 fn glGenSamplers(env: &mut Environment, count: GLsizei, samplers: MutPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at_mut(samplers.cast(), (count as GuestUSize) * 4);
-        gles.GenSamplers(count, slice.as_mut_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_mut_data_ptr(mem, samplers.cast_void(), i64::from(count), 4)?;
+        gles.GenSamplers(count, ptr.cast());
+        Some(())
     });
 }
 
 fn glDeleteSamplers(env: &mut Environment, count: GLsizei, samplers: ConstPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(samplers.cast(), (count as GuestUSize) * 4);
-        gles.DeleteSamplers(count, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, samplers.cast_void(), i64::from(count), 4)?;
+        gles.DeleteSamplers(count, ptr.cast());
+        Some(())
     });
 }
 
@@ -8496,16 +8622,18 @@ fn glBindTransformFeedback(env: &mut Environment, target: GLenum, id: GLuint) {
 }
 
 fn glDeleteTransformFeedbacks(env: &mut Environment, n: GLsizei, ids: ConstPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(ids.cast(), (n as GuestUSize) * 4);
-        gles.DeleteTransformFeedbacks(n, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, ids.cast_void(), i64::from(n), 4)?;
+        gles.DeleteTransformFeedbacks(n, ptr.cast());
+        Some(())
     });
 }
 
 fn glGenTransformFeedbacks(env: &mut Environment, n: GLsizei, ids: MutPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at_mut(ids.cast(), (n as GuestUSize) * 4);
-        gles.GenTransformFeedbacks(n, slice.as_mut_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_mut_data_ptr(mem, ids.cast_void(), i64::from(n), 4)?;
+        gles.GenTransformFeedbacks(n, ptr.cast());
+        Some(())
     });
 }
 
@@ -8573,12 +8701,13 @@ fn glCompressedTexImage3D(
     image_size: GLsizei,
     data: ConstVoidPtr,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let data = if data.is_null() {
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let data = if unpack_buffer(gles) != 0 {
+            data.to_bits() as usize as *const GLvoid
+        } else if data.is_null() {
             std::ptr::null()
         } else {
-            mem.ptr_at(data.cast::<u8>(), image_size.max(0) as GuestUSize)
-                .cast()
+            guest_const_data_ptr(mem, data, i64::from(image_size), 1)?
         };
         gles.CompressedTexImage3D(
             target,
@@ -8590,7 +8719,8 @@ fn glCompressedTexImage3D(
             border,
             image_size,
             data,
-        )
+        );
+        Some(())
     });
 }
 
@@ -8608,17 +8738,17 @@ fn glCompressedTexSubImage3D(
     image_size: GLsizei,
     data: ConstVoidPtr,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let data = if data.is_null() {
-            std::ptr::null()
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let data = if unpack_buffer(gles) != 0 {
+            data.to_bits() as usize as *const GLvoid
         } else {
-            mem.ptr_at(data.cast::<u8>(), image_size.max(0) as GuestUSize)
-                .cast()
+            guest_const_data_ptr(mem, data, i64::from(image_size), 1)?
         };
         gles.CompressedTexSubImage3D(
             target, level, xoffset, yoffset, zoffset, width, height, depth, format, image_size,
             data,
-        )
+        );
+        Some(())
     });
 }
 
@@ -8988,30 +9118,34 @@ fn glUniform4ui(
 }
 
 fn glUniform1uiv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 4);
-        gles.Uniform1uiv(location, count, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 4)?;
+        gles.Uniform1uiv(location, count, ptr.cast());
+        Some(())
     });
 }
 
 fn glUniform2uiv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 8);
-        gles.Uniform2uiv(location, count, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 8)?;
+        gles.Uniform2uiv(location, count, ptr.cast());
+        Some(())
     });
 }
 
 fn glUniform3uiv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 12);
-        gles.Uniform3uiv(location, count, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 12)?;
+        gles.Uniform3uiv(location, count, ptr.cast());
+        Some(())
     });
 }
 
 fn glUniform4uiv(env: &mut Environment, location: GLint, count: GLsizei, value: ConstPtr<GLuint>) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 16);
-        gles.Uniform4uiv(location, count, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 16)?;
+        gles.Uniform4uiv(location, count, ptr.cast());
+        Some(())
     });
 }
 
@@ -9022,9 +9156,10 @@ fn glUniformMatrix2x3fv(
     transpose: GLboolean,
     value: ConstPtr<GLfloat>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 24);
-        gles.UniformMatrix2x3fv(location, count, transpose, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 24)?;
+        gles.UniformMatrix2x3fv(location, count, transpose, ptr.cast());
+        Some(())
     });
 }
 
@@ -9035,9 +9170,10 @@ fn glUniformMatrix3x2fv(
     transpose: GLboolean,
     value: ConstPtr<GLfloat>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 24);
-        gles.UniformMatrix3x2fv(location, count, transpose, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 24)?;
+        gles.UniformMatrix3x2fv(location, count, transpose, ptr.cast());
+        Some(())
     });
 }
 
@@ -9048,9 +9184,10 @@ fn glUniformMatrix2x4fv(
     transpose: GLboolean,
     value: ConstPtr<GLfloat>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 32);
-        gles.UniformMatrix2x4fv(location, count, transpose, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 32)?;
+        gles.UniformMatrix2x4fv(location, count, transpose, ptr.cast());
+        Some(())
     });
 }
 
@@ -9061,9 +9198,10 @@ fn glUniformMatrix4x2fv(
     transpose: GLboolean,
     value: ConstPtr<GLfloat>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 32);
-        gles.UniformMatrix4x2fv(location, count, transpose, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 32)?;
+        gles.UniformMatrix4x2fv(location, count, transpose, ptr.cast());
+        Some(())
     });
 }
 
@@ -9074,9 +9212,10 @@ fn glUniformMatrix3x4fv(
     transpose: GLboolean,
     value: ConstPtr<GLfloat>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 48);
-        gles.UniformMatrix3x4fv(location, count, transpose, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 48)?;
+        gles.UniformMatrix3x4fv(location, count, transpose, ptr.cast());
+        Some(())
     });
 }
 
@@ -9087,9 +9226,10 @@ fn glUniformMatrix4x3fv(
     transpose: GLboolean,
     value: ConstPtr<GLfloat>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(value.cast(), (count as GuestUSize) * 48);
-        gles.UniformMatrix4x3fv(location, count, transpose, slice.as_ptr().cast())
+    with_client_memory(env, |gles, mem, _shadow| unsafe {
+        let ptr = guest_const_data_ptr(mem, value.cast_void(), i64::from(count), 48)?;
+        gles.UniformMatrix4x3fv(location, count, transpose, ptr.cast());
+        Some(())
     });
 }
 
@@ -10475,5 +10615,294 @@ mod reversed_attrib_location_tests {
         );
         // A mat4 takes four locations.
         assert_eq!(reversed_attrib_locations(&[(0, 4), (4, 1)]), [1, 0]);
+    }
+}
+
+#[cfg(test)]
+mod guest_span_tests {
+    use super::*;
+    use crate::mem::PAGE_SIZE;
+
+    #[test]
+    fn native_es1_legacy_rows_only_until_explicit_pixel_store() {
+        struct Gl(GLint);
+        impl GLES for Gl {
+            fn is_native_es1(&self) -> bool {
+                true
+            }
+            unsafe fn GetIntegerv(&mut self, key: GLenum, out: *mut GLint) {
+                assert_eq!(key, gles11::UNPACK_ALIGNMENT);
+                *out = self.0;
+            }
+            unsafe fn PixelStorei(&mut self, key: GLenum, value: GLint) {
+                assert_eq!(key, gles11::UNPACK_ALIGNMENT);
+                self.0 = value;
+            }
+        }
+        for (explicit, alignment, expected) in [
+            (false, 4, 6),
+            (true, 1, 6),
+            (true, 2, 7),
+            (true, 4, 7),
+            (true, 8, 11),
+        ] {
+            let mut gl = Gl(alignment);
+            let result = unpack_2d(&mut gl, explicit, |gles, transfer| {
+                let mut actual = 0;
+                unsafe {
+                    gles.GetIntegerv(gles11::UNPACK_ALIGNMENT, &mut actual);
+                }
+                assert_eq!(actual, if explicit { alignment } else { 1 });
+                assert_eq!(
+                    transfer
+                        .layout(1, 2, 1, gles11::RGB, gles11::UNSIGNED_BYTE)
+                        .unwrap()
+                        .len,
+                    expected
+                );
+                None::<()>
+            });
+            assert_eq!(result, None);
+            assert_eq!(gl.0, alignment);
+        }
+    }
+
+    #[test]
+    fn pixel_buffers_preserve_zero_and_nonzero_offsets_for_both_directions() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(PAGE_SIZE);
+        let bound = |name| match name {
+            0x88ED | 0x88EF => -7, // High-bit host name.
+            _ => panic!("unneeded query {name:#x}"),
+        };
+        let upload = Transfer::query(Direction::Unpack2D, true, bound);
+        let read = Transfer::query(Direction::Pack, true, bound);
+        assert!(!convert_bgra_face(
+            upload,
+            TEXTURE_CUBE_MAP_POSITIVE_X,
+            gles11::BGRA_EXT,
+            gles11::UNSIGNED_BYTE
+        ));
+        for offset in [0, 4, u32::MAX] {
+            let source = unpack_pixels(
+                &mem,
+                upload,
+                ConstVoidPtr::from_bits(offset),
+                [1, 1, 1],
+                gles11::BGRA_EXT,
+                gles11::UNSIGNED_BYTE,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(source.ptr() as usize, offset as usize);
+            assert_eq!(
+                pack_pixels(
+                    &mut mem,
+                    read,
+                    MutVoidPtr::from_bits(offset),
+                    1,
+                    1,
+                    gles11::RGBA,
+                    gles11::UNSIGNED_BYTE
+                )
+                .unwrap() as usize,
+                offset as usize
+            );
+        }
+        let client = Transfer::query(Direction::Unpack2D, false, |_| 4);
+        for allocation in [false, true] {
+            let source = unpack_pixels(
+                &mem,
+                client,
+                ConstVoidPtr::null(),
+                [1, 1, 1],
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE,
+                allocation,
+                false,
+            );
+            assert_eq!(source.is_some(), allocation);
+        }
+    }
+
+    #[test]
+    fn compressed_upload_maps_exactly_the_bound_range_and_restores_pixel_store() {
+        struct MockGL {
+            mapped: bool,
+            data: [u8; 8],
+            state: HashMap<GLenum, GLint>,
+        }
+        impl GLES for MockGL {
+            fn is_es3(&self) -> bool {
+                true
+            }
+            unsafe fn GetIntegerv(&mut self, pname: GLenum, value: *mut GLint) {
+                *value = self.state[&pname];
+            }
+            unsafe fn PixelStorei(&mut self, pname: GLenum, value: GLint) {
+                self.state.insert(pname, value);
+            }
+            unsafe fn BindBuffer(&mut self, target: GLenum, name: GLuint) {
+                assert_eq!(target, PIXEL_UNPACK_BUFFER);
+                assert!(!self.mapped);
+                self.state.insert(0x88EF, name as GLint);
+            }
+            unsafe fn MapBufferRange(
+                &mut self,
+                target: GLenum,
+                offset: HostGLintptr,
+                len: HostGLsizeiptr,
+                access: GLbitfield,
+            ) -> *mut GLvoid {
+                assert_eq!((target, len, access), (PIXEL_UNPACK_BUFFER, 4, 1));
+                if !(0..=4).contains(&offset) {
+                    return std::ptr::null_mut();
+                }
+                self.mapped = true;
+                self.data.as_mut_ptr().add(offset as usize).cast()
+            }
+            unsafe fn UnmapBuffer(&mut self, target: GLenum) -> GLboolean {
+                assert_eq!(target, PIXEL_UNPACK_BUFFER);
+                assert!(self.mapped);
+                self.mapped = false;
+                1
+            }
+        }
+        let mem = Mem::new();
+        let mut gl = MockGL {
+            mapped: false,
+            data: [0, 1, 2, 3, 4, 5, 6, 7],
+            state: HashMap::from([
+                (0x88EF, -5),
+                (0x0CF2, 3),
+                (0x0CF3, 1),
+                (0x0CF4, 2),
+                (0x0CF5, 8),
+            ]),
+        };
+        let original = gl.state.clone();
+        for offset in [0, 4, 5] {
+            let mut called = false;
+            compressed_source(
+                &mut gl,
+                &mem,
+                ConstVoidPtr::from_bits(offset),
+                4,
+                true,
+                |driver, bytes| {
+                    called = true;
+                    let start = offset as usize;
+                    assert_eq!(bytes.unwrap(), &[0, 1, 2, 3, 4, 5, 6, 7][start..start + 4]);
+                    assert_eq!(unpack_buffer(driver), 0);
+                    let state = pixel_transfer(driver, Direction::Unpack2D);
+                    assert_eq!(
+                        state
+                            .layout(1, 2, 1, gles11::RGB, gles11::UNSIGNED_BYTE)
+                            .unwrap()
+                            .len,
+                        6
+                    );
+                },
+            )
+            .unwrap();
+            assert_eq!(called, offset <= 4);
+            assert!(!gl.mapped);
+            assert_eq!(gl.state, original);
+        }
+    }
+
+    #[test]
+    fn empty_gl_calls_never_require_a_guest_address() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(PAGE_SIZE);
+        for count in [-1, 0] {
+            assert!(guest_array_ptr(&mem, ConstPtr::<u32>::null(), count)
+                .unwrap()
+                .is_null());
+            assert!(guest_mut_array_ptr(&mut mem, MutPtr::<u32>::null(), count)
+                .unwrap()
+                .is_null());
+        }
+        for (w, h) in [(0, 0), (0, 32), (32, 0), (-1, 32), (32, -1), (-1, -1)] {
+            let transfer = Transfer::query(Direction::Pack, false, |_| 4);
+            assert!(pack_pixels(
+                &mut mem,
+                transfer,
+                MutVoidPtr::null(),
+                w,
+                h,
+                gles11::RGB,
+                gles11::UNSIGNED_BYTE
+            )
+            .unwrap()
+            .is_null());
+        }
+    }
+
+    #[test]
+    fn element_offsets_are_not_client_addresses() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(PAGE_SIZE);
+        let offset = ConstVoidPtr::from_bits(4);
+        assert_eq!(
+            client_indices(&mem, offset, 3, 0x1405, true).unwrap() as usize,
+            4
+        );
+        assert_eq!(client_indices(&mem, offset, 3, 0x1405, false), None);
+        assert!(client_indices(&mem, offset, 0, 0x1405, false)
+            .unwrap()
+            .is_null());
+        let ptr = mem.alloc(16).cast_const();
+        for ty in [gles11::UNSIGNED_BYTE, gles11::UNSIGNED_SHORT, 0x1405] {
+            assert_eq!(
+                client_indices(&mem, ptr, 3, ty, false),
+                Some(mem.ptr_at(ptr.cast::<u8>(), 3).cast())
+            );
+        }
+        assert!(client_indices(&mem, ptr, i32::MAX, 0x1405, false).is_none());
+    }
+
+    #[test]
+    fn client_arrays_preserve_valid_addresses_and_reject_overflow() {
+        let mut mem = Mem::new();
+        mem.set_null_segment_size(PAGE_SIZE);
+        let block = mem.alloc(64).cast::<u32>();
+        assert_eq!(
+            guest_array_ptr(&mem, block.cast_const(), 4),
+            Some(mem.ptr_at(block, 4))
+        );
+        assert_eq!(
+            guest_mut_array_ptr(&mut mem, block, 4),
+            Some(mem.ptr_at_mut(block, 4))
+        );
+        assert!(guest_array_ptr(&mem, ConstPtr::<u32>::null(), 1).is_none());
+        assert!(guest_mut_array_ptr(&mut mem, MutPtr::<u32>::from_bits(u32::MAX - 1), 1).is_none());
+        assert!(guest_array_ptr(&mem, block.cast_const(), i64::from(i32::MAX) * 16).is_none());
+        assert_eq!(guest_span_len(i64::from(i32::MAX), 4), None);
+        assert_eq!(guest_span_len(1 << 31, 4), None);
+        let transfer = Transfer::query(Direction::Pack, false, |_| 4);
+        for (w, h) in [(i32::MAX, i32::MAX), (65536, 32768)] {
+            assert!(pack_pixels(
+                &mut mem,
+                transfer,
+                block.cast_void(),
+                w,
+                h,
+                gles11::RGBA,
+                gles11::UNSIGNED_BYTE
+            )
+            .is_none());
+        }
+        assert!(pack_pixels(
+            &mut mem,
+            transfer,
+            block.cast_void(),
+            4,
+            4,
+            gles11::RGBA,
+            gles11::UNSIGNED_BYTE
+        )
+        .is_some());
     }
 }

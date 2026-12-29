@@ -1759,36 +1759,82 @@ impl GLES for GLES2Native<'_> {
             }
             MultisampleSupport::Es3 { blit_framebuffer } => {
                 const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
-                let mut color_rb: GLint = 0;
-                gles2::GetFramebufferAttachmentParameteriv(
-                    GL_READ_FRAMEBUFFER,
-                    gles2::COLOR_ATTACHMENT0,
-                    gles2::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
-                    &mut color_rb,
-                );
-                let mut old_rb: GLint = 0;
-                gles2::GetIntegerv(gles2::RENDERBUFFER_BINDING, &mut old_rb);
-                gles2::BindRenderbuffer(gles2::RENDERBUFFER, color_rb as GLuint);
-                let mut width: GLint = 0;
-                let mut height: GLint = 0;
-                gles2::GetRenderbufferParameteriv(
-                    gles2::RENDERBUFFER,
-                    gles2::RENDERBUFFER_WIDTH,
-                    &mut width,
-                );
-                gles2::GetRenderbufferParameteriv(
-                    gles2::RENDERBUFFER,
-                    gles2::RENDERBUFFER_HEIGHT,
-                    &mut height,
-                );
-                gles2::BindRenderbuffer(gles2::RENDERBUFFER, old_rb as GLuint);
+                const GL_DRAW_FRAMEBUFFER: GLenum = 0x8CA9;
+                const GL_READ_FRAMEBUFFER_BINDING: GLenum = 0x8CAA;
+                const GL_DRAW_FRAMEBUFFER_BINDING: GLenum = 0x8CA6;
+                let mut read_fbo: GLint = 0;
+                let mut draw_fbo: GLint = 0;
+                gles2::GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &mut read_fbo);
+                gles2::GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &mut draw_fbo);
+
+                // Query attachment parameters via GL_FRAMEBUFFER (0x8D40) rather
+                // than GL_READ_FRAMEBUFFER / GL_DRAW_FRAMEBUFFER: strict ES 2.0
+                // drivers reject 0x8CA8/0x8CA9 in
+                // glGetFramebufferAttachmentParameteriv, leaving width/height 0
+                // and silently skipping the resolve blit.
+                let query_fbo_rb_size = |fbo: GLint| -> (GLint, GLint, GLint, GLint) {
+                    if fbo <= 0 {
+                        return (0, 0, 0, 0);
+                    }
+                    gles2::BindFramebuffer(gles2::FRAMEBUFFER, fbo as GLuint);
+                    let mut att_type: GLint = 0;
+                    let mut att_name: GLint = 0;
+                    gles2::GetFramebufferAttachmentParameteriv(
+                        gles2::FRAMEBUFFER,
+                        gles2::COLOR_ATTACHMENT0,
+                        gles2::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+                        &mut att_type,
+                    );
+                    gles2::GetFramebufferAttachmentParameteriv(
+                        gles2::FRAMEBUFFER,
+                        gles2::COLOR_ATTACHMENT0,
+                        gles2::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+                        &mut att_name,
+                    );
+                    let mut w: GLint = 0;
+                    let mut h: GLint = 0;
+                    if att_type == gles2::RENDERBUFFER as GLint && att_name != 0 {
+                        let mut old_rb: GLint = 0;
+                        gles2::GetIntegerv(gles2::RENDERBUFFER_BINDING, &mut old_rb);
+                        gles2::BindRenderbuffer(gles2::RENDERBUFFER, att_name as GLuint);
+                        gles2::GetRenderbufferParameteriv(
+                            gles2::RENDERBUFFER,
+                            gles2::RENDERBUFFER_WIDTH,
+                            &mut w,
+                        );
+                        gles2::GetRenderbufferParameteriv(
+                            gles2::RENDERBUFFER,
+                            gles2::RENDERBUFFER_HEIGHT,
+                            &mut h,
+                        );
+                        gles2::BindRenderbuffer(gles2::RENDERBUFFER, old_rb as GLuint);
+                    }
+                    (att_type, att_name, w, h)
+                };
+
+                let (read_type, read_name, mut width, mut height) = query_fbo_rb_size(read_fbo);
+                if width <= 0 || height <= 0 {
+                    let (_, _, dw, dh) = query_fbo_rb_size(draw_fbo);
+                    width = dw;
+                    height = dh;
+                }
+                // Restore the guest's separate read/draw framebuffer bindings.
+                gles2::BindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo as GLuint);
+                gles2::BindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo as GLuint);
 
                 if width > 0 && height > 0 {
-                    // Apple's glResolveMultisampleFramebufferAPPLE ignores
-                    // the scissor box, whereas glBlitFramebuffer clips to it.
+                    // Apple's glResolveMultisampleFramebufferAPPLE ignores the
+                    // scissor box and color write mask, whereas
+                    // glBlitFramebuffer respects both.
                     let scissor_was_on = gles2::IsEnabled(gles2::SCISSOR_TEST) != 0;
                     if scissor_was_on {
                         gles2::Disable(gles2::SCISSOR_TEST);
+                    }
+                    let mut color_mask: [GLboolean; 4] = [1, 1, 1, 1];
+                    gles2::GetBooleanv(gles2::COLOR_WRITEMASK, color_mask.as_mut_ptr());
+                    let restore_mask = color_mask.iter().any(|&c| c == 0);
+                    if restore_mask {
+                        gles2::ColorMask(1, 1, 1, 1);
                     }
                     blit_framebuffer(
                         0,
@@ -1802,6 +1848,31 @@ impl GLES for GLES2Native<'_> {
                         gles2::COLOR_BUFFER_BIT,
                         gles2::NEAREST,
                     );
+                    let blit_err = gles2::GetError();
+                    if blit_err != 0 {
+                        static LOGGED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log!(
+                                "GLES2Native: glBlitFramebuffer in ResolveMultisampleFramebufferAPPLE failed: err={:#x} read_fbo={} draw_fbo={} read_att=({:#x},{}) size={}x{}",
+                                blit_err,
+                                read_fbo,
+                                draw_fbo,
+                                read_type,
+                                read_name,
+                                width,
+                                height
+                            );
+                        }
+                    }
+                    if restore_mask {
+                        gles2::ColorMask(
+                            color_mask[0],
+                            color_mask[1],
+                            color_mask[2],
+                            color_mask[3],
+                        );
+                    }
                     if scissor_was_on {
                         gles2::Enable(gles2::SCISSOR_TEST);
                     }
@@ -2109,7 +2180,27 @@ impl GLES for GLES2Native<'_> {
         gles2::ShaderSource(shader, 1, &ptr, std::ptr::null());
     }
     unsafe fn CompileShader(&mut self, shader: GLuint) {
-        gles2::CompileShader(shader)
+        gles2::CompileShader(shader);
+        let mut status: GLint = 1;
+        gles2::GetShaderiv(shader, gles2::COMPILE_STATUS, &mut status);
+        if status == 0 {
+            let mut log_len: GLint = 0;
+            gles2::GetShaderiv(shader, gles2::INFO_LOG_LENGTH, &mut log_len);
+            let mut buf = vec![0u8; log_len.clamp(1, 2048) as usize];
+            let mut written: GLsizei = 0;
+            gles2::GetShaderInfoLog(
+                shader,
+                buf.len() as GLsizei,
+                &mut written,
+                buf.as_mut_ptr().cast(),
+            );
+            let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]);
+            log!(
+                "GLES2Native: glCompileShader({}) failed: {}",
+                shader,
+                msg.trim()
+            );
+        }
     }
     unsafe fn GetShaderPrecisionFormat(
         &mut self,
@@ -2183,7 +2274,27 @@ impl GLES for GLES2Native<'_> {
         gles2::DetachShader(program, shader)
     }
     unsafe fn LinkProgram(&mut self, program: GLuint) {
-        gles2::LinkProgram(program)
+        gles2::LinkProgram(program);
+        let mut status: GLint = 1;
+        gles2::GetProgramiv(program, gles2::LINK_STATUS, &mut status);
+        if status == 0 {
+            let mut log_len: GLint = 0;
+            gles2::GetProgramiv(program, gles2::INFO_LOG_LENGTH, &mut log_len);
+            let mut buf = vec![0u8; log_len.clamp(1, 2048) as usize];
+            let mut written: GLsizei = 0;
+            gles2::GetProgramInfoLog(
+                program,
+                buf.len() as GLsizei,
+                &mut written,
+                buf.as_mut_ptr().cast(),
+            );
+            let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]);
+            log!(
+                "GLES2Native: glLinkProgram({}) failed: {}",
+                program,
+                msg.trim()
+            );
+        }
     }
     unsafe fn UseProgram(&mut self, program: GLuint) {
         gles2::UseProgram(program)

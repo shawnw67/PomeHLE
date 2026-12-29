@@ -43,6 +43,7 @@ pub const kCGBlendModeScreen: CGBlendMode = 2;
 pub const kCGBlendModeOverlay: CGBlendMode = 3;
 pub const kCGBlendModeDarken: CGBlendMode = 4;
 pub const kCGBlendModeLighten: CGBlendMode = 5;
+pub const kCGBlendModeClear: CGBlendMode = 16;
 pub const kCGBlendModeCopy: CGBlendMode = 17;
 
 /// State for shadow operations. Stored verbatim on the host object so that

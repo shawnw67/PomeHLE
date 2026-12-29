@@ -222,7 +222,7 @@ cargoNdk {
         "--lib",
         "--no-default-features",
         "--features",
-        "PomeHLE_openal_soft_wrapper/static,PomeHLE_libxml2_wrapper/static,sdl2/bundled"
+        "android-runtime"
     )
 }
 

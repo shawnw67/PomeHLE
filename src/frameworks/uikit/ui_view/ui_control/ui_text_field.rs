@@ -145,6 +145,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setText:(id)text { // NSString*
     let text_label = env.objc.borrow_mut::<UITextFieldHostObject>(this).text_label;
     () = msg![env; text_label setText:text];
+    sync_text_preview(env, this);
 
     // This will work only if all the text changes will call setText:!
     // This is the case right now.
@@ -248,6 +249,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         // tapping the field or calling `becomeFirstResponder` again reopens
         // the keyboard instead of getting stuck with `editing == true`.
         env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
+        sync_text_preview(env, this);
         return true;
     }
 
@@ -285,6 +287,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // TODO: is it the right spot?
     env.objc.borrow_mut::<UITextFieldHostObject>(this).editing = true;
+    sync_text_preview(env, this);
 
     let sel: SEL = env.objc.register_host_selector("textFieldDidBeginEditing:".to_string(), &mut env.mem);
     if msg![env; delegate respondsToSelector:sel] {
@@ -397,6 +400,7 @@ pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
         );
         // TODO: refactor this to proper update() method
         () = msg![env; text_label setText:new_text];
+        sync_text_preview(env, text_field);
         () = msg![env; text_field setNeedsDisplay];
         release(env, new_text);
     }
@@ -450,8 +454,29 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
         );
         // TODO: refactor this to proper update() method
         () = msg![env; text_label setText:new_text];
+        sync_text_preview(env, text_field);
         () = msg![env; text_field setNeedsDisplay];
     }
+}
+
+fn sync_text_preview(env: &mut Environment, text_field: id) {
+    let &UITextFieldHostObject {
+        editing,
+        text_label,
+        ..
+    } = env.objc.borrow(text_field);
+    if !editing {
+        return;
+    }
+    let text: id = msg![env; text_label text];
+    let preview = if text == nil {
+        String::new()
+    } else {
+        to_rust_string(env, text).into_owned()
+    };
+    env.on_parent_stack_in_coroutine(|window, _| {
+        window.set_text_input_preview(Some(&preview));
+    });
 }
 
 pub fn handle_return(env: &mut Environment, text_field: id) {

@@ -3,19 +3,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
-//! Minimal dyld binding for the experimental ARM64 path.
-//!
-//! iOS 11-era ARM64 images use `LC_DYLD_INFO_ONLY` byte-code streams for
-//! rebasing and binding. This module interprets those streams and points each
-//! imported pointer at an HLE trampoline: a tiny guest-code sequence
-//! `svc #index; ret` that the AArch64 CPU turns into a host call, returning to
-//! the caller via `x30` exactly like a normal function.
-//!
-//! Deliberately not implemented yet:
-//! - chained fixups (iOS 13+); detected and rejected with a clear error,
-//! - export trie (`dlsym` of the main image),
-//! - lazy binding on first use (we bind all lazy pointers eagerly; the guest
-//!   cannot observe the difference because the stub just loads the pointer).
+//! Bind ARM64 Mach-O dyld streams and chained fixups. Lazy pointers are
+//! bound eagerly. Imported functions use native leaf stubs or dispatch via
+//! the AArch64 host bridge. Portable loader tests use SVC slots instead.
 
 use crate::mach_o64::{LoadedImage64, Segment64Info};
 use crate::mem64::Mem64;
@@ -28,11 +18,6 @@ pub const TRAMPOLINE_BASE: u64 = 0x5_0000_0000;
 const TRAMPOLINE_ARENA_SIZE: u64 = 128 * 1024;
 const TRAMPOLINE_SLOT_SIZE: u64 = 16;
 const FAST_STUB_SIZE: u64 = 0x4000;
-const FAST_DATA_BASE: u64 = TRAMPOLINE_BASE + TRAMPOLINE_ARENA_SIZE + FAST_STUB_SIZE;
-const FAST_DATA_SIZE: u64 = 0x4000;
-const OBJC_CACHE_BASE: u64 = FAST_DATA_BASE + FAST_DATA_SIZE;
-const OBJC_CACHE_ENTRIES: usize = 2048;
-const OBJC_CACHE_SIZE: u64 = (OBJC_CACHE_ENTRIES * 32) as u64;
 const MAX_SVC_INDEX: u32 = 0xffff;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +38,7 @@ pub struct BoundSymbol {
 pub enum SymbolResolution {
     /// Write this guest address directly (class objects, data symbols).
     Address(u64),
-    /// Write an HLE trampoline that halts with `Svc(index)`.
+    /// Route the symbol through an HLE stub.
     Trampoline,
     /// No implementation: still write a trampoline, and report the symbol.
     Missing,
@@ -77,7 +62,6 @@ pub struct Arm64Dyld {
     by_name: HashMap<String, u64>,
     /// `names[index]` is the symbol for `svc #index`; index 0 is unused.
     names: Vec<Arc<str>>,
-    fast_tls_mapped: bool,
     /// When `Some(bridge_addr)`, trampolines emit `movz w16, #index; b bridge`
     /// for direct native AArch64 execution instead of `svc #index; ret`.
     native_bridge: Option<u64>,
@@ -90,16 +74,40 @@ pub struct Arm64Dyld {
 const NATIVE_DATA_SYM_BASE: u64 = 0x5_0004_0000;
 const NATIVE_DATA_SYM_SIZE: u64 = 0x10_0000; // 1 MiB (16,384 x 64-byte slots)
 
+/// Offsets in the executable stub page. The jump family must always run
+/// directly because it saves and restores the guest's own registers.
+pub(crate) fn leaf_stub_offset(name: &str, fast_stubs: bool) -> Option<u64> {
+    Some(match name {
+        "_setjmp" | "__setjmp" | "___setjmp" | "_sigsetjmp" => 0xa80,
+        "_longjmp" | "__longjmp" | "___longjmp" | "_siglongjmp" => 0xb00,
+        _ if !fast_stubs => return None,
+        "_memcpy" | "___memcpy_chk" => 0x300,
+        "_memmove" | "___memmove_chk" => 0x380,
+        "_memset" | "___memset_chk" => 0x400,
+        "_bzero" => 0x480,
+        "_memcmp" => 0x500,
+        "_strlen" => 0x580,
+        "_strcmp" => 0x900,
+        "_OSAtomicAdd32" | "_OSAtomicAdd32Barrier" => 0x980,
+        "_OSAtomicAdd64" | "_OSAtomicAdd64Barrier" => 0x9a0,
+        "_OSAtomicIncrement32" | "_OSAtomicIncrement32Barrier" => 0x9c0,
+        "_OSAtomicDecrement32" | "_OSAtomicDecrement32Barrier" => 0x9e0,
+        "_OSAtomicIncrement64" | "_OSAtomicIncrement64Barrier" => 0xa00,
+        "_OSAtomicDecrement64" | "_OSAtomicDecrement64Barrier" => 0xa20,
+        _ => return None,
+    })
+}
+
 impl Arm64Dyld {
     pub fn new(mem: &mut Mem64) -> Result<Self, String> {
         mem.map_zeroed_range(TRAMPOLINE_BASE, TRAMPOLINE_ARENA_SIZE)
             .map_err(|e| format!("Could not map HLE trampoline arena: {e}"))?;
+        Self::map_fast_stubs_page(mem, TRAMPOLINE_BASE + TRAMPOLINE_ARENA_SIZE)?;
         Ok(Self {
             arena_base: TRAMPOLINE_BASE,
             next_index: 1,
             by_name: HashMap::new(),
             names: vec![Arc::from("")],
-            fast_tls_mapped: false,
             native_bridge: None,
             native_data_next: NATIVE_DATA_SYM_BASE,
         })
@@ -116,10 +124,6 @@ impl Arm64Dyld {
             return Err("enable_native_mode requires Mem64::new_native()".into());
         }
         let page = self.arena_base + TRAMPOLINE_ARENA_SIZE;
-        if !self.fast_tls_mapped {
-            Self::map_fast_stubs_page(mem, page)?;
-            self.fast_tls_mapped = true;
-        }
         let bridge_addr = page + 0xc00;
         let fn_addr = dispatch_fn as usize as u64;
         let lo = (fn_addr & 0xffff) as u32;
@@ -182,6 +186,23 @@ impl Arm64Dyld {
         Ok(0x1400_0000 | (((delta >> 2) as u32) & 0x03ff_ffff))
     }
 
+    /// Mixed imports may come from engines that still execute fixed-function
+    /// calls. Keep those on the existing ES 1.1 path until context switching
+    /// across GLES versions is supported.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn uses_programmable_gles(&self) -> bool {
+        let has = |name: &&str| self.by_name.contains_key(*name);
+        [
+            "_glCreateShader",
+            "_glUseProgram",
+            "_glCreateProgram",
+            "_glShaderSource",
+        ]
+        .iter()
+        .any(has)
+            && !["_glMatrixMode", "_glVertexPointer"].iter().any(has)
+    }
+
     /// Symbol behind an `svc #index` halt, if any.
     pub fn symbol_for_svc(&self, index: u32) -> Option<&str> {
         match self.names.get(index as usize) {
@@ -206,41 +227,6 @@ impl Arm64Dyld {
             .cloned()
     }
 
-    /// Publish the active guest thread ID to the fast-data page so guest-side
-    /// `_pthread_mutex_lock` / `_pthread_mutex_unlock` stubs can check and
-    /// record lock ownership without exiting the JIT.
-    pub fn set_current_thread(&self, mem: &mut Mem64, tid: u64) {
-        if self.fast_tls_mapped {
-            let _ = mem.write_bytes(FAST_DATA_BASE, &tid.to_le_bytes());
-        }
-    }
-
-    /// Populate one slot in the guest-side `_objc_msgSend` direct-mapped inline
-    /// cache so subsequent calls to `(isa, selector)` tail-call directly to
-    /// `imp` inside the JIT with zero SVC exits.
-    pub fn insert_objc_cache(&self, mem: &mut Mem64, isa: u64, selector: u64, imp: u64) {
-        if !self.fast_tls_mapped || isa == 0 || selector == 0 || imp == 0 {
-            return;
-        }
-        let h = isa ^ selector;
-        let idx = ((h ^ (h >> 11)) & (OBJC_CACHE_ENTRIES as u64 - 1)) as u64;
-        let addr = OBJC_CACHE_BASE + (idx << 5);
-        let mut entry = [0u8; 24];
-        entry[0..8].copy_from_slice(&isa.to_le_bytes());
-        entry[8..16].copy_from_slice(&selector.to_le_bytes());
-        entry[16..24].copy_from_slice(&imp.to_le_bytes());
-        let _ = mem.write_bytes(addr, &entry);
-    }
-
-    /// Clear all entries in the guest-side `_objc_msgSend` cache (e.g. after
-    /// dynamic method addition or swizzling).
-    pub fn invalidate_objc_cache(&self, mem: &mut Mem64) {
-        if self.fast_tls_mapped {
-            let zeros = vec![0u8; OBJC_CACHE_SIZE as usize];
-            let _ = mem.write_bytes(OBJC_CACHE_BASE, &zeros);
-        }
-    }
-
     pub fn trampoline_for(&mut self, name: &str, mem: &mut Mem64) -> Result<u64, String> {
         if let Some(address) = self.by_name.get(name) {
             return Ok(*address);
@@ -263,80 +249,11 @@ impl Arm64Dyld {
                 return Ok(addr);
             }
         }
-        let fast_tls = std::env::var_os("POMEHLE_ARM64_FAST_TLS").map_or(true, |v| v != "0");
         let fast_stubs = std::env::var_os("POMEHLE_ARM64_FAST_STUBS").map_or(true, |v| v != "0");
-        let is_fast_tls = self.native_bridge.is_none()
-            && matches!(
-                name,
-                "_pthread_getspecific"
-                    | "_pthread_self"
-                    | "_objc_unsafeClaimAutoreleasedReturnValue"
-            );
-        let is_fast_libc = matches!(
-            name,
-            "_memcpy"
-                | "___memcpy_chk"
-                | "_memmove"
-                | "___memmove_chk"
-                | "_memset"
-                | "___memset_chk"
-                | "_bzero"
-                | "_memcmp"
-                | "_strlen"
-                | "_strcmp"
-                | "_OSAtomicAdd32"
-                | "_OSAtomicAdd32Barrier"
-                | "_OSAtomicAdd64"
-                | "_OSAtomicAdd64Barrier"
-                | "_OSAtomicIncrement32"
-                | "_OSAtomicIncrement32Barrier"
-                | "_OSAtomicDecrement32"
-                | "_OSAtomicDecrement32Barrier"
-                | "_OSAtomicIncrement64"
-                | "_OSAtomicIncrement64Barrier"
-                | "_OSAtomicDecrement64"
-                | "_OSAtomicDecrement64Barrier"
-        );
-        let is_native_leaf = matches!(
-            name,
-            "_setjmp"
-                | "__setjmp"
-                | "___setjmp"
-                | "_sigsetjmp"
-                | "_longjmp"
-                | "__longjmp"
-                | "___longjmp"
-                | "_siglongjmp"
-        );
-        if (is_fast_tls && fast_tls) || (is_fast_libc && fast_stubs) || is_native_leaf {
-            let page = self.arena_base + TRAMPOLINE_ARENA_SIZE;
-            if !self.fast_tls_mapped {
-                Self::map_fast_stubs_page(mem, page)?;
-                self.fast_tls_mapped = true;
-            }
-            let fast = match name {
-                "_pthread_getspecific" => page,
-                "_pthread_self" => page + 0x100,
-                "_objc_unsafeClaimAutoreleasedReturnValue" => page + 0x200,
-                "_memcpy" | "___memcpy_chk" => page + 0x300,
-                "_memmove" | "___memmove_chk" => page + 0x380,
-                "_memset" | "___memset_chk" => page + 0x400,
-                "_bzero" => page + 0x480,
-                "_memcmp" => page + 0x500,
-                "_strlen" => page + 0x580,
-                "_strcmp" => page + 0x900,
-                "_OSAtomicAdd32" | "_OSAtomicAdd32Barrier" => page + 0x980,
-                "_OSAtomicAdd64" | "_OSAtomicAdd64Barrier" => page + 0x9a0,
-                "_OSAtomicIncrement32" | "_OSAtomicIncrement32Barrier" => page + 0x9c0,
-                "_OSAtomicDecrement32" | "_OSAtomicDecrement32Barrier" => page + 0x9e0,
-                "_OSAtomicIncrement64" | "_OSAtomicIncrement64Barrier" => page + 0xa00,
-                "_OSAtomicDecrement64" | "_OSAtomicDecrement64Barrier" => page + 0xa20,
-                "_setjmp" | "__setjmp" | "___setjmp" | "_sigsetjmp" => page + 0xa80,
-                "_longjmp" | "__longjmp" | "___longjmp" | "_siglongjmp" => page + 0xb00,
-                _ => unreachable!(),
-            };
-            self.by_name.insert(name.to_string(), fast);
-            return Ok(fast);
+        if let Some(offset) = leaf_stub_offset(name, fast_stubs) {
+            let address = self.arena_base + TRAMPOLINE_ARENA_SIZE + offset;
+            self.by_name.insert(name.to_string(), address);
+            return Ok(address);
         }
         if self.next_index > MAX_SVC_INDEX {
             return Err("Too many HLE symbols for a 16-bit SVC index".into());
@@ -344,43 +261,6 @@ impl Arm64Dyld {
         let svc_index = self.next_index;
         let svc = 0xd400_0001u32 | ((svc_index & 0xffff) << 5);
         let ret = 0xd65f_03c0u32;
-        let fast_hybrid_offset = if fast_stubs && self.native_bridge.is_none() {
-            match name {
-                "_pthread_mutex_lock" => Some(0x600u64),
-                "_pthread_mutex_trylock" => Some(0x680u64),
-                "__ZNSt3__15mutex4lockEv" => Some(0x700u64),
-                "_pthread_mutex_unlock" => Some(0x780u64),
-                "__ZNSt3__15mutex6unlockEv" => Some(0x800u64),
-                "_objc_msgSend" => Some(0x880u64),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(offset) = fast_hybrid_offset {
-            let page = self.arena_base + TRAMPOLINE_ARENA_SIZE;
-            if !self.fast_tls_mapped {
-                Self::map_fast_stubs_page(mem, page)?;
-                self.fast_tls_mapped = true;
-            }
-            let stub_addr = page + offset;
-            match name {
-                "_pthread_mutex_lock" | "_pthread_mutex_trylock" | "__ZNSt3__15mutex4lockEv" => {
-                    Self::emit_fast_mutex_lock(mem, stub_addr, svc)?;
-                }
-                "_pthread_mutex_unlock" | "__ZNSt3__15mutex6unlockEv" => {
-                    Self::emit_fast_mutex_unlock(mem, stub_addr, svc)?;
-                }
-                "_objc_msgSend" => {
-                    Self::emit_fast_objc_msg_send(mem, stub_addr, svc)?;
-                }
-                _ => unreachable!(),
-            }
-            self.by_name.insert(name.to_string(), stub_addr);
-            self.names.push(Arc::from(name));
-            self.next_index += 1;
-            return Ok(stub_addr);
-        }
         let slot = (svc_index as u64 - 1) * TRAMPOLINE_SLOT_SIZE;
         if slot + TRAMPOLINE_SLOT_SIZE > TRAMPOLINE_ARENA_SIZE {
             return Err("HLE trampoline arena exhausted".into());
@@ -390,7 +270,7 @@ impl Arm64Dyld {
             eprintln!("[tramp] #{} {:#x} {}", svc_index, address, name);
         }
         // Nil-guard fast path for hot ObjC ARC calls: if x0 == 0 (nil), return
-        // immediately in guest JIT without trapping out via SVC.
+        // immediately without entering the host dispatcher.
         let is_nil_noop_arc = fast_stubs
             && matches!(
                 name,
@@ -432,102 +312,6 @@ impl Arm64Dyld {
         Ok(address)
     }
 
-    fn emit_mov_u64(out: &mut Vec<u32>, rd: u32, val: u64) {
-        let lo = (val & 0xffff) as u32;
-        let mid1 = ((val >> 16) & 0xffff) as u32;
-        let mid2 = ((val >> 32) & 0xffff) as u32;
-        out.push(0xd280_0000 | (lo << 5) | rd); // movz x_rd, #lo
-        out.push(0xf2a0_0000 | (mid1 << 5) | rd); // movk x_rd, #mid1, lsl #16
-        out.push(0xf2c0_0000 | (mid2 << 5) | rd); // movk x_rd, #mid2, lsl #32
-    }
-
-    /// Guest fast path for uncontended `_pthread_mutex_lock` / `trylock` /
-    /// `std::mutex::lock`. Falls back to `svc` on NULL, uninitialized,
-    /// already-locked, or recursive/host-managed mutexes.
-    fn emit_fast_mutex_lock(mem: &mut Mem64, addr: u64, svc: u32) -> Result<(), String> {
-        let mut insns = Vec::with_capacity(20);
-        insns.push(0xb400_0240); //  0: cbz x0, +72 (18: slow_svc)
-        insns.push(0xb940_0009); //  1: ldr w9, [x0] (sig)
-        insns.push(0x5295_74ea); //  2: movz w10, #0xaba7
-        insns.push(0x72a6_554a); //  3: movk w10, #0x32aa, lsl #16
-        insns.push(0x6b0a_013f); //  4: cmp w9, w10
-        insns.push(0x5400_01a1); //  5: b.ne +52 (18: slow_svc)
-        insns.push(0xb940_040a); //  6: ldr w10, [x0, #4] (fast_state)
-        insns.push(0x3500_016a); //  7: cbnz w10, +44 (18: slow_svc)
-        Self::emit_mov_u64(&mut insns, 11, FAST_DATA_BASE); // 8..10: x11 = CURRENT_THREAD_ADDR
-        insns.push(0xf940_016b); // 11: ldr x11, [x11]
-        insns.push(0xb400_00cb); // 12: cbz x11, +24 (18: slow_svc)
-        insns.push(0x5280_002a); // 13: movz w10, #1
-        insns.push(0xb900_040a); // 14: str w10, [x0, #4] (fast_state = 1)
-        insns.push(0xf900_040b); // 15: str x11, [x0, #8] (owner = current_thread)
-        insns.push(0x5280_0000); // 16: movz w0, #0
-        insns.push(0xd65f_03c0); // 17: ret
-        insns.push(svc); // 18: slow_svc
-        insns.push(0xd65f_03c0); // 19: ret
-        Self::write_arm64_insns(mem, addr, &insns)
-    }
-
-    /// Guest fast path for uncontended `_pthread_mutex_unlock` /
-    /// `std::mutex::unlock`. Falls back to `svc` on NULL, uninitialized,
-    /// unlocked, wrong owner, or recursive/contended (`fast_state == 2`).
-    fn emit_fast_mutex_unlock(mem: &mut Mem64, addr: u64, svc: u32) -> Result<(), String> {
-        let mut insns = Vec::with_capacity(22);
-        insns.push(0xb400_0280); //  0: cbz x0, +80 (20: slow_svc)
-        insns.push(0xb940_0009); //  1: ldr w9, [x0] (sig)
-        insns.push(0x5295_74ea); //  2: movz w10, #0xaba7
-        insns.push(0x72a6_554a); //  3: movk w10, #0x32aa, lsl #16
-        insns.push(0x6b0a_013f); //  4: cmp w9, w10
-        insns.push(0x5400_01e1); //  5: b.ne +60 (20: slow_svc)
-        insns.push(0xb940_040a); //  6: ldr w10, [x0, #4] (fast_state)
-        insns.push(0x7100_055f); //  7: cmp w10, #1
-        insns.push(0x5400_0181); //  8: b.ne +48 (20: slow_svc)
-        Self::emit_mov_u64(&mut insns, 11, FAST_DATA_BASE); // 9..11: x11 = CURRENT_THREAD_ADDR
-        insns.push(0xf940_016b); // 12: ldr x11, [x11]
-        insns.push(0xf940_040c); // 13: ldr x12, [x0, #8] (owner)
-        insns.push(0xeb0c_017f); // 14: cmp x11, x12
-        insns.push(0x5400_00a1); // 15: b.ne +20 (20: slow_svc)
-        insns.push(0xb900_041f); // 16: str wzr, [x0, #4] (fast_state = 0)
-        insns.push(0xf900_041f); // 17: str xzr, [x0, #8] (owner = 0)
-        insns.push(0x5280_0000); // 18: movz w0, #0
-        insns.push(0xd65f_03c0); // 19: ret
-        insns.push(svc); // 20: slow_svc
-        insns.push(0xd65f_03c0); // 21: ret
-        Self::write_arm64_insns(mem, addr, &insns)
-    }
-
-    /// Guest-side `_objc_msgSend` fast-path cache: returns 0 immediately on
-    /// nil receiver/selector, probes the 2048-entry direct-mapped `(isa, sel)`
-    /// cache and tail-calls `br x17` on hit, and falls back to `svc` on miss
-    /// or host/tagged receivers.
-    fn emit_fast_objc_msg_send(mem: &mut Mem64, addr: u64, svc: u32) -> Result<(), String> {
-        let mut insns = Vec::with_capacity(26);
-        insns.push(0xb400_02a0); //  0: cbz x0, +84 (21: ret_nil)
-        insns.push(0xb400_0281); //  1: cbz x1, +80 (21: ret_nil)
-        insns.push(0xd364_fc09); //  2: lsr x9, x0, #36
-        insns.push(0xb500_02a9); //  3: cbnz x9, +84 (24: slow_svc)
-        insns.push(0xf940_0009); //  4: ldr x9, [x0] (isa)
-        insns.push(0xb400_0269); //  5: cbz x9, +76 (24: slow_svc)
-        insns.push(0xca01_012a); //  6: eor x10, x9, x1
-        insns.push(0xca4a_2d4a); //  7: eor x10, x10, x10, lsr #11
-        insns.push(0x9240_294a); //  8: and x10, x10, #0x7ff
-        Self::emit_mov_u64(&mut insns, 11, OBJC_CACHE_BASE); // 9..11: x11 = OBJC_CACHE_BASE
-        insns.push(0x8b0a_156b); // 12: add x11, x11, x10, lsl #5
-        insns.push(0xa940_356c); // 13: ldp x12, x13, [x11]
-        insns.push(0xeb09_019f); // 14: cmp x12, x9
-        insns.push(0x5400_0121); // 15: b.ne +36 (24: slow_svc)
-        insns.push(0xeb01_01bf); // 16: cmp x13, x1
-        insns.push(0x5400_00e1); // 17: b.ne +28 (24: slow_svc)
-        insns.push(0xf940_0971); // 18: ldr x17, [x11, #16] (imp)
-        insns.push(0xb400_00b1); // 19: cbz x17, +20 (24: slow_svc)
-        insns.push(0xd61f_0220); // 20: br x17 (tail-call guest IMP)
-        insns.push(0xd280_0000); // 21: ret_nil: mov x0, #0
-        insns.push(0x9e67_03e0); // 22: fmov d0, xzr
-        insns.push(0xd65f_03c0); // 23: ret
-        insns.push(svc); // 24: slow_svc
-        insns.push(0xd65f_03c0); // 25: ret
-        Self::write_arm64_insns(mem, addr, &insns)
-    }
-
     fn write_arm64_insns(mem: &mut Mem64, addr: u64, insns: &[u32]) -> Result<(), String> {
         let mut bytes = Vec::with_capacity(insns.len() * 4);
         for insn in insns {
@@ -537,37 +321,9 @@ impl Arm64Dyld {
             .ok_or_else(|| format!("Could not write ARM64 stub at {addr:#x}"))
     }
 
-    /// Map the fast-stub executable page plus separate writable pages for
-    /// runtime state (`current_thread`) and the 2048-entry ObjC inline cache
-    /// so writes to data never invalidate JIT code blocks.
     fn map_fast_stubs_page(mem: &mut Mem64, page: u64) -> Result<(), String> {
         mem.map_zeroed_range(page, FAST_STUB_SIZE)
             .map_err(|e| format!("Could not map fast stubs page: {e}"))?;
-        mem.map_zeroed_range(FAST_DATA_BASE, FAST_DATA_SIZE)
-            .map_err(|e| format!("Could not map fast data page: {e}"))?;
-        mem.map_zeroed_range(OBJC_CACHE_BASE, OBJC_CACHE_SIZE)
-            .map_err(|e| format!("Could not map ObjC inline cache: {e}"))?;
-        // +0x000: _pthread_getspecific(key=x0)
-        Self::write_arm64_insns(
-            mem,
-            page,
-            &[
-                0xd53b_d041, // mrs x1, tpidr_el0
-                0xb400_00e1, // cbz x1, +28 -> mov x0,#0; ret
-                0xd104_0002, // sub x2, x0, #0x100
-                0xf108_005f, // cmp x2, #0x200
-                0x5400_0082, // b.hs +16 -> mov x0,#0; ret
-                0x9104_0042, // add x2, x2, #0x100
-                0xf862_7820, // ldr x0, [x1, x2, lsl #3]
-                0xd65f_03c0, // ret
-                0xd280_0000, // mov x0, #0
-                0xd65f_03c0, // ret
-            ],
-        )?;
-        // +0x100: _pthread_self()
-        Self::write_arm64_insns(mem, page + 0x100, &[0xd53b_d040, 0xd65f_03c0])?;
-        // +0x200: _objc_unsafeClaimAutoreleasedReturnValue(obj=x0)
-        Self::write_arm64_insns(mem, page + 0x200, &[0xd65f_03c0])?;
         // +0x300: _memcpy / ___memcpy_chk(dst=x0, src=x1, len=x2) -> x0
         Self::write_arm64_insns(
             mem,
@@ -1735,6 +1491,33 @@ fn bind_stream(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hle_index_resolves_constants_only_in_dispatch_patterns() {
+        const INDEX: &[&str] = include!(concat!(env!("OUT_DIR"), "/arm64_hle.rs"));
+        // Cover a bare constant and both alternatives in an or-pattern.
+        for name in ["___cxa_guard_acquire", "___cxa_rethrow", "__Unwind_Resume"] {
+            assert!(INDEX.binary_search(&name).is_ok(), "missing {name}");
+        }
+        // A near match and a symbol used only by the guest diagnostics.
+        for name in ["___cxa_guard_acquire_extra", "_il2cpp_domain_get"] {
+            assert!(INDEX.binary_search(&name).is_err(), "unexpected {name}");
+        }
+    }
+
+    #[test]
+    fn programmable_gles_selection_preserves_fixed_function_apps() {
+        let mut mem = crate::mem64::Mem64::new();
+        let mut dyld = super::Arm64Dyld::new(&mut mem).unwrap();
+        for (symbol, expected) in [
+            ("_glClear", false),
+            ("_glCreateShader", true),
+            ("_glMatrixMode", false),
+        ] {
+            dyld.trampoline_for(symbol, &mut mem).unwrap();
+            assert_eq!(dyld.uses_programmable_gles(), expected);
+        }
+    }
+
     use super::*;
     use crate::mach_o64::load_arm64_image;
 
@@ -2021,6 +1804,35 @@ mod tests {
     }
 
     #[test]
+    fn thread_and_objc_imports_use_regular_dispatch_slots() {
+        let mut mem = Mem64::new();
+        let mut dyld = Arm64Dyld::new(&mut mem).unwrap();
+        for (i, name) in [
+            "_pthread_self",
+            "_pthread_getspecific",
+            "_pthread_mutex_lock",
+            "_pthread_mutex_trylock",
+            "_pthread_mutex_unlock",
+            "__ZNSt3__15mutex4lockEv",
+            "__ZNSt3__15mutex6unlockEv",
+            "_objc_msgSend",
+            "_objc_unsafeClaimAutoreleasedReturnValue",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let address = dyld.trampoline_for(name, &mut mem).unwrap();
+            let index = i as u32 + 1;
+            assert_eq!(dyld.symbol_for_svc(index), Some(name));
+            assert_eq!(mem.read_u32(address), Some(0xd400_0001 | (index << 5)));
+            assert_eq!(mem.read_u32(address + 4), Some(0xd65f_03c0));
+            assert_eq!(dyld.trampoline_for(name, &mut mem).unwrap(), address);
+        }
+        let stub_end = TRAMPOLINE_BASE + TRAMPOLINE_ARENA_SIZE + FAST_STUB_SIZE;
+        assert!(!mem.is_mapped(stub_end));
+    }
+
+    #[test]
     fn setjmp_and_longjmp_bind_to_native_leaf_stubs() {
         let mut mem = Mem64::new();
         let mut dyld = Arm64Dyld::new(&mut mem).unwrap();
@@ -2062,11 +1874,17 @@ mod tests {
             ("_memmove", "___memmove_chk"),
             ("_memset", "___memset_chk"),
         ] {
-            assert_eq!(
-                dyld.trampoline_for(chk, &mut mem).unwrap(),
-                dyld.trampoline_for(base, &mut mem).unwrap(),
-                "{chk} must bind to the same native stub as {base}"
-            );
+            let offset = leaf_stub_offset(base, true).unwrap();
+            assert_eq!(leaf_stub_offset(chk, true), Some(offset));
+            assert_eq!(leaf_stub_offset(chk, false), None);
+            let checked = dyld.trampoline_for(chk, &mut mem).unwrap();
+            let plain = dyld.trampoline_for(base, &mut mem).unwrap();
+            if std::env::var_os("POMEHLE_ARM64_FAST_STUBS").is_some_and(|v| v == "0") {
+                assert_ne!(checked, plain);
+            } else {
+                assert_eq!(checked, plain);
+                assert_eq!(checked, TRAMPOLINE_BASE + TRAMPOLINE_ARENA_SIZE + offset);
+            }
         }
     }
 }

@@ -454,6 +454,25 @@ mod tests {
         }
     }
     #[test]
+    fn discovery_announcement_matches_wire_bytes() {
+        let mut ad = room();
+        ad.name = "r".into();
+        let bytes = packet(&ad, 7, false);
+        assert_eq!(bytes.len(), 56);
+        assert_eq!(&bytes[..8], b"UFLD\x00\x01\x01\x00");
+        assert_eq!(&bytes[8..16], &7u64.to_be_bytes());
+        assert_eq!(&bytes[16..32], &[1; 16]);
+        assert_eq!(&bytes[32..36], &[0, 1, 0xa4, 0x22]);
+        assert_eq!(&bytes[36..38], &[1, 4]);
+        assert_eq!(&bytes[38..54], &[7; 16]);
+        assert_eq!(bytes[54], 1);
+        assert_eq!(bytes[55], b'r');
+        assert_eq!(packet(&ad, 7, true)[6], 2);
+        assert_eq!(bytes.len() - 1, 55);
+        assert_eq!(MAX_PACKET, 151);
+    }
+
+    #[test]
     fn datagrams_validate_lengths_versions_utf8_and_fields() {
         let ad = room();
         let bytes = packet(&ad, 7, false);

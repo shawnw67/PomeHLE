@@ -7,6 +7,14 @@ use gl_generator::{Api, Fallbacks, GlobalGenerator, Profile, Registry};
 use std::fs::File;
 use std::path::PathBuf;
 
+// Subset shared with the Darwin arm64 guest-call generator.
+pub(crate) const GLES11_DISPATCH_EXTENSIONS: &[&str] = &[
+    "GL_OES_framebuffer_object",
+    "GL_OES_blend_subtract",
+    "GL_OES_blend_equation_separate",
+    "GL_OES_blend_func_separate",
+];
+
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
@@ -46,7 +54,6 @@ fn main() {
         Profile::Core,
         Fallbacks::None,
         [
-            "GL_OES_framebuffer_object",
             "GL_OES_rgb8_rgba8",
             "GL_EXT_texture_filter_anisotropic",
             "GL_IMG_texture_compression_pvrtc",
@@ -58,14 +65,16 @@ fn main() {
             // Part of the OpenGL ES 1.1 common profile.
             "GL_OES_compressed_paletted_texture",
             "GL_OES_matrix_palette",
-            "GL_OES_blend_subtract",
             // Per-vertex point sizes — used by ES 1.1 particle/sprite code.
             "GL_OES_point_size_array",
             // Vertex array objects bound by ES 1.1 apps via the OES suffix
             // are part of the OES_vertex_array_object extension; expose the
             // entry points so native backends can forward them.
             "GL_OES_vertex_array_object",
-        ],
+        ]
+        .into_iter()
+        .chain(GLES11_DISPATCH_EXTENSIONS.iter().copied())
+        .collect::<Vec<_>>(),
     )
     .write_bindings(GlobalGenerator, &mut file)
     .unwrap();
@@ -133,6 +142,7 @@ fn main() {
             // drivers they are still exported alongside the core
             // `glMapBufferRange`. Include them so guest code that drives an
             // ES 3.0 backend via an ES-1.1-shaped API can still map buffers.
+            "GL_EXT_discard_framebuffer",
             "GL_OES_mapbuffer",
             // As with the ES 2.0 registry above, expose the native Apple
             // multisample resolve entry points so the ES 3.0 native backend

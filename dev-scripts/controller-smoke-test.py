@@ -13,8 +13,8 @@ requests foreground activation once before sending input; leave other windows
 untouched until completion (normal focus neutralization remains enabled).
   python3 dev-scripts/controller-smoke-test.py
   python3 dev-scripts/controller-smoke-test.py --native-fixture --delay 0
-  python3 dev-scripts/controller-smoke-test.py --app PomeHLE_apps/p2g.ipa
-  python3 dev-scripts/controller-smoke-test.py --app 'PomeHLE_apps/GTA罪恶都市.ipa'
+  python3 dev-scripts/controller-smoke-test.py --app PomeHLE_apps/p2g.app
+  python3 dev-scripts/controller-smoke-test.py --app 'PomeHLE_apps/GTA罪恶都市.app'
 
 Use --delay to allow loading, and append emulator options after --. Keep the
 window visible: --headless bypasses the real window/controller path. A fixed
@@ -543,6 +543,8 @@ def main():
                         help="wait for this external marker before attaching a controller to a game")
     parser.add_argument("options", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.app and (args.app.suffix.lower() != ".app" or not (args.app / "Info.plist").is_file()):
+        parser.error("--app requires an extracted .app directory with Info.plist")
     if sys.platform != "darwin":
         parser.error("macOS is required")
     if not 0 <= args.delay <= 600 or args.timeout < args.delay + 32:

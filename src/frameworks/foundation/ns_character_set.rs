@@ -16,34 +16,25 @@ fn set_for_category(pattern: &str) -> HashSet<unichar> {
     let re = regex::Regex::new(pattern).unwrap();
     (0..=unichar::MAX)
         .filter(|&unit| {
-            char::from_u32(unit.into())
-                .is_some_and(|ch| re.is_match(ch.encode_utf8(&mut [0; 4])))
+            char::from_u32(unit.into()).is_some_and(|ch| re.is_match(ch.encode_utf8(&mut [0; 4])))
         })
         .collect()
 }
 
 // Apple definitions (Unicode General Categories):
 // alphanumeric: Letters, Marks, Decimal Numbers; letter: Letters, Marks.
-static DECIMAL_DIGITS: LazyLock<HashSet<unichar>> =
-    LazyLock::new(|| set_for_category(r"^\p{Nd}$"));
+static DECIMAL_DIGITS: LazyLock<HashSet<unichar>> = LazyLock::new(|| set_for_category(r"^\p{Nd}$"));
 static ALPHANUMERIC: LazyLock<HashSet<unichar>> =
     LazyLock::new(|| set_for_category(r"^[\p{L}\p{M}\p{Nd}]$"));
-static LETTERS: LazyLock<HashSet<unichar>> =
-    LazyLock::new(|| set_for_category(r"^[\p{L}\p{M}]$"));
-static LOWERCASE: LazyLock<HashSet<unichar>> =
-    LazyLock::new(|| set_for_category(r"^\p{Ll}$"));
-static UPPERCASE: LazyLock<HashSet<unichar>> =
-    LazyLock::new(|| set_for_category(r"^\p{Lu}$"));
-static CAPITALIZED: LazyLock<HashSet<unichar>> =
-    LazyLock::new(|| set_for_category(r"^\p{Lt}$"));
-static PUNCTUATION: LazyLock<HashSet<unichar>> =
-    LazyLock::new(|| set_for_category(r"^\p{P}$"));
-static SYMBOLS: LazyLock<HashSet<unichar>> =
-    LazyLock::new(|| set_for_category(r"^\p{S}$"));
+static LETTERS: LazyLock<HashSet<unichar>> = LazyLock::new(|| set_for_category(r"^[\p{L}\p{M}]$"));
+static LOWERCASE: LazyLock<HashSet<unichar>> = LazyLock::new(|| set_for_category(r"^\p{Ll}$"));
+static UPPERCASE: LazyLock<HashSet<unichar>> = LazyLock::new(|| set_for_category(r"^\p{Lu}$"));
+static CAPITALIZED: LazyLock<HashSet<unichar>> = LazyLock::new(|| set_for_category(r"^\p{Lt}$"));
+static PUNCTUATION: LazyLock<HashSet<unichar>> = LazyLock::new(|| set_for_category(r"^\p{P}$"));
+static SYMBOLS: LazyLock<HashSet<unichar>> = LazyLock::new(|| set_for_category(r"^\p{S}$"));
 static NON_BASE: LazyLock<HashSet<unichar>> =
     LazyLock::new(|| set_for_category(r"^[\p{Mn}\p{Me}]$"));
-static ILLEGAL: LazyLock<HashSet<unichar>> =
-    LazyLock::new(|| set_for_category(r"^\p{Cn}$"));
+static ILLEGAL: LazyLock<HashSet<unichar>> = LazyLock::new(|| set_for_category(r"^\p{Cn}$"));
 
 // Unicode General Category Zs and CHARACTER TABULATION (U+0009).
 const WHITESPACE_CHARACTERS: [char; 18] = [

@@ -26,7 +26,7 @@ Hyper 有 4248 个提交（含合并提交）。这些数量不是代码质量�
 
 运行 `python3 dev-scripts/hyperhle-inventory.py` 可从固定 Git 对象重新生成：
 
-- [全部文件差异表](dev-docs/hyperhle/INVENTORY.md)：759 个不同路径，含配置、平台、资源和子模块。
+- [人工审查记录](dev-docs/hyperhle/reviews.json) 按路径对应固定快照，独立于生成器。
 - [机器可读清单](dev-docs/hyperhle/inventory.json)：共同祖先及双方 blob SHA、来源分类、声明候选、显式依赖。
 - [全局独有声明](dev-docs/hyperhle/unique-declarations.json)：跨文件比较，避免把函数搬家误记为新增。
 - [Hyper 提交来源](dev-docs/hyperhle/hyper-history.txt) 与 [UF 提交来源](dev-docs/hyperhle/uf-history.txt)：共同祖先后的完整非合并提交 SHA、作者、时间、主题。
@@ -176,7 +176,7 @@ Hyper 快照中的 NSUUID、uuid、Mach-O 和 Cargo feature 配置。
 | -- | -- | -- | -- | -- |
 | ARM 子类型 | FAT 遇到第一个 ARM 就可能选中；thin 未验证 subtype，未知值日志可能 panic | arm_subtype_priority 排序/白名单 | 融合：接受 ARM_ALL、v6、v7、v7f、v7s；优先通用 v7；未知/必需 capability 位返回错误 | 已接入 load_from_bytes |
 | 损坏 FAT 备用切片 | 先 OFile::parse 全文件，一个坏切片可能导致全局失败 | parse 后循环跳坏切片，仍受底层 eager parsing 限制 | 重写 select_fat_slice：在调用递归解析器前读并验证架构目录，各候选独立预检 header/segment | 已接入；保留虚拟零尾部，不把缺失文件内容伪装为零 |
-| FAT64/反字节序目录 | 依赖底层 parser，反字节序路径仍按 BE 读取 | 仍依赖同一库 | 使用 20/32-byte 架构表、u64 checked ranges、目录与内容不得重叠；FAT64 仅表示容器，客体仍必须 ARM32 | 已接入；真实 arm64-only 客体不支持 |
+| FAT64/反字节序目录 | 依赖底层 parser，反字节序路径仍按 BE 读取 | 仍依赖同一库 | 使用 20/32-byte 架构表、u64 checked ranges、目录与内容不得重叠；FAT64 表示容器格式，客体架构由切片决定 | 已接入，ARM64 启动路径见 [架构分流](src/lib.rs) |
 | 定义符号和导出符号 | 同一 exported_symbols 收集 local/external，所有镜像可见 | 分成 exported_symbols / external_symbols，全局查外部表 | 融合：保留全部定义用于自身/诊断，另收集 N_EXT；symbol_for_linking 仅允许所属镜像读自己的 local | 已接入全部现有跨镜像链接入口 |
 | 链接依赖范围 | 非延迟、外部重定位、延迟 stub、lazy-symbol dump 各自遍历全表 | 改查 external_symbols | 四条调用路径使用统一可见性规则，继续保留 UF 的现有 host fallback 顺序 | 已接入并增加直接写回验证 |
 

@@ -20,7 +20,12 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     // `_screenDimensions`, window and touch coordinates agree.
     let (orientation, screen_size, interface_orientation) = bundle_orientation(bundle_path);
     options.initial_orientation = orientation;
-    options.device_screen_size = Some(screen_size);
+    // `Window::new` expects `device_screen_size` in portrait (short, long)
+    // orientation and rotates it according to `initial_orientation`.
+    options.device_screen_size = Some((
+        screen_size.0.min(screen_size.1),
+        screen_size.0.max(screen_size.1),
+    ));
     options.touch_map_size = None;
 
     // On Android the guest's UIScreen.scale decides how many pixels Unity
@@ -100,10 +105,14 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     } else if session.uses_metal() {
         None
     } else {
-        // Native hardware OpenGL ES 1.1 (Android) / OpenGL 2.1 Compat (macOS)
-        // for 64-bit OpenGL ES apps (zero software rasterization).
         #[cfg(target_os = "android")]
-        let version = GLVersion::GLES11;
+        let programmable = session.dyld.uses_programmable_gles();
+        #[cfg(target_os = "android")]
+        let version = if programmable {
+            GLVersion::GLES30
+        } else {
+            GLVersion::GLES11
+        };
         #[cfg(not(target_os = "android"))]
         let version = GLVersion::GL21Compat;
         let gl_ctx = window
@@ -114,7 +123,14 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         }
         #[cfg(target_os = "android")]
         {
-            PomeHLE_gl_bindings::gles11::load_with(|s| window.gl_get_proc_address(s));
+            if programmable {
+                PomeHLE_gl_bindings::gles30::load_with(|s| window.gl_get_proc_address(s));
+                session.gles.enable_programmable();
+                crate::gles64::init_android_host_egl();
+                log!("[arm64-gles] programmable hardware path (ES3 context)");
+            } else {
+                PomeHLE_gl_bindings::gles11::load_with(|s| window.gl_get_proc_address(s));
+            }
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -125,7 +141,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         Some(gl_ctx)
     };
 
-    session.run_main()?;
+    session.with_native_session_lock(|s| s.run_main())?;
 
     let mut last_frame = Instant::now();
     let mut fps_log_time = Instant::now();
@@ -138,6 +154,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     let mut last_good_frame: Option<Vec<u8>> = None;
     let mut frame_number: u64 = 0;
     let mut text_input_started = false;
+    let mut last_text_preview: Option<String> = None;
     let mut redraw_after_resume = false;
     loop {
         window.poll_for_events(options);
@@ -145,7 +162,12 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         let mut pending_move: Option<(f64, f64)> = None;
         while let Some(event) = window.pop_event() {
             match event {
-                Event::Quit | Event::AppWillTerminate => return Ok(()),
+                Event::Quit | Event::AppWillTerminate => {
+                    if text_input_started {
+                        window.stop_text_input();
+                    }
+                    return Ok(());
+                }
                 Event::AppWillResignActive => {
                     // SDL suspends event polling until we acknowledge the background
                     // transition. Swapping against the old Android surface loses frames.
@@ -153,6 +175,9 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                     let resumed = window.wait_until_active(options);
                     crate::audio::openal::resume_all_devices();
                     if !resumed {
+                        if text_input_started {
+                            window.stop_text_input();
+                        }
                         return Ok(());
                     }
                     redraw_after_resume = true;
@@ -160,13 +185,17 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 }
                 Event::TouchesDown(points) => {
                     if let Some(loc) = pending_move.take() {
-                        session.dispatch_touch(TouchPhase::Move, loc)?;
+                        session.with_native_session_lock(|s| {
+                            s.dispatch_touch(TouchPhase::Move, loc)
+                        })?;
                     }
                     for (_, (x, y)) in points {
                         if trace {
                             eprintln!("[arm64-window] touch down ({x},{y})");
                         }
-                        session.dispatch_touch(TouchPhase::Down, (x as f64, y as f64))?;
+                        session.with_native_session_lock(|s| {
+                            s.dispatch_touch(TouchPhase::Down, (x as f64, y as f64))
+                        })?;
                     }
                 }
                 Event::TouchesMove(points) => {
@@ -179,13 +208,17 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 }
                 Event::TouchesUp(points) => {
                     if let Some(loc) = pending_move.take() {
-                        session.dispatch_touch(TouchPhase::Move, loc)?;
+                        session.with_native_session_lock(|s| {
+                            s.dispatch_touch(TouchPhase::Move, loc)
+                        })?;
                     }
                     for (_, (x, y)) in points {
                         if trace {
                             eprintln!("[arm64-window] touch up ({x},{y})");
                         }
-                        session.dispatch_touch(TouchPhase::Up, (x as f64, y as f64))?;
+                        session.with_native_session_lock(|s| {
+                            s.dispatch_touch(TouchPhase::Up, (x as f64, y as f64))
+                        })?;
                     }
                 }
                 Event::TextInput(event) => {
@@ -194,7 +227,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                         TextInputEvent::Backspace => TextInputKind::Backspace,
                         TextInputEvent::Return => TextInputKind::Return,
                     };
-                    session.text_input(event)?;
+                    session.with_native_session_lock(|s| s.text_input(event))?;
                 }
                 _ => {}
             }
@@ -203,9 +236,10 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
             if trace {
                 eprintln!("[arm64-window] touch move ({},{})", loc.0, loc.1);
             }
-            session.dispatch_touch(TouchPhase::Move, loc)?;
+            session.with_native_session_lock(|s| s.dispatch_touch(TouchPhase::Move, loc))?;
         }
-        let wants_text_input = session.text_input_active();
+        let current_text_preview = session.with_native_session_lock(|s| s.active_text_input_text());
+        let wants_text_input = current_text_preview.is_some();
         if wants_text_input != text_input_started {
             if wants_text_input {
                 window.start_text_input();
@@ -213,6 +247,10 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 window.stop_text_input();
             }
             text_input_started = wants_text_input;
+        }
+        if current_text_preview != last_text_preview {
+            window.set_text_input_preview(current_text_preview.as_deref());
+            last_text_preview = current_text_preview;
         }
 
         // Keep the guest timer clock tied to the wall clock; never busy-wait or
@@ -224,7 +262,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         }
         session.gles.begin_frame();
         let tick_started = Instant::now();
-        session.tick()?;
+        session.with_native_session_lock(|s| s.tick())?;
         fps_tick_total += tick_started.elapsed();
         if let Ok(dir) = std::env::var("POMEHLE_ARM64_SAVE_TEXTURES") {
             if frame_number.is_multiple_of(60) {
@@ -237,32 +275,35 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         }
         let trace_frame = trace && frame_number.is_multiple_of(60);
         let mut game_snapshot = None;
-        let (debug_forms, debug_timers) = if trace_frame {
-            (
-                Some(session.debug_form_names()),
-                Some(session.timer_debug()),
-            )
-        } else {
-            (None, None)
-        };
+        let (debug_forms, debug_timers) = session.with_native_session_lock(|s| {
+            if trace_frame {
+                (Some(s.debug_form_names()), Some(s.timer_debug()))
+            } else {
+                (None, None)
+            }
+        });
         // Gameplay diagnostics are read-only getters. In addition to the
         // 60-frame window trace, log them every 5 frames when GAME_TRACE=1 so
         // short-lived projectile/damage events remain observable in a real
         // window run.
-        let debug_hud = if trace_frame || (game_trace && frame_number.is_multiple_of(5)) {
-            let snapshot = session.debug_hud_state();
-            if !trace_frame {
-                game_snapshot = snapshot.clone();
+        let debug_hud = session.with_native_session_lock(|s| {
+            if trace_frame || (game_trace && frame_number.is_multiple_of(5)) {
+                let snapshot = s.debug_hud_state();
+                if !trace_frame {
+                    game_snapshot = snapshot.clone();
+                }
+                snapshot
+            } else {
+                None
             }
-            snapshot
-        } else {
-            None
-        };
+        });
         let gl_state = if trace_frame {
             Some(session.gles.debug_state())
         } else {
             None
         };
+        let last_timer_fire =
+            session.with_native_session_lock(|s| s.last_timer_fire().map(str::to_owned));
         let (width, height, pixels) = session.gles.framebuffer();
         // Scanning the whole software framebuffer (e.g. 1980x1320) every frame
         // just to detect an all-clear frame costs milliseconds on Android.
@@ -271,7 +312,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
         let mut colors: Option<usize> = trace_frame.then(|| count_framebuffer_colors(pixels));
         if let (Some(forms), Some(timers)) = (debug_forms, debug_timers) {
             let draw_diag = if std::env::var("POMEHLE_ARM64_GLES_RECENT").as_deref() == Ok("1") {
-                session.gles.draw_diagnostics()
+                session.gles.draw_diagnostics(trace_frame)
             } else {
                 String::new()
             };
@@ -283,7 +324,7 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 session.gles.calls,
                 session.gles.unknown.len(),
                 session.gles.first_draw,
-                session.last_timer_fire(),
+                last_timer_fire,
                 debug_hud
             );
         } else if let Some(hud) = game_snapshot {
@@ -338,8 +379,14 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 screen_scale,
                 session.gles.calls,
                 fps_presents,
-                session.gles.draw_diagnostics()
+                session.gles.draw_diagnostics(trace)
             );
+            if trace {
+                log!(
+                    "arm64 window gl_callers:{}",
+                    crate::arm64_session::arm64_gl_caller_summary()
+                );
+            }
             fps_log_time = Instant::now();
             fps_log_frames = 0;
             fps_presents = 0;
@@ -377,31 +424,84 @@ fn env_screen_size() -> Option<(u32, u32)> {
     (w >= 16 && h >= 16).then_some((w, h))
 }
 
+/// Check whether the bundle opts into 16:9 widescreen (568-point iPhone 5+
+/// geometry) via launch-image files or Info.plist declarations, matching
+/// `Bundle::supports_widescreen` in the 32-bit runtime.
+fn bundle_supports_widescreen(bundle_path: &Path, dictionary: Option<&plist::Dictionary>) -> bool {
+    let base = dictionary
+        .and_then(|d| d.get("UILaunchImageFile"))
+        .and_then(plist::Value::as_string)
+        .unwrap_or("Default");
+    let base = base.strip_suffix(".png").unwrap_or(base);
+    let candidates = [
+        format!("{base}-568h@2x.png"),
+        "Default-568h@2x.png".to_string(),
+        "LaunchImage-568h@2x.png".to_string(),
+        "LaunchImage-700-568h@2x.png".to_string(),
+    ];
+    if candidates
+        .iter()
+        .any(|name| bundle_path.join(name).is_file())
+    {
+        return true;
+    }
+    let Some(dict) = dictionary else {
+        return false;
+    };
+    if dict
+        .get("UILaunchStoryboardName")
+        .and_then(plist::Value::as_string)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    for key in ["UILaunchImages", "UILaunchImages~iphone"] {
+        let Some(entries) = dict.get(key).and_then(plist::Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(size) = entry
+                .as_dictionary()
+                .and_then(|d| d.get("UILaunchImageSize"))
+                .and_then(plist::Value::as_string)
+            else {
+                continue;
+            };
+            if size.contains("568") || size.contains("667") || size.contains("736") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Read the app's declared interface orientation without touching the game.
 pub(crate) fn bundle_orientation(bundle_path: &Path) -> (DeviceOrientation, (u32, u32), i64) {
     let override_size = env_screen_size();
     let mut initial = "UIInterfaceOrientationPortrait".to_string();
     let mut supported = Vec::new();
-    if let Ok(plist) = plist::Value::from_file(bundle_path.join("Info.plist")) {
-        if let Some(dictionary) = plist.as_dictionary() {
-            if let Some(value) = dictionary
-                .get("UIInterfaceOrientation")
-                .and_then(plist::Value::as_string)
-            {
-                initial = value.to_string();
-            }
-            if let Some(values) = dictionary
-                .get("UISupportedInterfaceOrientations")
-                .and_then(plist::Value::as_array)
-            {
-                supported = values
-                    .iter()
-                    .filter_map(plist::Value::as_string)
-                    .map(str::to_string)
-                    .collect();
-            }
+    let plist_value = plist::Value::from_file(bundle_path.join("Info.plist")).ok();
+    let dictionary = plist_value.as_ref().and_then(plist::Value::as_dictionary);
+    if let Some(dictionary) = dictionary {
+        if let Some(value) = dictionary
+            .get("UIInterfaceOrientation")
+            .and_then(plist::Value::as_string)
+        {
+            initial = value.to_string();
+        }
+        if let Some(values) = dictionary
+            .get("UISupportedInterfaceOrientations")
+            .and_then(plist::Value::as_array)
+        {
+            supported = values
+                .iter()
+                .filter_map(plist::Value::as_string)
+                .map(str::to_string)
+                .collect();
         }
     }
+    let widescreen = bundle_supports_widescreen(bundle_path, dictionary);
+    let long_side = if widescreen { 568 } else { 480 };
     let landscape =
         initial.contains("Landscape") || supported.iter().any(|value| value.contains("Landscape"));
     if landscape {
@@ -425,13 +525,13 @@ pub(crate) fn bundle_orientation(bundle_path: &Path) -> (DeviceOrientation, (u32
         // orientation, matching the existing 32-bit bundle logic.
         (
             DeviceOrientation::LandscapeLeft,
-            override_size.unwrap_or((480, 320)),
+            override_size.unwrap_or((long_side, 320)),
             interface_orientation,
         )
     } else {
         (
             DeviceOrientation::Portrait,
-            override_size.unwrap_or((320, 480)),
+            override_size.unwrap_or((320, long_side)),
             1,
         )
     }

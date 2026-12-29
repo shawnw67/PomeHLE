@@ -21,119 +21,6 @@ pub(crate) fn is_metal_layer_selector(selector: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TexDesc {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) depth: u32,
-    pub(crate) mip_levels: u32,
-    pub(crate) array_length: u32,
-    pub(crate) sample_count: u32,
-    pub(crate) pixel_format: u32,
-    pub(crate) texture_type: u32,
-    pub(crate) storage_mode: u32,
-    pub(crate) usage: u32,
-}
-
-impl TexDesc {
-    pub(crate) fn new() -> Self {
-        Self {
-            width: 0,
-            height: 0,
-            depth: 0,
-            mip_levels: 1,
-            array_length: 1,
-            sample_count: 1,
-            pixel_format: 0,
-            texture_type: 2,
-            storage_mode: 0,
-            usage: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DepthDesc {
-    pub(crate) compare: u32,
-    pub(crate) write: bool,
-    pub(crate) front_stencil: u64,
-    pub(crate) back_stencil: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct StencilDesc {
-    pub(crate) stencil_compare: u32,
-    pub(crate) depth_stencil_pass: u32,
-    pub(crate) stencil_failure: u32,
-    pub(crate) read_mask: u32,
-    pub(crate) write_mask: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct BlendState {
-    pub(crate) enabled: bool,
-    pub(crate) write_mask: u32,
-    pub(crate) rgb_op: u32,
-    pub(crate) alpha_op: u32,
-    pub(crate) src_rgb: u32,
-    pub(crate) src_alpha: u32,
-    pub(crate) dst_rgb: u32,
-    pub(crate) dst_alpha: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct AttachmentData {
-    pub(crate) kind: u8, // 0 color, 1 depth, 2 stencil
-    pub(crate) texture: u64,
-    pub(crate) resolve_texture: u64,
-    pub(crate) level: u64,
-    pub(crate) slice: u64,
-    pub(crate) depth_plane: u64,
-    pub(crate) load_action: u64,
-    pub(crate) store_action: u64,
-    pub(crate) clear_color: [f64; 4],
-    pub(crate) clear_depth: f64,
-    pub(crate) clear_stencil: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RenderPassData {
-    pub(crate) color_array: u64,
-    pub(crate) depth_attachment: u64,
-    pub(crate) stencil_attachment: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct PipelineDescData {
-    pub(crate) vertex_fn: u64,
-    pub(crate) fragment_fn: u64,
-    pub(crate) vertex_desc: u64,
-    pub(crate) color_array: u64,
-    pub(crate) depth_format: u32,
-    pub(crate) stencil_format: u32,
-    pub(crate) sample_count: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct VertexAttrDesc {
-    pub(crate) format: u32,
-    pub(crate) offset: u32,
-    pub(crate) buffer_index: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct VertexLayoutDesc {
-    pub(crate) stride: u32,
-    pub(crate) step_function: u32,
-    pub(crate) step_rate: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct VertexDescData {
-    pub(crate) attributes: u64,
-    pub(crate) layouts: u64,
-}
-
-#[derive(Clone, Debug, Default)]
 pub(crate) struct LayerData {
     pub(crate) device: u64,
     pub(crate) pixel_format: u32,
@@ -165,130 +52,139 @@ fn void() -> Option<MetalReply> {
     Some(MetalReply::default())
 }
 
-pub(crate) fn dispatch_tex_desc(d: &mut TexDesc, selector: &str, a0: u64) -> Option<MetalReply> {
-    match selector {
-        "setPixelFormat:" => {
-            d.pixel_format = a0 as u32;
+// Keep the field width, initial value and both ObjC selectors together.
+// The match arms are compiled statically; no reflection or per-call allocation.
+macro_rules! descriptor {
+    ($(#[$attr:meta])* $name:ident, $dispatch:ident {
+        $($field:ident : $ty:ident = $init:expr => $get:pat, $($set:literal)|+;)*
+    } $(extra { $($extra:ident : $extent:ty = $val:expr;)* })?) => {
+        $(#[$attr])*
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(crate) struct $name {
+            $(pub(crate) $field: $ty,)*
+            $($(pub(crate) $extra: $extent,)*)?
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $($field: $init,)* $($($extra: $val,)*)? }
+            }
+        }
+
+        impl $name {
+            fn get(&self, sel: &str) -> Option<u64> {
+                match sel {
+                    $($get => Some(self.$field as u64),)*
+                    _ => None,
+                }
+            }
+        }
+
+        pub(crate) fn $dispatch(d: &mut $name, sel: &str, value: u64) -> Option<MetalReply> {
+            match sel {
+                $($($set)|+ => d.$field = descriptor!(@value $ty, value),)*
+                _ => return scalar(d.get(sel)?),
+            }
             void()
         }
-        "pixelFormat" => scalar(d.pixel_format as u64),
-        "setWidth:" => {
-            d.width = a0 as u32;
-            void()
+    };
+    (@value bool, $v:expr) => { $v != 0 };
+    (@value $ty:ident, $v:expr) => { $v as $ty };
+}
+
+descriptor!(TexDesc, texture_field {
+    width: u32 = 1 => "width", "setWidth:";
+    height: u32 = 1 => "height", "setHeight:";
+    depth: u32 = 1 => "depth", "setDepth:";
+    mip_levels: u32 = 1 => "mipmapLevelCount", "setMipmapLevelCount:";
+    array_length: u32 = 1 => "arrayLength", "setArrayLength:";
+    sample_count: u32 = 1 => "sampleCount", "setSampleCount:";
+    pixel_format: u32 = 70 => "pixelFormat", "setPixelFormat:";
+    texture_type: u32 = 2 => "textureType", "setTextureType:";
+    resource_options: u64 = 0 => "resourceOptions", "setResourceOptions:";
+    usage: u32 = 0 => "usage", "setUsage:";
+});
+
+impl TexDesc {
+    pub(crate) fn mip_count(width: u32, height: u32, depth: u32) -> u32 {
+        u32::BITS - width.max(height).max(depth).max(1).leading_zeros()
+    }
+
+    // MTLResource.h defines these as views into the same options word.
+    fn options_field(sel: &str) -> Option<(u32, u64)> {
+        match sel {
+            "cpuCacheMode" | "setCpuCacheMode:" => Some((0, 15)),
+            "storageMode" | "setStorageMode:" => Some((4, 15)),
+            "hazardTrackingMode" | "setHazardTrackingMode:" => Some((8, 3)),
+            _ => None,
         }
-        "width" => scalar(d.width as u64),
-        "setHeight:" => {
-            d.height = a0 as u32;
-            void()
+    }
+
+    pub(crate) fn property(&self, sel: &str) -> Option<u64> {
+        if let Some((shift, mask)) = Self::options_field(sel) {
+            return (!sel.ends_with(':')).then_some((self.resource_options >> shift) & mask);
         }
-        "height" => scalar(d.height as u64),
-        "setDepth:" => {
-            d.depth = a0 as u32;
-            void()
-        }
-        "depth" => scalar(d.depth as u64),
-        "setMipmapLevelCount:" => {
-            d.mip_levels = a0 as u32;
-            void()
-        }
-        "mipmapLevelCount" => scalar(d.mip_levels as u64),
-        "setArrayLength:" => {
-            d.array_length = a0 as u32;
-            void()
-        }
-        "arrayLength" => scalar(d.array_length as u64),
-        "setSampleCount:" => {
-            d.sample_count = a0 as u32;
-            void()
-        }
-        "sampleCount" => scalar(d.sample_count as u64),
-        "setTextureType:" => {
-            d.texture_type = a0 as u32;
-            void()
-        }
-        "textureType" => scalar(d.texture_type as u64),
-        "setStorageMode:" | "setResourceOptions:" => {
-            d.storage_mode = a0 as u32;
-            void()
-        }
-        "storageMode" | "resourceOptions" => scalar(d.storage_mode as u64),
-        "setUsage:" => {
-            d.usage = a0 as u32;
-            void()
-        }
-        "usage" => scalar(d.usage as u64),
-        "setHazardTrackingMode:" | "setCpuCacheMode:" | "setLabel:" => void(),
-        _ => None,
+        self.get(sel)
     }
 }
 
-pub(crate) fn dispatch_depth_desc(
-    d: &mut DepthDesc,
-    selector: &str,
-    a0: u64,
-) -> Option<MetalReply> {
-    match selector {
-        "setDepthCompareFunction:" => {
-            d.compare = a0 as u32;
-            void()
+pub(crate) fn dispatch_tex_desc(d: &mut TexDesc, sel: &str, v: u64) -> Option<MetalReply> {
+    if let Some((shift, mask)) = TexDesc::options_field(sel) {
+        if !sel.ends_with(':') {
+            return scalar(d.property(sel)?);
         }
-        "depthCompareFunction" => scalar(d.compare as u64),
-        "setDepthWriteEnabled:" => {
-            d.write = a0 != 0;
-            void()
-        }
-        "depthWriteEnabled" => scalar(d.write as u64),
-        "setFrontFaceStencil:" => {
-            d.front_stencil = a0;
-            void()
-        }
-        "frontFaceStencil" => scalar(d.front_stencil),
-        "setBackFaceStencil:" => {
-            d.back_stencil = a0;
-            void()
-        }
-        "backFaceStencil" => scalar(d.back_stencil),
-        "setLabel:" => void(),
-        _ => None,
+        d.resource_options = (d.resource_options & !(mask << shift)) | ((v & mask) << shift);
+        return void();
     }
+    texture_field(d, sel, v)
 }
 
-pub(crate) fn dispatch_stencil_desc(
-    s: &mut StencilDesc,
-    selector: &str,
-    a0: u64,
-) -> Option<MetalReply> {
-    match selector {
-        "setStencilCompareFunction:" => {
-            s.stencil_compare = a0 as u32;
-            void()
-        }
-        "stencilCompareFunction" => scalar(s.stencil_compare as u64),
-        "setDepthStencilPassOperation:" => {
-            s.depth_stencil_pass = a0 as u32;
-            void()
-        }
-        "depthStencilPassOperation" => scalar(s.depth_stencil_pass as u64),
-        "setStencilFailureOperation:" => {
-            s.stencil_failure = a0 as u32;
-            void()
-        }
-        "stencilFailureOperation" => scalar(s.stencil_failure as u64),
-        "setDepthFailureOperation:" | "setLabel:" => void(),
-        "depthFailureOperation" => scalar(0),
-        "setReadMask:" => {
-            s.read_mask = a0 as u32;
-            void()
-        }
-        "readMask" => scalar(s.read_mask as u64),
-        "setWriteMask:" => {
-            s.write_mask = a0 as u32;
-            void()
-        }
-        "writeMask" => scalar(s.write_mask as u64),
-        _ => None,
-    }
-}
+descriptor!(DepthDesc, dispatch_depth_desc {
+    compare: u32 = 7 => "depthCompareFunction", "setDepthCompareFunction:";
+    write: bool = false => "isDepthWriteEnabled" | "depthWriteEnabled", "setDepthWriteEnabled:";
+} extra {
+    faces: [u64; 2] = [0; 2];
+});
+
+descriptor!(#[derive(Eq, Hash)] StencilDesc, dispatch_stencil_desc {
+    stencil_compare: u32 = 7 => "stencilCompareFunction", "setStencilCompareFunction:";
+    depth_stencil_pass: u32 = 0 => "depthStencilPassOperation", "setDepthStencilPassOperation:";
+    depth_failure: u32 = 0 => "depthFailureOperation", "setDepthFailureOperation:";
+    stencil_failure: u32 = 0 => "stencilFailureOperation", "setStencilFailureOperation:";
+    read_mask: u32 = u32::MAX => "readMask", "setReadMask:";
+    write_mask: u32 = u32::MAX => "writeMask", "setWriteMask:";
+});
+
+descriptor!(#[derive(Eq, Hash)] BlendState, dispatch_blend_state {
+    pixel_format: u32 = 0 => "pixelFormat", "setPixelFormat:";
+    enabled: bool = false => "isBlendingEnabled" | "blendingEnabled", "setBlendingEnabled:";
+    write_mask: u32 = 15 => "writeMask", "setWriteMask:";
+    rgb_op: u32 = 0 => "rgbBlendOperation", "setRgbBlendOperation:";
+    alpha_op: u32 = 0 => "alphaBlendOperation", "setAlphaBlendOperation:";
+    src_rgb: u32 = 1 => "sourceRGBBlendFactor", "setSourceRGBBlendFactor:";
+    src_alpha: u32 = 1 => "sourceAlphaBlendFactor", "setSourceAlphaBlendFactor:";
+    dst_rgb: u32 = 0 => "destinationRGBBlendFactor", "setDestinationRGBBlendFactor:";
+    dst_alpha: u32 = 0 => "destinationAlphaBlendFactor", "setDestinationAlphaBlendFactor:";
+});
+
+descriptor!(AttachmentData, attachment_field {
+    texture: u64 = 0 => "texture", "setTexture:";
+    resolve_texture: u64 = 0 => "resolveTexture", "setResolveTexture:";
+    level: u64 = 0 => "level", "setLevel:";
+    slice: u64 = 0 => "slice", "setSlice:";
+    depth_plane: u64 = 0 => "depthPlane", "setDepthPlane:";
+    resolve_level: u64 = 0 => "resolveLevel", "setResolveLevel:";
+    resolve_slice: u64 = 0 => "resolveSlice", "setResolveSlice:";
+    resolve_depth_plane: u64 = 0 => "resolveDepthPlane", "setResolveDepthPlane:";
+    load_action: u64 = 0 => "loadAction", "setLoadAction:";
+    store_action: u64 = 0 => "storeAction", "setStoreAction:";
+    store_options: u64 = 0 => "storeActionOptions", "setStoreActionOptions:";
+    clear_stencil: u32 = 0 => "clearStencil", "setClearStencil:";
+} extra {
+    kind: u8 = 0;
+    clear_color: [f64; 4] = [0.,0.,0.,1.];
+    clear_depth: f64 = 1.;
+});
 
 pub(crate) fn dispatch_attachment(
     att: &mut AttachmentData,
@@ -297,57 +193,12 @@ pub(crate) fn dispatch_attachment(
     vectors: &[[u64; 2]; 8],
 ) -> Option<MetalReply> {
     match selector {
-        "setTexture:" => {
-            att.texture = a0;
-            void()
-        }
-        "texture" => scalar(att.texture),
-        "setResolveTexture:" => {
-            att.resolve_texture = a0;
-            void()
-        }
-        "resolveTexture" => scalar(att.resolve_texture),
-        "setLevel:" => {
-            att.level = a0;
-            void()
-        }
-        "level" => scalar(att.level),
-        "setSlice:" => {
-            att.slice = a0;
-            void()
-        }
-        "slice" => scalar(att.slice),
-        "setDepthPlane:" => {
-            att.depth_plane = a0;
-            void()
-        }
-        "depthPlane" => scalar(att.depth_plane),
-        "setLoadAction:" => {
-            att.load_action = a0;
-            void()
-        }
-        "loadAction" => scalar(att.load_action),
-        "setStoreAction:" => {
-            att.store_action = a0;
-            void()
-        }
-        "storeAction" => scalar(att.store_action),
         "setClearColor:" => {
-            att.clear_color = [
-                f64::from_bits(vectors[0][0]),
-                f64::from_bits(vectors[1][0]),
-                f64::from_bits(vectors[2][0]),
-                f64::from_bits(vectors[3][0]),
-            ];
+            att.clear_color = std::array::from_fn(|i| f64::from_bits(vectors[i][0]));
             void()
         }
         "clearColor" => Some(MetalReply {
-            vectors: [
-                att.clear_color[0].to_bits(),
-                att.clear_color[1].to_bits(),
-                att.clear_color[2].to_bits(),
-                att.clear_color[3].to_bits(),
-            ],
+            vectors: att.clear_color.map(f64::to_bits),
             has_vectors: true,
             ..Default::default()
         }),
@@ -360,210 +211,40 @@ pub(crate) fn dispatch_attachment(
             has_vectors: true,
             ..Default::default()
         }),
-        "setClearStencil:" => {
-            att.clear_stencil = a0 as u32;
-            void()
-        }
-        "clearStencil" => scalar(att.clear_stencil as u64),
-        "setStoreActionOptions:"
-        | "setResolveLevel:"
-        | "setResolveSlice:"
-        | "setResolveDepthPlane:" => void(),
-        _ => None,
+        _ => attachment_field(att, selector, a0),
     }
 }
 
-pub(crate) fn dispatch_render_pass_desc(
-    p: &mut RenderPassData,
-    selector: &str,
-    a0: u64,
-) -> Option<MetalReply> {
-    match selector {
-        "colorAttachments" => scalar(p.color_array),
-        "setColorAttachments:" => {
-            p.color_array = a0;
-            void()
-        }
-        "depthAttachment" => scalar(p.depth_attachment),
-        "setDepthAttachment:" => {
-            p.depth_attachment = a0;
-            void()
-        }
-        "stencilAttachment" => scalar(p.stencil_attachment),
-        "setStencilAttachment:" => {
-            p.stencil_attachment = a0;
-            void()
-        }
-        _ => None,
-    }
-}
+descriptor!(RenderPassData, dispatch_render_pass_desc {
+    color_array: u64 = 0 => "colorAttachments", "setColorAttachments:";
+    depth_attachment: u64 = 0 => "depthAttachment", "setDepthAttachment:";
+    stencil_attachment: u64 = 0 => "stencilAttachment", "setStencilAttachment:";
+});
 
-pub(crate) fn dispatch_pipeline_desc(
-    p: &mut PipelineDescData,
-    selector: &str,
-    a0: u64,
-) -> Option<MetalReply> {
-    match selector {
-        "setVertexFunction:" => {
-            p.vertex_fn = a0;
-            void()
-        }
-        "vertexFunction" => scalar(p.vertex_fn),
-        "setFragmentFunction:" => {
-            p.fragment_fn = a0;
-            void()
-        }
-        "fragmentFunction" => scalar(p.fragment_fn),
-        "setVertexDescriptor:" => {
-            p.vertex_desc = a0;
-            void()
-        }
-        "vertexDescriptor" => scalar(p.vertex_desc),
-        "colorAttachments" => scalar(p.color_array),
-        "setColorAttachments:" => {
-            p.color_array = a0;
-            void()
-        }
-        "setDepthAttachmentPixelFormat:" => {
-            p.depth_format = a0 as u32;
-            void()
-        }
-        "depthAttachmentPixelFormat" => scalar(p.depth_format as u64),
-        "setStencilAttachmentPixelFormat:" => {
-            p.stencil_format = a0 as u32;
-            void()
-        }
-        "stencilAttachmentPixelFormat" => scalar(p.stencil_format as u64),
-        "setSampleCount:" | "setRasterSampleCount:" => {
-            p.sample_count = a0 as u32;
-            void()
-        }
-        "sampleCount" | "rasterSampleCount" => scalar(p.sample_count as u64),
-        "setAlphaToCoverageEnabled:"
-        | "setAlphaToOneEnabled:"
-        | "setTessellationFactorScaleEnabled:"
-        | "setLabel:" => void(),
-        _ => None,
-    }
-}
+descriptor!(PipelineDescData, dispatch_pipeline_desc {
+    vertex_fn: u64 = 0 => "vertexFunction", "setVertexFunction:";
+    fragment_fn: u64 = 0 => "fragmentFunction", "setFragmentFunction:";
+    vertex_desc: u64 = 0 => "vertexDescriptor", "setVertexDescriptor:";
+    color_array: u64 = 0 => "colorAttachments", "setColorAttachments:";
+    depth_format: u32 = 0 => "depthAttachmentPixelFormat", "setDepthAttachmentPixelFormat:";
+    stencil_format: u32 = 0 => "stencilAttachmentPixelFormat", "setStencilAttachmentPixelFormat:";
+    sample_count: u32 = 1 => "sampleCount" | "rasterSampleCount", "setSampleCount:" | "setRasterSampleCount:";
+    alpha_coverage: bool = false => "isAlphaToCoverageEnabled", "setAlphaToCoverageEnabled:";
+    alpha_one: bool = false => "isAlphaToOneEnabled", "setAlphaToOneEnabled:";
+    tessellation_scale: bool = false => "isTessellationFactorScaleEnabled", "setTessellationFactorScaleEnabled:";
+});
 
-pub(crate) fn dispatch_blend_state(
-    b: &mut BlendState,
-    selector: &str,
-    a0: u64,
-) -> Option<MetalReply> {
-    match selector {
-        "setPixelFormat:" | "pixelFormat" => void(),
-        "setWriteMask:" => {
-            b.write_mask = a0 as u32;
-            void()
-        }
-        "writeMask" => scalar(b.write_mask as u64),
-        "setBlendingEnabled:" => {
-            b.enabled = a0 != 0;
-            void()
-        }
-        "isBlendingEnabled" | "blendingEnabled" => scalar(b.enabled as u64),
-        "setRgbBlendOperation:" => {
-            b.rgb_op = a0 as u32;
-            void()
-        }
-        "rgbBlendOperation" => scalar(b.rgb_op as u64),
-        "setAlphaBlendOperation:" => {
-            b.alpha_op = a0 as u32;
-            void()
-        }
-        "alphaBlendOperation" => scalar(b.alpha_op as u64),
-        "setSourceRGBBlendFactor:" => {
-            b.src_rgb = a0 as u32;
-            void()
-        }
-        "sourceRGBBlendFactor" => scalar(b.src_rgb as u64),
-        "setSourceAlphaBlendFactor:" => {
-            b.src_alpha = a0 as u32;
-            void()
-        }
-        "sourceAlphaBlendFactor" => scalar(b.src_alpha as u64),
-        "setDestinationRGBBlendFactor:" => {
-            b.dst_rgb = a0 as u32;
-            void()
-        }
-        "destinationRGBBlendFactor" => scalar(b.dst_rgb as u64),
-        "setDestinationAlphaBlendFactor:" => {
-            b.dst_alpha = a0 as u32;
-            void()
-        }
-        "destinationAlphaBlendFactor" => scalar(b.dst_alpha as u64),
-        _ => None,
-    }
-}
-
-pub(crate) fn dispatch_vertex_desc(
-    v: &mut VertexDescData,
-    selector: &str,
-    a0: u64,
-) -> Option<MetalReply> {
-    match selector {
-        "attributes" => scalar(v.attributes),
-        "layouts" => scalar(v.layouts),
-        "setAttributes:" => {
-            v.attributes = a0;
-            void()
-        }
-        "setLayouts:" => {
-            v.layouts = a0;
-            void()
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn dispatch_vertex_attr_desc(
-    v: &mut VertexAttrDesc,
-    selector: &str,
-    a0: u64,
-) -> Option<MetalReply> {
-    match selector {
-        "setFormat:" => {
-            v.format = a0 as u32;
-            void()
-        }
-        "format" => scalar(v.format as u64),
-        "setOffset:" => {
-            v.offset = a0 as u32;
-            void()
-        }
-        "offset" => scalar(v.offset as u64),
-        "setBufferIndex:" => {
-            v.buffer_index = a0 as u32;
-            void()
-        }
-        "bufferIndex" => scalar(v.buffer_index as u64),
-        _ => None,
-    }
-}
-
-pub(crate) fn dispatch_vertex_layout_desc(
-    v: &mut VertexLayoutDesc,
-    selector: &str,
-    a0: u64,
-) -> Option<MetalReply> {
-    match selector {
-        "setStride:" => {
-            v.stride = a0 as u32;
-            void()
-        }
-        "stride" => scalar(v.stride as u64),
-        "setStepFunction:" => {
-            v.step_function = a0 as u32;
-            void()
-        }
-        "stepFunction" => scalar(v.step_function as u64),
-        "setStepRate:" => {
-            v.step_rate = a0 as u32;
-            void()
-        }
-        "stepRate" => scalar(v.step_rate as u64),
-        _ => None,
-    }
-}
+descriptor!(VertexDescData, dispatch_vertex_desc {
+    attributes: u64 = 0 => "attributes", "setAttributes:";
+    layouts: u64 = 0 => "layouts", "setLayouts:";
+});
+descriptor!(VertexAttrDesc, dispatch_vertex_attr_desc {
+    format: u32 = 0 => "format", "setFormat:";
+    offset: u32 = 0 => "offset", "setOffset:";
+    buffer_index: u32 = 0 => "bufferIndex", "setBufferIndex:";
+});
+descriptor!(VertexLayoutDesc, dispatch_vertex_layout_desc {
+    stride: u32 = 0 => "stride", "setStride:";
+    step_function: u32 = 1 => "stepFunction", "setStepFunction:";
+    step_rate: u32 = 1 => "stepRate", "setStepRate:";
+});

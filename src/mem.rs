@@ -354,6 +354,19 @@ impl Mem {
         self.bytes.cast()
     }
 
+    /// Validate a CPU atomic access without creating a mutable slice over
+    /// memory also used by the JIT. The caller must keep the mapping alive.
+    pub(crate) fn checked_atomic_ptr<T>(&self, addr: VAddr) -> Option<*mut T> {
+        let offset = addr as usize;
+        if addr < self.null_segment_size
+            || std::mem::size_of::<T>() > std::mem::size_of::<Bytes>() - offset
+        {
+            return None;
+        }
+        let ptr = self.bytes.cast::<u8>().wrapping_add(offset).cast::<T>();
+        ptr.is_aligned().then_some(ptr)
+    }
+
     fn bytes(&self) -> &Bytes {
         unsafe { &*self.bytes }
     }
