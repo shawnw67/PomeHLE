@@ -84,6 +84,19 @@ class TestTrace(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runtime_trace(self.log)
 
+    def test_es3_requires_all_device_cases_even_when_counts_match(self):
+        ref = Path(__file__).with_name("ios-27.3-a20-pro.txt")
+        values = runtime_trace(ref, ios=True, require_current=True)
+        text = ref.read_text()
+        for group, count in (("context", 9), ("draw", 32), ("transfer", 42), ("layers", 32)):
+            prefix = f"TRACE_IOS family=gles case=es3_{group}_"
+            rows = [row for row in text.splitlines() if row.startswith(prefix)]
+            self.assertEqual(len(rows), count, group)
+            for replacement in ("", rows[1], rows[0].replace(prefix, prefix + "renamed_")):
+                with self.subTest(group=group, row=replacement), self.assertRaises(ValueError):
+                    self.log.write_text(text.replace(rows[0] + "\n", replacement + "\n"))
+                    compare_runtime(self.log, values)
+
     def test_instruction_rows_require_complete_unique_matching_cases(self):
         ref = Path(__file__).with_name("ios-27.3-a20-pro.txt")
         values = runtime_trace(ref, ios=True, require_current=True)

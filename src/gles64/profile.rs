@@ -22,7 +22,11 @@ impl Gles64 {
         stack: &[u64],
         mem: &mut Mem64,
     ) -> Result<u64, String> {
-        if name.starts_with("glGet") {
+        #[cfg(target_os = "android")]
+        let programmable = self.programmable.is_some();
+        #[cfg(not(target_os = "android"))]
+        let programmable = false;
+        if programmable && name.starts_with("glGet") {
             if let Some(context) = objc.current_eagl_state() {
                 if let Some(result) = self.profile_query(context, name, args, mem)? {
                     self.calls += 1;

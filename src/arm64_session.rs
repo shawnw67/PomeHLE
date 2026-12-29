@@ -2353,6 +2353,8 @@ pub(crate) mod darwin_format;
 #[cfg(all(test, target_arch = "aarch64", unix))]
 mod fidelity_format;
 #[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
+mod fidelity_eagl;
+#[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
 mod fidelity_instructions;
 #[cfg(all(test, target_arch = "aarch64", unix))]
 mod fidelity_math;
@@ -15021,7 +15023,9 @@ impl Arm64Session {
                 for (i, word) in stack[..words].iter_mut().enumerate() {
                     *word = read_u64(&self.mem, self.cpu.sp().wrapping_add(i as u64 * 8)).unwrap_or(0);
                 }
-                let result = self.gles.handle_in_context(&mut self.objc, &name[1..], &args, &floats, &stack, &mut self.mem)?;
+                let result = self.gles.handle_in_context(
+                    &mut self.objc, &name[1..], &args, &floats, &stack, &mut self.mem,
+                )?;
                 self.cpu.set_reg(0, result);
             }
             "_getpid" => {
@@ -16399,7 +16403,7 @@ impl Arm64Session {
                     }
                 }
                 if result == 0 {
-                    self.objc.clear_eagl_binding(&self.mem, target);
+                    self.objc.clear_eagl_binding(target);
                     let recycled = self.guest_threads.remove(&target).and_then(|thread| {
                         if thread.stack_recycled {
                             None
@@ -16445,7 +16449,7 @@ impl Arm64Session {
                     thread.status = ThreadStatus::Finished;
                     thread.return_value = value;
                 }
-                self.objc.clear_eagl_binding(&self.mem, current);
+                self.objc.clear_eagl_binding(current);
                 if current != self.main_thread_id {
                     let lock =
                         NATIVE_SESSION_LOCK.get_or_init(crate::arm64_native::RawSessionLock::new);

@@ -89,6 +89,7 @@ run_suite 'timeout 100 ./pome-tests --test-threads=1 abi:: cpu:: libc::math:: dy
 # Each probe owns a native guest, so run in separate processes.
 for probe in fidelity_math::fidelity_short_text fidelity_math::fidelity_math \
              fidelity_math::fidelity_arm64_ios fidelity_format::fidelity_arm64_format \
+             fidelity_eagl::native_eagl_imports \
              fidelity_instructions::fidelity_arm64_instructions; do
     run_suite "timeout 60 ./pome-tests --ignored --nocapture --test-threads=1 --exact arm64_session::$probe" "$probe" | tee -a "$trace_file"
 done

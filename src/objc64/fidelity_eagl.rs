@@ -137,3 +137,31 @@ fn context_messages_match_iphone() {
     .unwrap();
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn context_survives_guest_storage_and_rebinding() -> Result<(), String> {
+    let mut mem = Mem64::new();
+    let mut rt = Objc64Runtime::new(&mut mem)?;
+    rt.register_hle_class("NSObject", None)?;
+    let class = rt.register_hle_class("EAGLContext", Some("NSObject"))?;
+    rt.register_hle_class("EAGLSharegroup", Some("NSObject"))?;
+    let mut send = |object, name: &str, args: &[u64]| {
+        let sel = rt.intern_selector(&mut mem, name)?;
+        rt.msg_send(&mut mem, object, sel, args)
+    };
+    let a = send(class, "alloc", &[])?;
+    assert_eq!(send(a, "initWithAPI:", &[3, 0xdeadbeef])?, a);
+    let group = send(a, "sharegroup", &[])?;
+    assert!(![0, a, 0xdeadbeef].contains(&group));
+    let b = send(class, "alloc", &[])?;
+    assert_eq!(send(b, "initWithAPI:sharegroup:", &[3, group])?, b);
+    send(a, "release", &[])?;
+    for ctx in [b, b, 0, a] {
+        assert_eq!(send(class, "setCurrentContext:", &[ctx])?, 1);
+        assert_eq!(send(class, "currentContext", &[])?, ctx);
+    }
+    assert_eq!(send(class, "setCurrentContext:", &[group])?, 0);
+    assert_eq!(send(class, "currentContext", &[])?, a);
+    assert_eq!(send(b, "sharegroup", &[])?, group);
+    Ok(())
+}

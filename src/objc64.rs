@@ -735,7 +735,7 @@ pub struct Objc64Runtime {
     application_delegate: Option<u64>,
     /// Missing selectors, keyed by `+selector` / `-selector`, for evidence.
     unrecognized: BTreeMap<String, usize>,
-    eagl_current: HashMap<u64, u64>,
+    eagl_current: HashMap<u64, eagl::Binding>,
     eagl_contexts: HashMap<u64, eagl::Context>,
     eagl_drawable_size: (u32, u32),
     /// `UIInterfaceOrientation` reported to the guest. Defaults to portrait,
@@ -1388,21 +1388,7 @@ impl Objc64Runtime {
             *count -= 1;
             return;
         }
-        // Current bindings own contexts, and contexts own their sharegroup.
-        // Neither uses the NSString backing pointer at object + 16.
-        if matches!(
-            self.objects.get(&object).map(String::as_str),
-            Some("EAGLContext" | "EAGLSharegroup")
-        ) {
-            self.refcounts.remove(&object);
-            self.objects.remove(&object);
-            if let Some(context) = self.eagl_contexts.remove(&object) {
-                self.release_object(mem, context.sharegroup);
-            }
-            self.free_block(object);
-            return;
-        }
-        // Other than EAGL, only recycle plain string objects. Views, layers, windows
+        // Only recycle plain string objects. Views, layers, windows
         // and collection objects may still be referenced by the HLE's own
         // side tables (layer aliases, view/window lists, dictionaries), and
         // freeing them on a guest `release` broke Unity's startup.
@@ -4571,7 +4557,7 @@ impl Objc64Runtime {
                 .get(&receiver)
                 .map_or(0, |c| c.sharegroup)),
             NativeMethod::EaglSetCurrent => {
-                Ok(self.set_current_eagl_context(mem, args.first().copied().unwrap_or(0)))
+                Ok(self.set_current_eagl_context(args.first().copied().unwrap_or(0)))
             }
             NativeMethod::EaglCurrent => Ok(self.current_eagl_context()),
             NativeMethod::EaglRenderbufferStorage => {

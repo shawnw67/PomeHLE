@@ -15,6 +15,8 @@
 
 #[cfg(all(test, target_os = "android"))]
 mod gpu_tests;
+#[cfg(all(test, target_arch = "aarch64", target_os = "android"))]
+pub(crate) use gpu_tests::with_es3_test_context;
 mod profile;
 #[cfg(any(target_os = "android", test))]
 mod programmable;

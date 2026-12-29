@@ -615,6 +615,14 @@ fn gles_client_vertex_bounds() {
     });
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn with_es3_test_context(run: impl FnOnce()) {
+    with_egl(3, || unsafe {
+        gl::load_with(|name| eglGetProcAddress(CString::new(name).unwrap().as_ptr().cast()));
+        run();
+    });
+}
+
 fn with_egl(version: i32, run: impl FnOnce()) {
     use std::ptr::null_mut as null;
     unsafe {

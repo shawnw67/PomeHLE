@@ -3,6 +3,32 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::*;
+use std::sync::{Arc, Weak};
+
+// A native pthread may return without calling pthread_exit or being joined.
+// Invalidate its binding at TLS teardown without re-entering the guest session.
+thread_local! {
+    static THREAD_LIFETIME: Arc<()> = Arc::new(());
+}
+
+#[derive(Debug)]
+pub(super) struct Binding {
+    thread: Weak<()>,
+    context: u64,
+}
+
+impl Binding {
+    fn current(context: u64) -> Self {
+        Self {
+            thread: THREAD_LIFETIME.with(Arc::downgrade),
+            context,
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.thread.strong_count() != 0
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
@@ -38,26 +64,34 @@ impl Objc64Runtime {
                 .class_address("EAGLSharegroup")
                 .ok_or("Missing EAGLSharegroup class")?;
             self.alloc_for_class(mem, class)?
-        } else {
-            self.retain_object(group);
+        } else if self
+            .objects
+            .get(&group)
+            .is_some_and(|class| class == "EAGLSharegroup")
+        {
             group
+        } else {
+            return Ok(0);
         };
-        if let Some(old) = self.eagl_contexts.insert(
+        // As with layers, guest containers may store addresses without a
+        // matching ARC retain. Keep both objects in the session arena.
+        self.eagl_contexts.insert(
             receiver,
             Context {
                 api,
                 sharegroup,
                 invalid_enum: false,
             },
-        ) {
-            self.release_object(mem, old.sharegroup);
-        }
+        );
         Ok(receiver)
     }
 
     pub(crate) fn current_eagl_context(&self) -> u64 {
         let tid = crate::arm64_native::get_current_guest_tid();
-        self.eagl_current.get(&tid).copied().unwrap_or(0)
+        self.eagl_current
+            .get(&tid)
+            .filter(|b| b.live())
+            .map_or(0, |b| b.context)
     }
 
     pub(crate) fn current_eagl_state(&mut self) -> Option<&mut Context> {
@@ -65,28 +99,32 @@ impl Objc64Runtime {
         self.eagl_contexts.get_mut(&id)
     }
 
-    pub(super) fn set_current_eagl_context(&mut self, mem: &Mem64, context: u64) -> u64 {
+    pub(super) fn set_current_eagl_context(&mut self, context: u64) -> u64 {
         let tid = crate::arm64_native::get_current_guest_tid();
         if context == 0 {
-            self.clear_eagl_binding(mem, tid);
-        } else {
-            if !self.eagl_contexts.contains_key(&context) {
-                return 0;
-            }
-            if self.eagl_current.get(&tid) == Some(&context) {
-                return 1;
-            }
-            self.retain_object(context);
-            if let Some(old) = self.eagl_current.insert(tid, context) {
-                self.release_object(mem, old);
-            }
+            self.clear_eagl_binding(tid);
+        } else if !self.eagl_contexts.contains_key(&context) {
+            return 0;
+        } else if self.current_eagl_context() != context {
+            self.eagl_current.retain(|_, binding| binding.live());
+            self.eagl_current.insert(tid, Binding::current(context));
         }
         1
     }
 
-    pub(crate) fn clear_eagl_binding(&mut self, mem: &Mem64, tid: u64) {
-        if let Some(old) = self.eagl_current.remove(&tid) {
-            self.release_object(mem, old);
-        }
+    pub(crate) fn clear_eagl_binding(&mut self, tid: u64) {
+        self.eagl_current.remove(&tid);
     }
+}
+
+#[test]
+fn binding_expires_on_native_thread_return() {
+    let binding = std::thread::spawn(|| {
+        let binding = Binding::current(17);
+        assert!(binding.live());
+        binding
+    })
+    .join()
+    .unwrap();
+    assert!(!binding.live());
 }
