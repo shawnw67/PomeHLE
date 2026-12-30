@@ -63,6 +63,12 @@ fn main() {
         build.define("CMAKE_SYSTEM_NAME", "Android");
         build.define("CMAKE_SYSTEM_VERSION", "21");
         build.define("ANDROID", "ON");
+        if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
+            let hook = package_root.join("android_spin_lock.cmake");
+            build.define("CMAKE_PROJECT_dynarmic_INCLUDE", &hook);
+            rerun_if_changed(&hook);
+            rerun_if_changed(&package_root.join("android_spin_lock.cpp"));
+        }
     }
     // dynarmic can't be dynamically linked
     let dynarmic_out = build.build();
