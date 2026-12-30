@@ -85,6 +85,7 @@ const NSSecondCalendarUnit: NSCalendarUnit = 1 << 7;
 const NSWeekdayCalendarUnit: NSCalendarUnit = 1 << 9;
 
 const NSUndefinedDateComponent: NSInteger = 0x7fffffff;
+const NSWrapCalendarComponents: NSUInteger = 1 << 0;
 
 const SECS_PER_DAY: i64 = 24 * 60 * 60;
 
@@ -148,6 +149,61 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// Days from 1970-01-01 to the reference date (2001-01-01).
 const REFERENCE_DATE_DAYS: i64 = 11323;
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    days_from_civil(year + month / 12, month % 12 + 1, 1) - days_from_civil(year, month, 1)
+}
+
+fn add_components(
+    time: NSTimeInterval,
+    c: NSDateComponentsHostObject,
+    options: NSUInteger,
+) -> NSTimeInterval {
+    let delta = |value: NSInteger| {
+        if value == NSUndefinedDateComponent {
+            0
+        } else {
+            i64::from(value)
+        }
+    };
+    let wrap = options & NSWrapCalendarComponents != 0;
+    // For wrapping, limit the change to the current larger unit.
+    let offset = |value: i64, change: NSInteger, range: i64| {
+        if wrap {
+            (value + delta(change)).rem_euclid(range) - value
+        } else {
+            delta(change)
+        }
+    };
+
+    let seconds = time.floor() as i64;
+    let days = seconds.div_euclid(SECS_PER_DAY) + REFERENCE_DATE_DAYS;
+    let (mut year, month, mut day) = civil_from_days(days);
+    // Apply larger components first, clamping the day after each change.
+    let era = i64::from(year > 0);
+    if (era + offset(era, c.era, 2)).clamp(0, 1) != era {
+        year = 1 - year;
+    }
+    year += delta(c.year);
+    day = day.min(days_in_month(year, month));
+    let month_index = month - 1 + offset(month - 1, c.month, 12);
+    year += month_index.div_euclid(12);
+    let month = month_index.rem_euclid(12) + 1;
+    let length = days_in_month(year, month);
+    day = day.min(length);
+    day += offset(day - 1, c.day, length);
+    let mut target = days_from_civil(year, month, day);
+    // Sunday starts the week. 1970-01-01 was a Thursday.
+    target += offset((target + 4).rem_euclid(7), c.weekday, 7);
+
+    // Add the whole-second difference to preserve the fractional second.
+    let clock = seconds.rem_euclid(SECS_PER_DAY);
+    let change = (target - days) * SECS_PER_DAY
+        + offset(clock / 3600, c.hour, 24) * 3600
+        + offset(clock / 60 % 60, c.minute, 60) * 60
+        + offset(clock % 60, c.second, 60);
+    time + change as NSTimeInterval
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -249,6 +305,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg_class![env; NSDate dateWithTimeIntervalSinceReferenceDate:(secs as NSTimeInterval)]
 }
 
+- (id)dateByAddingComponents:(id)components
+                      toDate:(id)date
+                     options:(NSUInteger)options {
+    if components == nil || date == nil {
+        return nil;
+    }
+    let c = *env.objc.borrow::<NSDateComponentsHostObject>(components);
+    let time: NSTimeInterval = msg![env; date timeIntervalSinceReferenceDate];
+    let result = add_components(time, c, options);
+    msg_class![env; NSDate dateWithTimeIntervalSinceReferenceDate:result]
+}
+
 // NSCopying implementation
 - (id)copyWithZone:(NSZonePtr)_zone {
     retain(env, this)
@@ -322,5 +390,42 @@ mod tests {
         let days = days_from_civil(2024, 2, 29);
         assert_eq!(civil_from_days(days), (2024, 2, 29));
         assert_eq!(civil_from_days(days + 1), (2024, 3, 1));
+    }
+
+    #[test]
+    fn add_months_and_years_before_reference_date() {
+        let midnight =
+            |y, m, d| ((days_from_civil(y, m, d) - REFERENCE_DATE_DAYS) * SECS_PER_DAY) as f64;
+        let months = NSDateComponentsHostObject {
+            month: -11,
+            ..Default::default()
+        };
+        let leap_day = add_components(midnight(2001, 1, 31), months, 0);
+        assert_eq!(leap_day, midnight(2000, 2, 29));
+        let year = NSDateComponentsHostObject {
+            year: 1,
+            ..Default::default()
+        };
+        assert_eq!(add_components(leap_day, year, 0), midnight(2001, 2, 28));
+    }
+
+    #[test]
+    fn add_components_with_and_without_carry() {
+        // One quarter second before 2001-01-01.
+        let time = -0.25;
+        assert_eq!(add_components(time, Default::default(), 0), time);
+        let delta = NSDateComponentsHostObject {
+            day: 1,
+            hour: 1,
+            minute: 1,
+            second: 1,
+            ..Default::default()
+        };
+        assert_eq!(add_components(time, delta, 0), time + 86400.0 + 3661.0);
+        // Each field wraps independently to December 1 at 00:00:00.75.
+        assert_eq!(
+            add_components(time, delta, NSWrapCalendarComponents),
+            -31.0 * 86400.0 + 0.75
+        );
     }
 }

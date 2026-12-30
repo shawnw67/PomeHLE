@@ -10727,6 +10727,27 @@ int test_NSKeyedArchiver_NSDictionary_of_NSArray_of_NSStrings() {
   return 0;
 }
 
+int test_NSCalendar_dateByAddingComponents(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSCalendar *calendar = [NSCalendar currentCalendar];
+  NSDateComponents *delta = [NSDateComponents new];
+  [delta setMonth:1];
+  [delta setMinute:-1];
+  // 2001-01-31 at midnight GMT, plus a quarter second.
+  NSTimeInterval start = 30 * 86400 + 0.25;
+  NSDate *date = [NSDate dateWithTimeIntervalSinceReferenceDate:start];
+  NSDate *result = [calendar dateByAddingComponents:delta
+                                             toDate:date
+                                            options:0];
+  // Clamp to February 28, then subtract one minute.
+  BOOL ok =
+      [result timeIntervalSinceReferenceDate] == start + 28 * 86400 - 60 &&
+      [date timeIntervalSinceReferenceDate] == start;
+  [delta release];
+  [pool drain];
+  return ok ? 0 : -1;
+}
+
 int test_NSNumber_stringValue() {
   NSAutoreleasePool *pool = [NSAutoreleasePool new];
 
@@ -13102,6 +13123,7 @@ struct {
     FUNC_DEF(test_NSJSONSerialization_writing),
     FUNC_DEF(test_NSKeyedArchiver_NSDictionary_of_NSArray_of_NSStrings),
     FUNC_DEF(test_AutoreleasePool),
+    FUNC_DEF(test_NSCalendar_dateByAddingComponents),
     FUNC_DEF(test_NSNumber_stringValue),
     FUNC_DEF(test_NSMethodSignature),
     FUNC_DEF(test_NSInvocation),

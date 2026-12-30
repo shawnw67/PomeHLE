@@ -161,6 +161,23 @@ NSString *NSStringFromClass(Class);
 
 typedef double NSTimeInterval;
 
+@interface NSDate : NSObject
++ (instancetype)dateWithTimeIntervalSinceReferenceDate:(NSTimeInterval)seconds;
+- (NSTimeInterval)timeIntervalSinceReferenceDate;
+@end
+
+@interface NSDateComponents : NSObject
+- (void)setMonth:(NSInteger)month;
+- (void)setMinute:(NSInteger)minute;
+@end
+
+@interface NSCalendar : NSObject
++ (instancetype)currentCalendar;
+- (NSDate *)dateByAddingComponents:(NSDateComponents *)components
+                            toDate:(NSDate *)date
+                           options:(NSUInteger)options;
+@end
+
 @interface NSProcessInfo : NSObject
 + (instancetype)processInfo;
 - (NSTimeInterval)systemUptime;
