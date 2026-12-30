@@ -1653,6 +1653,7 @@ pub enum TouchPhase {
     Move = 1,
     Stationary = 2,
     Up = 3,
+    Cancel = 4,
 }
 
 pub enum TextInputKind {
@@ -2123,13 +2124,18 @@ pub struct Arm64Session {
     cf_timers: Vec<CfRunLoopTimer64>,
     next_cf_timer: u64,
     timer_epoch: std::time::Instant,
+    /// Accumulated elapsed seconds before the last `timer_rate` change.
+    timer_base_elapsed: f64,
+    /// Game speed multiplier for guest timers (`0` paused, `1` normal, `2` 2x).
+    timer_rate: u32,
     /// Tests can replace the monotonic clock with a controllable one.
     timer_clock_override: Option<f64>,
     last_timer_fire: Option<String>,
-    /// A real UITouch keeps its identity across down/move/up; buttons track
-    /// exit/release by that identity rather than by pointer equality of a new
-    /// touch object each frame.
-    active_touch: Option<(u64, u64)>,
+    /// Active multi-touch identities keyed by host finger ID -> `(UITouch*, view)`.
+    /// Each finger keeps a stable `UITouch` identity across began/moved/ended/
+    /// cancelled so simultaneous inputs (e.g. virtual analog stick + attack
+    /// button) never overwrite each other or orphan an active touch.
+    active_touches: HashMap<crate::window::FingerId, (u64, u64)>,
     /// Diagnostic guard against pathological guest/ObjC recursion (for
     /// example a broken responder or super chain). The recent selector ring
     /// is included in the error so the first bad call is identifiable.
@@ -2202,6 +2208,10 @@ pub struct Arm64Session {
     /// Next independent mapping address for an embedded framework.
     next_image_base: u64,
     main_bundle_path: Option<String>,
+    /// `CFBundleExecutable` of the booted `.app` bundle (e.g. `MHP2G`), used to
+    /// remap guest paths built as `<parent>/<Executable>.app/...` when the
+    /// bundle directory was renamed on Android during IPA import.
+    main_bundle_executable: Option<String>,
     /// Per-app sandbox home directory (`PomeHLE_sandbox/<bundle_id>`).
     sandbox_root: std::path::PathBuf,
     /// Successfully loaded frameworks keyed by canonical framework directory.
@@ -2963,9 +2973,11 @@ impl Arm64Session {
                 cf_timers: Vec::new(),
                 next_cf_timer: 0x0cf0_0000_0001,
                 timer_epoch: std::time::Instant::now(),
+                timer_base_elapsed: 0.0,
+                timer_rate: 1,
                 timer_clock_override: None,
                 last_timer_fire: None,
-                active_touch: None,
+                active_touches: HashMap::new(),
                 guest_depth: 0,
                 recent_selectors: VecDeque::new(),
                 regex_host_len: 0,
@@ -3016,6 +3028,7 @@ impl Arm64Session {
                 }],
                 next_image_base: 0x4_1000_0000,
                 main_bundle_path: None,
+                main_bundle_executable: None,
                 sandbox_root: crate::paths::user_data_base_path().join(crate::paths::SANDBOX_DIR),
                 loaded_frameworks: HashMap::new(),
                 failed_frameworks: HashMap::new(),
@@ -3131,6 +3144,7 @@ impl Arm64Session {
         session.objc.documents_root = Some(sandbox_root.clone());
         session.sandbox_root = sandbox_root;
         session.main_bundle_path = Some(bundle_text);
+        session.main_bundle_executable = Some(executable.to_string());
         let executable_text = bundle_path.join(executable).to_string_lossy().into_owned();
         if let Some(record) = session.image_records.first_mut() {
             record.path = executable_text.clone();
@@ -4990,9 +5004,87 @@ impl Arm64Session {
     }
 
     /// Current monotonic timer time, or the test override.
+    /// Remap a guest file path that hardcoded `<CFBundleExecutable>.app/...`
+    /// (e.g. `MHP2G.app/hxWelldoneShader/...`) relative to the bundle's parent
+    /// directory or sandbox home when the `.app` directory on Android was
+    /// renamed during IPA import (e.g. `怪物猎人2G汉化版_1.00.10_已改配信.app`).
+    fn remap_bundle_alias_path(
+        raw_path: &str,
+        actual_bundle: &str,
+        executable_name: &str,
+        sandbox_root: &Path,
+    ) -> Option<String> {
+        if raw_path.is_empty() || actual_bundle.is_empty() || executable_name.is_empty() {
+            return None;
+        }
+        let actual = actual_bundle.trim_end_matches('/');
+        let expected_dir = format!("{executable_name}.app");
+        let actual_name = Path::new(actual).file_name().and_then(|n| n.to_str());
+        if actual_name == Some(expected_dir.as_str()) {
+            return None;
+        }
+        let mut prefixes = Vec::with_capacity(2);
+        if let Some(parent) = Path::new(actual).parent() {
+            let parent_str = parent.to_string_lossy();
+            let parent_trimmed = parent_str.trim_end_matches('/');
+            if !parent_trimmed.is_empty() {
+                prefixes.push(format!("{parent_trimmed}/{expected_dir}"));
+            }
+        }
+        let sandbox_str = sandbox_root.to_string_lossy();
+        let sandbox_trimmed = sandbox_str.trim_end_matches('/');
+        if !sandbox_trimmed.is_empty() {
+            prefixes.push(format!("{sandbox_trimmed}/{expected_dir}"));
+        }
+        for prefix in prefixes {
+            if raw_path == prefix {
+                return Some(actual.to_string());
+            }
+            if let Some(rest) = raw_path.strip_prefix(&prefix) {
+                if rest.starts_with('/') {
+                    return Some(format!("{actual}{rest}"));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn resolve_bundle_alias_path(&self, raw_path: &str) -> String {
+        if let (Some(actual_bundle), Some(executable)) = (
+            self.main_bundle_path.as_deref(),
+            self.main_bundle_executable.as_deref(),
+        ) {
+            if let Some(remapped) = Self::remap_bundle_alias_path(
+                raw_path,
+                actual_bundle,
+                executable,
+                &self.sandbox_root,
+            ) {
+                if Path::new(&remapped).exists() || !Path::new(raw_path).exists() {
+                    return remapped;
+                }
+            }
+        }
+        raw_path.to_string()
+    }
+
     pub fn timer_now(&self) -> f64 {
-        self.timer_clock_override
-            .unwrap_or_else(|| self.timer_epoch.elapsed().as_secs_f64())
+        self.timer_clock_override.unwrap_or_else(|| {
+            self.timer_base_elapsed
+                + self.timer_epoch.elapsed().as_secs_f64() * f64::from(self.timer_rate)
+        })
+    }
+
+    /// Update the guest timer clock rate (`0` paused, `1` normal, `2` 2x speed)
+    /// while preserving monotonic continuity.
+    pub fn set_timer_rate(&mut self, rate: u32) {
+        if rate == self.timer_rate {
+            return;
+        }
+        self.timer_base_elapsed +=
+            self.timer_epoch.elapsed().as_secs_f64() * f64::from(self.timer_rate);
+        self.timer_epoch = std::time::Instant::now();
+        self.timer_rate = rate;
     }
 
     /// Use a controllable clock in tests. `None` restores the monotonic clock.
@@ -6917,7 +7009,7 @@ impl Arm64Session {
         self.arm64_audio_pump()?;
         self.pump_audio_queues()?;
         self.pump_av_players()?;
-        let links = self.objc.active_display_links();
+        let links = self.objc.due_display_links();
         let link_started = prof.then(std::time::Instant::now);
         for (link, target, selector) in links {
             self.send(target, selector, &[link])?;
@@ -10392,48 +10484,212 @@ impl Arm64Session {
         phase: TouchPhase,
         location: (f64, f64),
     ) -> Result<(), String> {
-        let touch = match (phase, self.active_touch) {
-            (TouchPhase::Down, _) | (_, None) => {
-                let touch = self
-                    .objc
-                    .alloc_touch(&mut self.mem, view, location, phase as u64)?;
-                self.active_touch = Some((touch, view));
-                touch
+        self.dispatch_touches_to(
+            view,
+            phase,
+            &[(crate::window::FingerId::Mouse, location)],
+            true,
+        )
+    }
+
+    pub fn dispatch_touches(
+        &mut self,
+        phase: TouchPhase,
+        touches: &[(crate::window::FingerId, (f64, f64))],
+    ) -> Result<(), String> {
+        if touches.is_empty() {
+            return Ok(());
+        }
+        let view = self.primary_view()?;
+        self.dispatch_touches_to(view, phase, touches, false)
+    }
+
+    /// Cancel every currently active touch (e.g. when entering the pause menu
+    /// or moving to the background) so held virtual sticks never get stuck.
+    pub fn cancel_all_touches(&mut self) -> Result<(), String> {
+        if self.active_touches.is_empty() {
+            return Ok(());
+        }
+        let drained: Vec<(crate::window::FingerId, (u64, u64))> =
+            self.active_touches.drain().collect();
+        let mut by_view: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut all_touches = Vec::with_capacity(drained.len());
+        for (_, (touch, view)) in drained {
+            self.objc.set_touch_phase(touch, TouchPhase::Cancel as u64);
+            all_touches.push(touch);
+            if let Some((_, list)) = by_view.iter_mut().find(|(v, _)| *v == view) {
+                list.push(touch);
+            } else {
+                by_view.push((view, vec![touch]));
             }
-            (_, Some((touch, active_view))) if active_view == view => {
-                self.objc.update_touch(touch, location, phase as u64);
-                touch
+        }
+        let selector = self
+            .objc
+            .intern_selector(&mut self.mem, "touchesCancelled:withEvent:")?;
+        for (view, view_touches) in by_view {
+            let set = self.objc.alloc_set(&mut self.mem, view_touches)?;
+            let event = self.objc.alloc_event(&mut self.mem, all_touches.clone())?;
+            self.send(view, selector, &[set, event])?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_touches_to(
+        &mut self,
+        view: u64,
+        phase: TouchPhase,
+        touches: &[(crate::window::FingerId, (f64, f64))],
+        allow_synthetic_single: bool,
+    ) -> Result<(), String> {
+        if phase == TouchPhase::Stationary || touches.is_empty() {
+            return Ok(());
+        }
+        // If Android/SDL ever dropped an Up event and reused the same FingerId
+        // on a new Down, cancel the stale UITouch first so guests never keep
+        // an orphaned stick touch stuck to one side.
+        if phase == TouchPhase::Down {
+            let mut stale_by_view: Vec<(u64, Vec<u64>)> = Vec::new();
+            let mut stale_all = Vec::new();
+            for &(finger_id, _) in touches {
+                if let Some((stale_touch, stale_view)) = self.active_touches.remove(&finger_id) {
+                    self.objc
+                        .set_touch_phase(stale_touch, TouchPhase::Cancel as u64);
+                    stale_all.push(stale_touch);
+                    if let Some((_, list)) =
+                        stale_by_view.iter_mut().find(|(v, _)| *v == stale_view)
+                    {
+                        list.push(stale_touch);
+                    } else {
+                        stale_by_view.push((stale_view, vec![stale_touch]));
+                    }
+                }
             }
-            (_, Some(_)) => {
-                let touch = self
+            if !stale_by_view.is_empty() {
+                let mut cancel_all = stale_all;
+                for &(touch, _) in self.active_touches.values() {
+                    self.objc
+                        .set_touch_phase(touch, TouchPhase::Stationary as u64);
+                    cancel_all.push(touch);
+                }
+                let cancel_sel = self
                     .objc
-                    .alloc_touch(&mut self.mem, view, location, phase as u64)?;
-                self.active_touch = Some((touch, view));
-                touch
+                    .intern_selector(&mut self.mem, "touchesCancelled:withEvent:")?;
+                for (stale_view, stale_touches) in stale_by_view {
+                    let set = self.objc.alloc_set(&mut self.mem, stale_touches)?;
+                    let event = self.objc.alloc_event(&mut self.mem, cancel_all.clone())?;
+                    self.send(stale_view, cancel_sel, &[set, event])?;
+                }
+            }
+        }
+        let mut changed_by_view: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut changed = Vec::with_capacity(touches.len());
+        let mut ended_fingers = Vec::new();
+        let mut push_changed = |target_view: u64, touch: u64| {
+            changed.push(touch);
+            if let Some((_, list)) = changed_by_view.iter_mut().find(|(v, _)| *v == target_view) {
+                list.push(touch);
+            } else {
+                changed_by_view.push((target_view, vec![touch]));
             }
         };
-        let set = self.objc.alloc_set(&mut self.mem, vec![touch])?;
-        let event = self.objc.alloc_event(&mut self.mem, vec![touch])?;
+        match phase {
+            TouchPhase::Down => {
+                for &(finger_id, location) in touches {
+                    let touch =
+                        self.objc
+                            .alloc_touch(&mut self.mem, view, location, phase as u64)?;
+                    self.active_touches.insert(finger_id, (touch, view));
+                    push_changed(view, touch);
+                }
+            }
+            TouchPhase::Move => {
+                for &(finger_id, location) in touches {
+                    match self.active_touches.get(&finger_id).copied() {
+                        Some((touch, active_view)) => {
+                            self.objc.update_touch(touch, location, phase as u64);
+                            push_changed(active_view, touch);
+                        }
+                        None if allow_synthetic_single => {
+                            let touch = self.objc.alloc_touch(
+                                &mut self.mem,
+                                view,
+                                location,
+                                phase as u64,
+                            )?;
+                            self.active_touches.insert(finger_id, (touch, view));
+                            push_changed(view, touch);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            TouchPhase::Up | TouchPhase::Cancel => {
+                for &(finger_id, location) in touches {
+                    match self.active_touches.get(&finger_id).copied() {
+                        Some((touch, active_view)) => {
+                            self.objc.update_touch(touch, location, phase as u64);
+                            push_changed(active_view, touch);
+                            ended_fingers.push(finger_id);
+                        }
+                        None if allow_synthetic_single => {
+                            let touch = self.objc.alloc_touch(
+                                &mut self.mem,
+                                view,
+                                location,
+                                phase as u64,
+                            )?;
+                            push_changed(view, touch);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            TouchPhase::Stationary => return Ok(()),
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let mut all_active: Vec<u64> =
+            Vec::with_capacity(self.active_touches.len() + changed.len());
+        for &(touch, _) in self.active_touches.values() {
+            if !changed.contains(&touch) {
+                self.objc
+                    .set_touch_phase(touch, TouchPhase::Stationary as u64);
+            }
+            all_active.push(touch);
+        }
+        for &touch in &changed {
+            if !all_active.contains(&touch) {
+                all_active.push(touch);
+            }
+        }
+        for finger_id in ended_fingers {
+            self.active_touches.remove(&finger_id);
+        }
         let selector_name = match phase {
             TouchPhase::Down => "touchesBegan:withEvent:",
             TouchPhase::Move => "touchesMoved:withEvent:",
             TouchPhase::Stationary => return Ok(()),
             TouchPhase::Up => "touchesEnded:withEvent:",
+            TouchPhase::Cancel => "touchesCancelled:withEvent:",
         };
         let selector = self.objc.intern_selector(&mut self.mem, selector_name)?;
-        if touch_trace_enabled() {
-            let isa = read_u64(&self.mem, view).unwrap_or(0);
-            eprintln!(
-                "[touch] dispatch {selector_name} view={view:#x} class={:?} at ({:.2},{:.2}) responds={}",
-                self.objc.class_name_for_address(isa),
-                location.0,
-                location.1,
-                self.objc.responds_to_selector(&self.mem, view, selector_name)?
-            );
-        }
-        self.send(view, selector, &[set, event])?;
-        if phase == TouchPhase::Up {
-            self.active_touch = None;
+        for (target_view, view_touches) in changed_by_view {
+            let set = self.objc.alloc_set(&mut self.mem, view_touches)?;
+            let event = self.objc.alloc_event(&mut self.mem, all_active.clone())?;
+            if touch_trace_enabled() {
+                let isa = read_u64(&self.mem, target_view).unwrap_or(0);
+                let (x, y) = touches[0].1;
+                eprintln!(
+                    "[touch] dispatch {selector_name} view={target_view:#x} class={:?} count={} active={} at ({x:.2},{y:.2}) responds={}",
+                    self.objc.class_name_for_address(isa),
+                    touches.len(),
+                    self.active_touches.len(),
+                    self.objc
+                        .responds_to_selector(&self.mem, target_view, selector_name)?
+                );
+            }
+            self.send(target_view, selector, &[set, event])?;
         }
         Ok(())
     }
@@ -10937,7 +11193,7 @@ impl Arm64Session {
             selector_name.as_str(),
             "previousLocationInView:" | "precisePreviousLocationInView:"
         ) {
-            if let Some((x, y)) = self.objc.touch_location(receiver) {
+            if let Some((x, y)) = self.objc.touch_previous_location(receiver) {
                 self.watch_note(format!(
                     "<- previousLocationInView: recv={receiver:#x} -> ({x:.3},{y:.3})"
                 ));
@@ -15106,7 +15362,8 @@ impl Arm64Session {
                 // int stat(const char *path, struct stat *buf);
                 let path_ptr = self.cpu.reg(0);
                 let stat_ptr = self.cpu.reg(1);
-                let path = read_cstr(&self.mem, path_ptr).unwrap_or_default();
+                let raw_path = read_cstr(&self.mem, path_ptr).unwrap_or_default();
+                let path = self.resolve_bundle_alias_path(&raw_path);
                 if env_present("POMEHLE_ARM64_FS_TRACE") {
                     eprintln!(
                         "[fs] stat {path:?} -> {:?}",
@@ -16128,7 +16385,8 @@ impl Arm64Session {
                 // int open(const char *path, int flags, ...);
                 let path_ptr = self.cpu.reg(0);
                 let flags = self.cpu.reg(1) as i32;
-                let path = read_cstr(&self.mem, path_ptr).unwrap_or_default();
+                let raw_path = read_cstr(&self.mem, path_ptr).unwrap_or_default();
+                let path = self.resolve_bundle_alias_path(&raw_path);
                 let access = flags & 3;
                 let mut options = std::fs::OpenOptions::new();
                 match access {
@@ -16322,7 +16580,8 @@ impl Arm64Session {
             }
             "_access" => {
                 let path_ptr = self.cpu.reg(0);
-                let path = read_cstr(&self.mem, path_ptr).unwrap_or_default();
+                let raw_path = read_cstr(&self.mem, path_ptr).unwrap_or_default();
+                let path = self.resolve_bundle_alias_path(&raw_path);
                 let result = match std::fs::metadata(&path) {
                     Ok(_) => 0,
                     Err(error) => {
@@ -16337,7 +16596,8 @@ impl Arm64Session {
             "_opendir" => {
                 // DIR *opendir(const char *name);
                 let path_ptr = self.cpu.reg(0);
-                let path = read_cstr(&self.mem, path_ptr).unwrap_or_default();
+                let raw_path = read_cstr(&self.mem, path_ptr).unwrap_or_default();
+                let path = self.resolve_bundle_alias_path(&raw_path);
                 if env_present("POMEHLE_ARM64_FS_TRACE") {
                     eprintln!(
                         "[fs] opendir {path:?} lr={}",
@@ -17939,7 +18199,8 @@ impl Arm64Session {
                 self.cpu.set_reg(0, 0);
             }
             "_fopen" => {
-                let path = read_cstr(&self.mem, self.cpu.reg(0)).unwrap_or_default();
+                let raw_path = read_cstr(&self.mem, self.cpu.reg(0)).unwrap_or_default();
+                let path = self.resolve_bundle_alias_path(&raw_path);
                 let mode = read_cstr(&self.mem, self.cpu.reg(1)).unwrap_or_default();
                 let truncate = mode.starts_with('w');
                 let append = mode.starts_with('a');
@@ -21858,9 +22119,16 @@ impl Arm64Session {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|elapsed| elapsed.as_secs_f64() - 978_307_200.0)
                     .unwrap_or(0.0);
-                Some([now, 0.0, 0.0, 0.0])
+                let value = if selector == "targetTimestamp" {
+                    now + self.objc.display_link_duration(receiver)
+                } else {
+                    now
+                };
+                Some([value, 0.0, 0.0, 0.0])
             }
-            "duration" if class == "CADisplayLink" => Some([1.0 / 60.0, 0.0, 0.0, 0.0]),
+            "duration" if class == "CADisplayLink" => {
+                Some([self.objc.display_link_duration(receiver), 0.0, 0.0, 0.0])
+            }
             "size" if class == "UIImage" => {
                 let image = self.objc.image_info(receiver)?;
                 Some([f64::from(image.width), f64::from(image.height), 0.0, 0.0])
@@ -27436,5 +27704,39 @@ mod game_tests {
                 "{regular_name} should resolve with regular weight, got {style:?}"
             );
         }
+    }
+
+    #[test]
+    fn arm64_renamed_bundle_alias_remaps_executable_app_paths() {
+        let actual = "/storage/emulated/0/Android/data/org.pomehle.android/files/PomeHLE_apps/怪物猎人2G汉化版_1.00.10_已改配信.app";
+        let sandbox = std::path::Path::new(
+            "/storage/emulated/0/Android/data/org.pomehle.android/files/PomeHLE_sandbox/jp.co.capcom.mhp2gjp",
+        );
+        let parent_alias = "/storage/emulated/0/Android/data/org.pomehle.android/files/PomeHLE_apps/MHP2G.app/hxWelldoneShader/hxNmodeCT.fsh";
+        assert_eq!(
+            Arm64Session::remap_bundle_alias_path(parent_alias, actual, "MHP2G", sandbox),
+            Some(format!("{actual}/hxWelldoneShader/hxNmodeCT.fsh"))
+        );
+        let sandbox_alias = "/storage/emulated/0/Android/data/org.pomehle.android/files/PomeHLE_sandbox/jp.co.capcom.mhp2gjp/MHP2G.app/hxWelldoneShader/hxNmodeCT.vsh";
+        assert_eq!(
+            Arm64Session::remap_bundle_alias_path(sandbox_alias, actual, "MHP2G", sandbox),
+            Some(format!("{actual}/hxWelldoneShader/hxNmodeCT.vsh"))
+        );
+        // Save files inside Documents must never be rewritten.
+        let save_path = "/storage/emulated/0/Android/data/org.pomehle.android/files/PomeHLE_sandbox/jp.co.capcom.mhp2gjp/Documents/savedata.dat";
+        assert_eq!(
+            Arm64Session::remap_bundle_alias_path(save_path, actual, "MHP2G", sandbox),
+            None
+        );
+        // Already-matching bundle name needs no rewrite.
+        assert_eq!(
+            Arm64Session::remap_bundle_alias_path(
+                parent_alias,
+                "/storage/emulated/0/Android/data/org.pomehle.android/files/PomeHLE_apps/MHP2G.app",
+                "MHP2G",
+                sandbox
+            ),
+            None
+        );
     }
 }

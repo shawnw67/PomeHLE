@@ -103,7 +103,11 @@ pub(super) fn methods(name: &str) -> &'static [(Kind, &'static str, M)] {
                 "addToRunLoop:forMode:",
                 M::DisplayLinkAddToRunLoop,
             ),
-            (Instance, "removeFromRunLoop:forMode:", M::Noop),
+            (
+                Instance,
+                "removeFromRunLoop:forMode:",
+                M::DisplayLinkRemoveFromRunLoop,
+            ),
             (Instance, "invalidate", M::DisplayLinkInvalidate),
             (Instance, "setPaused:", M::DisplayLinkSetPaused),
             (Instance, "isPaused", M::DisplayLinkPaused),
@@ -117,7 +121,12 @@ pub(super) fn methods(name: &str) -> &'static [(Kind, &'static str, M)] {
                 "preferredFramesPerSecond",
                 M::DisplayLinkPreferredFps,
             ),
-            (Instance, "setFrameInterval:", M::Noop),
+            (
+                Instance,
+                "setFrameInterval:",
+                M::DisplayLinkSetFrameInterval,
+            ),
+            (Instance, "frameInterval", M::DisplayLinkFrameInterval),
         ],
         "NSTimer" => &[
             (
@@ -682,7 +691,11 @@ pub(super) fn methods(name: &str) -> &'static [(Kind, &'static str, M)] {
                 M::FastEnumerate,
             ),
         ],
-        "UIEvent" => &[(Instance, "allTouches", M::EventAllTouches)],
+        "UIEvent" => &[
+            (Instance, "allTouches", M::EventAllTouches),
+            (Instance, "touchesForView:", M::EventAllTouches),
+            (Instance, "touchesForWindow:", M::EventAllTouches),
+        ],
         "UITouch" => &[
             (Instance, "phase", M::TouchPhase),
             (Instance, "tapCount", M::TouchTapCount),

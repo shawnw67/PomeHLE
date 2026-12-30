@@ -4,12 +4,13 @@
 //! `POMEHLE_ARM64_EXPERIMENTAL` and `POMEHLE_ARM64_WINDOW`). It does not touch
 //! the ARMv6/ARMv7 launch path.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::arm64_session::{Arm64Session, TextInputKind, TouchPhase};
 use crate::options::Options;
-use crate::window::{DeviceOrientation, Event, GLVersion, TextInputEvent, Window};
+use crate::window::{DeviceOrientation, Event, FingerId, GLVersion, TextInputEvent, Window};
 
 /// Run an ARM64 app in a real SDL window. Timers advance from the monotonic
 /// clock and mouse presses become real UITouch/UIEvent objects delivered
@@ -159,9 +160,47 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
     let mut last_video_gen: u64 = 0;
     let mut video_was_active = false;
     loop {
+        #[cfg(target_os = "android")]
+        if crate::android_launcher::game_menu_paused() {
+            session.with_native_session_lock(|s| {
+                s.set_timer_rate(0);
+                s.cancel_all_touches()
+            })?;
+            crate::audio::openal::pause_all_devices();
+            while crate::android_launcher::game_menu_paused() {
+                window.poll_for_events(options);
+                while let Some(event) = window.pop_event() {
+                    match event {
+                        Event::Quit | Event::AppWillTerminate => {
+                            crate::audio::openal::resume_all_devices();
+                            if text_input_started {
+                                window.stop_text_input();
+                            }
+                            return Ok(());
+                        }
+                        Event::AppWillResignActive => {
+                            let resumed = window.wait_until_active(options);
+                            if !resumed {
+                                crate::audio::openal::resume_all_devices();
+                                if text_input_started {
+                                    window.stop_text_input();
+                                }
+                                return Ok(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            crate::audio::openal::resume_all_devices();
+            redraw_after_resume = true;
+            last_frame = Instant::now();
+        }
+
         window.poll_for_events(options);
 
-        let mut pending_move: Option<(f64, f64)> = None;
+        let mut pending_moves: HashMap<FingerId, (f64, f64)> = HashMap::new();
         while let Some(event) = window.pop_event() {
             match event {
                 Event::Quit | Event::AppWillTerminate => {
@@ -171,6 +210,8 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                     return Ok(());
                 }
                 Event::AppWillResignActive => {
+                    pending_moves.clear();
+                    session.with_native_session_lock(|s| s.cancel_all_touches())?;
                     // SDL suspends event polling until we acknowledge the background
                     // transition. Swapping against the old Android surface loses frames.
                     crate::audio::openal::pause_all_devices();
@@ -186,42 +227,50 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                     last_frame = Instant::now();
                 }
                 Event::TouchesDown(points) => {
-                    if let Some(loc) = pending_move.take() {
+                    if !pending_moves.is_empty() {
+                        let moves: Vec<(FingerId, (f64, f64))> = pending_moves.drain().collect();
                         session.with_native_session_lock(|s| {
-                            s.dispatch_touch(TouchPhase::Move, loc)
+                            s.dispatch_touches(TouchPhase::Move, &moves)
                         })?;
                     }
-                    for (_, (x, y)) in points {
-                        if trace {
-                            eprintln!("[arm64-window] touch down ({x},{y})");
-                        }
-                        session.with_native_session_lock(|s| {
-                            s.dispatch_touch(TouchPhase::Down, (x as f64, y as f64))
-                        })?;
+                    let downs: Vec<(FingerId, (f64, f64))> = points
+                        .into_iter()
+                        .map(|(fid, (x, y))| (fid, (x as f64, y as f64)))
+                        .collect();
+                    if trace {
+                        eprintln!("[arm64-window] touch down {downs:?}");
                     }
+                    session.with_native_session_lock(|s| {
+                        s.dispatch_touches(TouchPhase::Down, &downs)
+                    })?;
                 }
                 Event::TouchesMove(points) => {
-                    // Coalesce high-rate digitizer moves (120-240 Hz on Android) to
-                    // one move per display frame, matching iOS UIApplication delivery
-                    // and avoiding repeated per-move pathfinding/hit-testing bursts.
-                    if let Some((_, (x, y))) = points.into_iter().last() {
-                        pending_move = Some((x as f64, y as f64));
+                    // Coalesce high-rate digitizer moves (120-240 Hz on Android)
+                    // per finger to one move per display frame, matching iOS
+                    // UIApplication delivery without dropping multi-touch fingers.
+                    for (fid, (x, y)) in points {
+                        pending_moves.insert(fid, (x as f64, y as f64));
                     }
                 }
                 Event::TouchesUp(points) => {
-                    if let Some(loc) = pending_move.take() {
+                    let ups: Vec<(FingerId, (f64, f64))> = points
+                        .into_iter()
+                        .map(|(fid, (x, y))| {
+                            pending_moves.remove(&fid);
+                            (fid, (x as f64, y as f64))
+                        })
+                        .collect();
+                    if !pending_moves.is_empty() {
+                        let moves: Vec<(FingerId, (f64, f64))> = pending_moves.drain().collect();
                         session.with_native_session_lock(|s| {
-                            s.dispatch_touch(TouchPhase::Move, loc)
+                            s.dispatch_touches(TouchPhase::Move, &moves)
                         })?;
                     }
-                    for (_, (x, y)) in points {
-                        if trace {
-                            eprintln!("[arm64-window] touch up ({x},{y})");
-                        }
-                        session.with_native_session_lock(|s| {
-                            s.dispatch_touch(TouchPhase::Up, (x as f64, y as f64))
-                        })?;
+                    if trace {
+                        eprintln!("[arm64-window] touch up {ups:?}");
                     }
+                    session
+                        .with_native_session_lock(|s| s.dispatch_touches(TouchPhase::Up, &ups))?;
                 }
                 Event::TextInput(event) => {
                     let event = match event {
@@ -234,11 +283,12 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 _ => {}
             }
         }
-        if let Some(loc) = pending_move {
+        if !pending_moves.is_empty() {
+            let moves: Vec<(FingerId, (f64, f64))> = pending_moves.drain().collect();
             if trace {
-                eprintln!("[arm64-window] touch move ({},{})", loc.0, loc.1);
+                eprintln!("[arm64-window] touch move {moves:?}");
             }
-            session.with_native_session_lock(|s| s.dispatch_touch(TouchPhase::Move, loc))?;
+            session.with_native_session_lock(|s| s.dispatch_touches(TouchPhase::Move, &moves))?;
         }
         let current_text_preview = session.with_native_session_lock(|s| s.active_text_input_text());
         let wants_text_input = current_text_preview.is_some();
@@ -268,9 +318,18 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
                 unsafe { window.make_gl_context_current(gl_ctx) };
             }
         }
-        session.with_native_session_lock(|s| s.gles.begin_frame())?;
+        #[cfg(target_os = "android")]
+        let speed = crate::android_launcher::game_speed().clamp(1, 2);
+        #[cfg(not(target_os = "android"))]
+        let speed: u32 = 1;
+        session.with_native_session_lock(|s| {
+            s.set_timer_rate(speed);
+            s.gles.begin_frame()
+        })?;
         let tick_started = Instant::now();
-        session.with_native_session_lock(|s| s.tick())?;
+        for _ in 0..speed {
+            session.with_native_session_lock(|s| s.tick())?;
+        }
         fps_tick_total += tick_started.elapsed();
         if let Ok(dir) = std::env::var("POMEHLE_ARM64_SAVE_TEXTURES") {
             if frame_number.is_multiple_of(60) {
@@ -416,10 +475,16 @@ pub fn run(bundle_path: &Path, options: &mut Options) -> Result<(), String> {
             fps_tick_total = Duration::ZERO;
         }
 
-        let target = last_frame + Duration::from_millis(16);
+        let frame_step = Duration::from_micros(16_667);
+        let target = last_frame + frame_step;
         let now = Instant::now();
         if now < target {
             std::thread::sleep(target - now);
+            last_frame = target;
+        } else if now.saturating_duration_since(target) <= frame_step * 2 {
+            // Keep the 60 Hz cadence across occasional >16.7ms render ticks
+            // (e.g. frameInterval=2 games that spend ~20ms on the render tick
+            // and <1ms on the alternate tick) so 30 FPS games stay at 30.0 FPS.
             last_frame = target;
         } else {
             last_frame = now;

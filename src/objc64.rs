@@ -181,6 +181,8 @@ pub enum NativeMethod {
     DisplayLinkPaused,
     DisplayLinkSetPreferredFps,
     DisplayLinkPreferredFps,
+    DisplayLinkSetFrameInterval,
+    DisplayLinkFrameInterval,
     TimerScheduled,
     StringWithUtf8,
     StringInitUtf8,
@@ -639,6 +641,7 @@ fn image_bytes_have_alpha(bytes: &[u8], pixels: &[u8]) -> bool {
 pub struct TouchInfo {
     pub view: u64,
     pub location: (f64, f64),
+    pub previous_location: (f64, f64),
     pub phase: u64,
     pub tap_count: u64,
     pub timestamp: f64,
@@ -681,6 +684,19 @@ struct DisplayLink64 {
     selector: u64,
     paused: bool,
     active: bool,
+    frame_interval: u32,
+    preferred_fps: u32,
+    tick_counter: u64,
+}
+
+impl DisplayLink64 {
+    fn effective_interval(&self) -> u32 {
+        if self.preferred_fps > 0 {
+            (60u32 / self.preferred_fps.min(60)).max(1)
+        } else {
+            self.frame_interval.max(1)
+        }
+    }
 }
 
 fn matching_localizations(available: &[String], languages: &[String]) -> Vec<String> {
@@ -3638,6 +3654,33 @@ impl Objc64Runtime {
             .collect()
     }
 
+    /// Advance every active, unpaused CADisplayLink by one 60 Hz display tick
+    /// and return those due to fire according to `frameInterval` /
+    /// `preferredFramesPerSecond`.
+    pub fn due_display_links(&mut self) -> Vec<(u64, u64, u64)> {
+        let mut due = Vec::new();
+        for (&object, link) in &mut self.display_links {
+            if !link.active || link.paused {
+                continue;
+            }
+            let interval = u64::from(link.effective_interval());
+            let fire = link.tick_counter % interval == 0;
+            link.tick_counter = link.tick_counter.wrapping_add(1);
+            if fire {
+                due.push((object, link.target, link.selector));
+            }
+        }
+        due
+    }
+
+    pub fn display_link_duration(&self, object: u64) -> f64 {
+        let interval = self
+            .display_links
+            .get(&object)
+            .map_or(1, DisplayLink64::effective_interval);
+        f64::from(interval) / 60.0
+    }
+
     fn touch_timestamp_now() -> f64 {
         use std::sync::OnceLock;
         use std::time::Instant;
@@ -3661,6 +3704,7 @@ impl Objc64Runtime {
             TouchInfo {
                 view,
                 location,
+                previous_location: location,
                 phase,
                 tap_count: 1,
                 timestamp: Self::touch_timestamp_now(),
@@ -3671,7 +3715,15 @@ impl Objc64Runtime {
 
     pub fn update_touch(&mut self, object: u64, location: (f64, f64), phase: u64) {
         if let Some(touch) = self.touches.get_mut(&object) {
+            touch.previous_location = touch.location;
             touch.location = location;
+            touch.phase = phase;
+            touch.timestamp = Self::touch_timestamp_now();
+        }
+    }
+
+    pub fn set_touch_phase(&mut self, object: u64, phase: u64) {
+        if let Some(touch) = self.touches.get_mut(&object) {
             touch.phase = phase;
             touch.timestamp = Self::touch_timestamp_now();
         }
@@ -3707,6 +3759,12 @@ impl Objc64Runtime {
 
     pub fn touch_location(&self, object: u64) -> Option<(f64, f64)> {
         self.touches.get(&object).map(|touch| touch.location)
+    }
+
+    pub fn touch_previous_location(&self, object: u64) -> Option<(f64, f64)> {
+        self.touches
+            .get(&object)
+            .map(|touch| touch.previous_location)
     }
 
     pub fn event_touch_set(&self, object: u64) -> Option<u64> {
@@ -4687,6 +4745,9 @@ impl Objc64Runtime {
                         selector,
                         paused: false,
                         active: false,
+                        frame_interval: 1,
+                        preferred_fps: 0,
+                        tick_counter: 0,
                     },
                 );
                 Ok(object)
@@ -4720,8 +4781,33 @@ impl Objc64Runtime {
                 .get(&receiver)
                 .map(|link| link.paused as u64)
                 .unwrap_or(0)),
-            NativeMethod::DisplayLinkSetPreferredFps => Ok(0),
-            NativeMethod::DisplayLinkPreferredFps => Ok(60),
+            NativeMethod::DisplayLinkSetPreferredFps => {
+                if let Some(link) = self.display_links.get_mut(&receiver) {
+                    let fps = (args.first().copied().unwrap_or(0) as i64).clamp(0, 60) as u32;
+                    link.preferred_fps = fps;
+                }
+                Ok(0)
+            }
+            NativeMethod::DisplayLinkPreferredFps => {
+                Ok(self.display_links.get(&receiver).map_or(60, |link| {
+                    if link.preferred_fps > 0 {
+                        u64::from(link.preferred_fps)
+                    } else {
+                        u64::from(60 / link.frame_interval.max(1))
+                    }
+                }))
+            }
+            NativeMethod::DisplayLinkSetFrameInterval => {
+                if let Some(link) = self.display_links.get_mut(&receiver) {
+                    let interval = (args.first().copied().unwrap_or(1) as i64).clamp(1, 60) as u32;
+                    link.frame_interval = interval;
+                }
+                Ok(0)
+            }
+            NativeMethod::DisplayLinkFrameInterval => Ok(self
+                .display_links
+                .get(&receiver)
+                .map_or(1, |link| u64::from(link.frame_interval))),
             NativeMethod::TimerScheduled => self.alloc_for_class(mem, receiver),
             NativeMethod::AddSubview => {
                 let child = args.first().copied().unwrap_or(0);
@@ -9774,6 +9860,90 @@ mod tests {
             )
             .unwrap();
         assert_eq!(objc.class_name_at(default_layer_cls), Some("CAEAGLLayer"));
+    }
+
+    #[test]
+    fn display_link_respects_frame_interval_and_preferred_fps() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        for (name, parent) in [("NSObject", None), ("CADisplayLink", Some("NSObject"))] {
+            let _ = objc.register_hle_class(name, parent);
+        }
+        let dl_cls = objc.class_address("CADisplayLink").unwrap();
+        let link = objc
+            .call_native(
+                NativeMethod::DisplayLinkCreate,
+                &mut mem,
+                dl_cls,
+                dl_cls,
+                true,
+                &[0x1111, 0x2222],
+            )
+            .unwrap();
+        objc.call_native(
+            NativeMethod::DisplayLinkAddToRunLoop,
+            &mut mem,
+            link,
+            dl_cls,
+            false,
+            &[0, 0],
+        )
+        .unwrap();
+        // MHP2G sets frameInterval = 2 (30 FPS).
+        objc.call_native(
+            NativeMethod::DisplayLinkSetFrameInterval,
+            &mut mem,
+            link,
+            dl_cls,
+            false,
+            &[2],
+        )
+        .unwrap();
+        assert_eq!(
+            objc.call_native(
+                NativeMethod::DisplayLinkFrameInterval,
+                &mut mem,
+                link,
+                dl_cls,
+                false,
+                &[],
+            )
+            .unwrap(),
+            2
+        );
+        assert!((objc.display_link_duration(link) - (1.0 / 30.0)).abs() < 1e-6);
+
+        let fires: Vec<usize> = (0..6).map(|_| objc.due_display_links().len()).collect();
+        assert_eq!(fires, vec![1, 0, 1, 0, 1, 0]);
+
+        // preferredFramesPerSecond overrides frameInterval when > 0.
+        objc.call_native(
+            NativeMethod::DisplayLinkSetPreferredFps,
+            &mut mem,
+            link,
+            dl_cls,
+            false,
+            &[60],
+        )
+        .unwrap();
+        assert!((objc.display_link_duration(link) - (1.0 / 60.0)).abs() < 1e-6);
+        let fires60: Vec<usize> = (0..4).map(|_| objc.due_display_links().len()).collect();
+        assert_eq!(fires60, vec![1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn touch_tracks_previous_location_across_moves() {
+        let mut mem = Mem64::new();
+        let mut objc = Objc64Runtime::new(&mut mem).expect("runtime");
+        for (name, parent) in [("NSObject", None), ("UITouch", Some("NSObject"))] {
+            let _ = objc.register_hle_class(name, parent);
+        }
+        let touch = objc.alloc_touch(&mut mem, 0x3333, (10.0, 20.0), 0).unwrap();
+        assert_eq!(objc.touch_location(touch), Some((10.0, 20.0)));
+        assert_eq!(objc.touch_previous_location(touch), Some((10.0, 20.0)));
+        objc.update_touch(touch, (35.0, 45.0), 1);
+        assert_eq!(objc.touch_location(touch), Some((35.0, 45.0)));
+        assert_eq!(objc.touch_previous_location(touch), Some((10.0, 20.0)));
     }
 }
 
