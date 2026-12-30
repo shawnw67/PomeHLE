@@ -5,6 +5,8 @@
 mod es1_extra;
 #[path = "es2_extra.rs"]
 mod es2_extra;
+#[path = "es3_compressed.rs"]
+mod es3_compressed;
 #[path = "es3_context.rs"]
 mod es3_context;
 #[path = "es3_draw.rs"]
@@ -13,8 +15,14 @@ mod es3_draw;
 mod es3_feedback;
 #[path = "es3_layers.rs"]
 mod es3_layers;
+#[path = "es3_msaa.rs"]
+mod es3_msaa;
 #[path = "es3_transfer.rs"]
 mod es3_transfer;
+#[path = "es3_uniforms.rs"]
+mod es3_uniforms;
+#[path = "es3_values.rs"]
+mod es3_values;
 use super::{Gles64, Mem64};
 use std::cell::RefCell;
 use std::ffi::{c_void, CStr, CString};

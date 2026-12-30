@@ -56,6 +56,11 @@ imports! {
     glDeleteFramebuffers, glDeleteTextures, glDeleteProgram, glIsFramebuffer,
     glGenRenderbuffers, glBindRenderbuffer, glFramebufferRenderbuffer,
     glClearBufferfv, glDeleteRenderbuffers,
+    glGenBuffers, glBindBuffer, glBufferData, glBufferSubData, glGetBufferParameteriv,
+    glMapBufferRange, glUnmapBuffer, glIsBuffer, glDeleteBuffers,
+    glGenSamplers, glBindSampler, glSamplerParameteri, glGetSamplerParameteriv,
+    glIsSampler, glDeleteSamplers, glClientWaitSync, glIsProgram, glUniform1ui,
+    glGetUniformuiv,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -80,6 +85,8 @@ macro_rules! call {
         frame.x[0]
     }};
 }
+
+mod sharing;
 
 fn render_lane(
     api: &Imports,

@@ -12,6 +12,69 @@ const SHADING_LANGUAGE_VERSION: u32 = 0x8b8c;
 const MAJOR_VERSION: u32 = 0x821b;
 const MINOR_VERSION: u32 = 0x821c;
 
+// An ES2 EAGLContext is backed by the same native ES3 driver as ES3.
+// Match ES2 EAGL state queries, including support that is not apparent
+// from the ES2 headers (e.g. MAX_TEXTURE_LOD_BIAS). Keep APPLE and OES aliases.
+fn es3_only_state(key: u32) -> bool {
+    use PomeHLE_gl_bindings::gles30 as es;
+    matches!(key, es::DRAW_BUFFER0..=es::DRAW_BUFFER15)
+        || matches!(
+            key,
+            MAJOR_VERSION
+                | MINOR_VERSION
+                | es::NUM_EXTENSIONS
+                | es::MAX_3D_TEXTURE_SIZE
+                | es::MAX_ARRAY_TEXTURE_LAYERS
+                | es::TEXTURE_BINDING_3D
+                | es::TEXTURE_BINDING_2D_ARRAY
+                | es::SAMPLER_BINDING
+                | es::UNIFORM_BUFFER_BINDING
+                | es::MAX_UNIFORM_BUFFER_BINDINGS
+                | es::MAX_UNIFORM_BLOCK_SIZE
+                | es::UNIFORM_BUFFER_OFFSET_ALIGNMENT
+                | es::MAX_VERTEX_UNIFORM_BLOCKS
+                | es::MAX_FRAGMENT_UNIFORM_BLOCKS
+                | es::MAX_COMBINED_UNIFORM_BLOCKS
+                | es::MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS
+                | es::MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS
+                | es::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS
+                | es::MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS
+                | es::MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS
+                | es::TRANSFORM_FEEDBACK_BINDING
+                | es::TRANSFORM_FEEDBACK_BUFFER_BINDING
+                | es::TRANSFORM_FEEDBACK_ACTIVE
+                | es::TRANSFORM_FEEDBACK_PAUSED
+                | es::RASTERIZER_DISCARD
+                | es::PRIMITIVE_RESTART_FIXED_INDEX
+                | es::PIXEL_PACK_BUFFER_BINDING
+                | es::PIXEL_UNPACK_BUFFER_BINDING
+                | es::COPY_READ_BUFFER_BINDING
+                | es::COPY_WRITE_BUFFER_BINDING
+                | es::PACK_ROW_LENGTH
+                | es::PACK_SKIP_ROWS
+                | es::PACK_SKIP_PIXELS
+                | es::UNPACK_ROW_LENGTH
+                | es::UNPACK_SKIP_ROWS
+                | es::UNPACK_SKIP_PIXELS
+                | es::UNPACK_IMAGE_HEIGHT
+                | es::UNPACK_SKIP_IMAGES
+                | es::MAX_DRAW_BUFFERS
+                | es::READ_BUFFER
+                | es::MIN_PROGRAM_TEXEL_OFFSET
+                | es::MAX_PROGRAM_TEXEL_OFFSET
+                | es::NUM_PROGRAM_BINARY_FORMATS
+                | es::PROGRAM_BINARY_FORMATS
+                | es::MAX_VERTEX_OUTPUT_COMPONENTS
+                | es::MAX_FRAGMENT_INPUT_COMPONENTS
+                | es::MAX_VARYING_COMPONENTS
+                | es::MAX_FRAGMENT_UNIFORM_COMPONENTS
+                | es::MAX_VERTEX_UNIFORM_COMPONENTS
+                | es::MAX_ELEMENT_INDEX
+                | es::MAX_ELEMENTS_VERTICES
+                | es::MAX_ELEMENTS_INDICES
+        )
+}
+
 #[cfg(target_os = "android")]
 #[derive(Default)]
 pub(super) struct LocalState {
@@ -119,21 +182,26 @@ impl Gles64 {
                 _ => None,
             });
         }
-        if !matches!(key, MAJOR_VERSION | MINOR_VERSION)
-            || !matches!(
-                name,
-                "glGetIntegerv" | "glGetInteger64v" | "glGetBooleanv" | "glGetFloatv"
-            )
-        {
+        if !matches!(
+            name,
+            "glGetIntegerv" | "glGetInteger64v" | "glGetBooleanv" | "glGetFloatv"
+        ) {
             return Ok(None);
         }
-        if context.api == Api::Es2 {
-            // The ES2 profile does not define either query. Leave the output alone.
+        if context.api == Api::Es2 && es3_only_state(key) {
+            // Invalid queries must not touch guest memory or clear another context's error.
             context.invalid_enum = true;
             return Ok(Some(0));
         }
-        let ptr = *args.get(1).ok_or("Missing GL version output")?;
-        let value = if key == MAJOR_VERSION { 3u32 } else { 0 };
+        // On iOS, ES2 exposes the single colour attachment even though
+        // MAX_DRAW_BUFFERS is invalid. Do not expose the native ES3 MRT limit.
+        let value = match (context.api, key) {
+            (Api::Es2, PomeHLE_gl_bindings::gles30::MAX_COLOR_ATTACHMENTS) => 1u32,
+            (Api::Es3, MAJOR_VERSION) => 3,
+            (Api::Es3, MINOR_VERSION) => 0,
+            _ => return Ok(None),
+        };
+        let ptr = *args.get(1).ok_or("Missing GL state output")?;
         match name {
             "glGetBooleanv" => mem.write_u8(ptr, u8::from(value != 0)),
             "glGetFloatv" => mem.write_u32(ptr, (value as f32).to_bits()),
@@ -142,5 +210,85 @@ impl Gles64 {
         }
         .ok_or_else(|| format!("Unmapped {name} output at {ptr:#x}"))?;
         Ok(Some(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objc64::eagl::Context;
+    use PomeHLE_gl_bindings::gles30 as es;
+
+    #[test]
+    fn es2_profile_rejects_es3_state_only_in_the_calling_context() {
+        let mut mem = Mem64::new();
+        const OUT: u64 = 0x1_0040_0000;
+        mem.map_zeroed_range(OUT, 0x10000).unwrap();
+        let gles = Gles64::new(&mut mem).unwrap();
+        mem.write_u64(OUT, u64::MAX).unwrap();
+        let context = |api| Context {
+            api,
+            sharegroup: 1,
+            invalid_enum: false,
+        };
+        let mut a = context(Api::Es2);
+        let mut b = context(Api::Es2);
+        let mut c = context(Api::Es3);
+        let mut query = |ctx: &mut Context, name: &str, key: u32| {
+            gles.profile_query(ctx, name, &[u64::from(key), OUT], &mut mem)
+                .unwrap()
+        };
+        for name in [
+            "glGetIntegerv",
+            "glGetFloatv",
+            "glGetBooleanv",
+            "glGetInteger64v",
+        ] {
+            for key in [
+                es::NUM_EXTENSIONS,
+                es::UNIFORM_BUFFER_BINDING,
+                es::DRAW_BUFFER3,
+                es::TRANSFORM_FEEDBACK_PAUSED,
+                es::PIXEL_UNPACK_BUFFER_BINDING,
+            ] {
+                assert_eq!(query(&mut a, name, key), Some(0));
+                assert_eq!(query(&mut c, name, key), None);
+                assert_eq!(query(&mut b, "glGetError", 0), None);
+                assert_eq!(
+                    query(&mut a, "glGetError", 0),
+                    Some(es::INVALID_ENUM.into())
+                );
+                assert_eq!(query(&mut a, "glGetError", 0), None);
+            }
+            for key in [
+                es::VERTEX_ARRAY_BINDING,
+                es::MAX_SAMPLES,
+                es::MAX_TEXTURE_LOD_BIAS,
+                es::FRAMEBUFFER_BINDING,
+                es::READ_FRAMEBUFFER_BINDING,
+                es::MAX_SERVER_WAIT_TIMEOUT,
+                es::FRAGMENT_SHADER_DERIVATIVE_HINT,
+                es::PACK_ALIGNMENT,
+            ] {
+                assert_eq!(query(&mut a, name, key), None);
+            }
+        }
+        assert_eq!(query(&mut a, "glGetProgramiv", es::NUM_EXTENSIONS), None);
+        assert_eq!(
+            query(&mut c, "glGetInteger64v", es::MAX_COLOR_ATTACHMENTS),
+            None
+        );
+        assert_eq!(mem.read_u64(OUT), Some(u64::MAX));
+        assert_eq!(
+            gles.profile_query(
+                &mut a,
+                "glGetInteger64v",
+                &[es::MAX_COLOR_ATTACHMENTS.into(), OUT],
+                &mut mem
+            )
+            .unwrap(),
+            Some(0)
+        );
+        assert_eq!(mem.read_u64(OUT), Some(1));
     }
 }

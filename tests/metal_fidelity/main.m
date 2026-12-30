@@ -17,15 +17,26 @@ extern void probe_es3(void);
 extern uint64_t *pome_ops(uint64_t *, uint64_t, uint64_t);
 extern const uint64_t pome_ops_inputs[8][2];
 extern const char pome_ops_names[];
+extern const uint32_t pome_ops_end[];
 
 static void probe_instructions(void) {
+    // One linear probe. Even if the label table is stale, each 4-byte
+    // instruction can append at most one result. Guard the actual label count.
+    const size_t bytes = (uintptr_t)pome_ops_end - (uintptr_t)pome_ops;
+    NSCAssert(bytes && bytes <= 4096 && !(bytes % 4), @"Unexpected instruction span");
+    size_t count = 1;
+    for (const char *p = pome_ops_names; *p; ++p) count += *p == ',';
+    NSCAssert(count <= bytes / 4, @"Too many instruction labels");
+    uint64_t *out = calloc(bytes / 4 + 1, sizeof(*out));
+    NSCAssert(out, @"ARM64 probe allocation");
     for (unsigned i=0; i<8; ++i) {
-        uint64_t out[192] = {0};
+        out[count] = UINT64_MAX;
         uint64_t *end = pome_ops(out, pome_ops_inputs[i][0], pome_ops_inputs[i][1]);
+        NSCAssert(end == out + count && out[count] == UINT64_MAX, @"ARM64 record count");
         const char *name = pome_ops_names;
         for (uint64_t *word = out; word < end; ++word) {
             size_t n = strcspn(name, ",");
-            NSCAssert(n && word < out + 192, @"ARM64 probe record overflow");
+            NSCAssert(n, @"Missing instruction label");
             printf("TRACE_IOS family=insn case=%.*s_%u value=%llx\n",
                    (int)n, name, i, (unsigned long long)*word);
             name += n;
@@ -33,6 +44,7 @@ static void probe_instructions(void) {
         }
         NSCAssert(!*name, @"ARM64 probe record missing");
     }
+    free(out);
 }
 
 static unsigned count, mismatches;

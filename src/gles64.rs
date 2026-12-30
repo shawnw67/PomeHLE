@@ -441,6 +441,7 @@ mod android_host_egl {
     pub(super) struct GuestContext {
         handle: usize,
         group: u64,
+        program: u32,
     }
     impl GuestContext {
         fn create(h: &HostHandles, group: u64, share: usize) -> Option<Self> {
@@ -451,7 +452,11 @@ mod android_host_egl {
                 share as *mut _,
                 attrs.as_ptr(),
             ) as usize;
-            (handle != 0).then(|| Self { handle, group })
+            (handle != 0).then(|| Self {
+                handle,
+                group,
+                program: 0,
+            })
         }
     }
     impl Drop for GuestContext {
@@ -474,6 +479,32 @@ mod android_host_egl {
         reader: Option<(GuestContext, super::programmable::Drawable)>,
     }
     impl Contexts {
+        // ES 3.0 D.1.3: a program name remains valid in the whole sharegroup
+        // while any context uses it, including one bound to another thread.
+        pub(super) fn program_in_use(&self, id: u64, program: u32) -> bool {
+            program != 0
+                && self.guests.get(&id).is_some_and(|owner| {
+                    self.guests
+                        .values()
+                        .any(|c| c.group == owner.group && c.program == program)
+                })
+        }
+
+        pub(super) fn used_program(&mut self, id: u64, requested: u32) {
+            use PomeHLE_gl_bindings::gles30 as es;
+            let Some(ctx) = self.guests.get_mut(&id) else {
+                return;
+            };
+            if ctx.program != requested {
+                // UseProgram can fail (e.g. during transform feedback). Read
+                // the resulting binding without stealing the guest's GL error.
+                let mut actual = 0;
+                // SAFETY: immediately follows dispatch on the same current EGL context.
+                unsafe { es::GetIntegerv(es::CURRENT_PROGRAM, &mut actual) };
+                ctx.program = actual as u32;
+            }
+        }
+
         pub(super) fn current(&self, id: u64) -> bool {
             if id == 0 {
                 return SELECTED.get() == 0;
@@ -1493,6 +1524,19 @@ impl Gles64 {
                                 );
                             }
                         }
+                    }
+                    "glUseProgram" => self
+                        .contexts
+                        .used_program(self.active_guest, args[0] as u32),
+                    // Some drivers drop the name on the deleting thread even
+                    // while a peer still has the program current.
+                    "glIsProgram"
+                        if result == 0
+                            && self
+                                .contexts
+                                .program_in_use(self.active_guest, args[0] as u32) =>
+                    {
+                        return Ok(1);
                     }
                     "glCompileShader" if !args.is_empty() => {
                         let sh = args[0] as u32;

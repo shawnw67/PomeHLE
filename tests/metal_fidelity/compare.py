@@ -31,7 +31,8 @@ PREVIOUS_COUNTS = {"arm64": 1584, "abi": 58, "gles": 187}
 ES2_COUNTS = {"arm64": 1584, "abi": 58, "gles": 302, "insn": 608}
 ES3_COUNTS = {"arm64": 1584, "abi": 58, "gles": 417, "insn": 992}
 SCOPE_COUNTS = {"arm64": 1584, "abi": 58, "gles": 429, "insn": 1152}
-SAMPLE_COUNTS = {"arm64": 1584, "abi": 58, "gles": 489, "insn": 1408}
+THREAD_COUNTS = {"arm64": 1584, "abi": 58, "gles": 489, "insn": 1408}
+SAMPLE_COUNTS = {"arm64": 1584, "abi": 58, "gles": 597, "insn": 1664}
 
 
 def runtime_trace(path, *, ios=False, require_current=False):
@@ -54,7 +55,7 @@ def runtime_trace(path, *, ios=False, require_current=False):
         rows[family, case] = value
         counts[family] += 1
     observed = {k: v for k, v in counts.items() if v}
-    if observed != SAMPLE_COUNTS and (require_current or observed not in (ES2_COUNTS, ES3_COUNTS, SCOPE_COUNTS, PREVIOUS_COUNTS, LEGACY_COUNTS)):
+    if observed != SAMPLE_COUNTS and (require_current or observed not in (ES2_COUNTS, ES3_COUNTS, SCOPE_COUNTS, THREAD_COUNTS, PREVIOUS_COUNTS, LEGACY_COUNTS)):
         raise ValueError(f"{path}: incomplete runtime observations {counts}")
     return rows
 
@@ -84,8 +85,24 @@ def feedback_layout():
     return rows
 
 
-def compare_runtime(path, reference, *, feedback_spec=False):
-    values = runtime_trace(path, require_current=feedback_spec)
+BINARY_SUPPORT = ("gles", "es3_uniforms_binary_support")
+BINARY_RESTORE = ("gles", "es3_uniforms_binary_restore")
+
+
+def binary_status(rows):
+    # ES 3.0 §2.12.4 and table 6.29 permit zero binary formats. When a
+    # binary is available this shader must reload with nine active uniforms,
+    # a valid location for x and its initial value of zero.
+    pair = rows.get(BINARY_SUPPORT), rows.get(BINARY_RESTORE)
+    if pair == ("0,0,1,0,0", "0,0,0,4294967295,0"):
+        return "unsupported"
+    if pair == ("1,1,1,0,0", "1,9,1,0,0"):
+        return "reloaded"
+    raise ValueError(f"Missing or inconsistent program binary observations: {pair}")
+
+
+def compare_runtime(path, reference, *, feedback_spec=False, binary_spec=False):
+    values = runtime_trace(path, require_current=feedback_spec or binary_spec)
     if values.keys() != reference.keys():
         raise ValueError(f"{path}: different runtime case sets")
     failed = [k for k, v in values.items() if v != reference[k]]
@@ -95,8 +112,14 @@ def compare_runtime(path, reference, *, feedback_spec=False):
         print(f"{path}: {family} {total}/{count} mismatches")
     for key in failed:
         print(f"  {'/'.join(key)}: got {values[key]}, reference {reference[key]}")
+    drift = set(failed)
+    if binary_spec:
+        ios = binary_status(reference)
+        guest = binary_status(values)
+        print(f"{path}: program binary iOS={ios}, guest={guest}")
+        drift.difference_update((BINARY_SUPPORT, BINARY_RESTORE))
     if not feedback_spec:
-        return bool(failed)
+        return bool(drift)
 
     # The iOS trace can write outside the bound range for nonzero first.
     # Always show its exact discrepancies above, and gate the layout separately.
@@ -104,10 +127,12 @@ def compare_runtime(path, reference, *, feedback_spec=False):
     missing = layout.keys() - values.keys()
     if missing:
         raise ValueError(f"{path}: missing transform feedback cases {sorted(missing)}")
-    drift = set(failed) - layout.keys()
+    raw_layout = len(set(failed) & layout.keys())
+    drift.difference_update(layout)
     incorrect = [k for k in layout if values[k] != layout[k]]
-    print(f"{path}: iOS outside feedback layout {len(drift)}/{len(values)-len(layout)} mismatches")
-    print(f"{path}: feedback layout iOS {len(failed)-len(drift)}/{len(layout)} mismatches, "
+    strict_count = len(values) - len(layout) - (2 if binary_spec else 0)
+    print(f"{path}: strict iOS subset {len(drift)}/{strict_count} mismatches")
+    print(f"{path}: feedback layout iOS {raw_layout}/{len(layout)} mismatches, "
           f"GLES 3.0 spec {len(incorrect)}/{len(layout)} violations")
     for key in incorrect:
         print(f"  {'/'.join(key)}: got {values[key]}, spec {layout[key]}")
@@ -123,7 +148,11 @@ def main(argv=None):
     parser.add_argument("--runtime", action="store_true", help="compare ARM64, ABI and GLES rows")
     parser.add_argument("--feedback-spec", action="store_true",
                         help="report raw device differences and enforce GLES 3.0 transform feedback layout")
+    parser.add_argument("--binary-spec", action="store_true",
+                        help="validate program reload separately on devices with binary formats")
     args = parser.parse_args(argv)
+    if args.binary_spec and not (args.runtime and args.require_current):
+        parser.error("--binary-spec requires --runtime --require-current")
     if args.feedback_spec and not (args.runtime and args.require_current):
         parser.error("--feedback-spec requires --runtime --require-current")
     if args.runtime:
@@ -132,7 +161,8 @@ def main(argv=None):
         reference = runtime_trace(args.ios, ios=True, require_current=args.require_current)
         if args.before:
             compare_runtime(args.before, reference)
-        return int(compare_runtime(args.guest, reference, feedback_spec=args.feedback_spec))
+        return int(compare_runtime(args.guest, reference, feedback_spec=args.feedback_spec,
+                                   binary_spec=args.binary_spec))
     current = trace(args.guest, require_current=args.require_current)
     if args.ios:
         reference = {k: v for k, (v, _) in trace(args.ios, ios=True).items()}

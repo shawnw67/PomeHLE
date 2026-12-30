@@ -402,3 +402,138 @@ fn check_present(s: &mut Arm64Session) -> Result<(), String> {
     println!("EAGL deferred presentation across independent contexts passed in both directions");
     Ok(())
 }
+
+// Exercise the imports with both programmable EAGL profiles in one session.
+#[test]
+#[ignore = "owns the native guest session and an Android EGL context"]
+fn native_eagl_queries() {
+    crate::gles64::with_es3_test_context(|| with_session(check_queries).unwrap());
+}
+
+fn check_queries(s: &mut Arm64Session) -> Result<(), String> {
+    macro_rules! call {
+        ($name:literal $(, $arg:expr)*) => {{
+            let pc = s.dyld.trampoline_for($name, &mut s.mem)?;
+            s.call_guest(pc, &[$($arg as u64),*])?
+        }};
+    }
+    macro_rules! send {
+        ($obj:expr, $sel:literal $(, $arg:expr)*) => {{
+            let sel = s.objc.intern_selector(&mut s.mem, $sel)?;
+            call!("_objc_msgSend", $obj, sel $(, $arg)*)
+        }};
+    }
+    let keys = [
+        gl::NUM_EXTENSIONS,
+        gl::MAX_3D_TEXTURE_SIZE,
+        gl::MAX_ARRAY_TEXTURE_LAYERS,
+        gl::MAX_UNIFORM_BUFFER_BINDINGS,
+        gl::MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS,
+        gl::UNIFORM_BUFFER_BINDING,
+        gl::TRANSFORM_FEEDBACK_BINDING,
+        gl::TRANSFORM_FEEDBACK_ACTIVE,
+        gl::TRANSFORM_FEEDBACK_PAUSED,
+        gl::SAMPLER_BINDING,
+        gl::PIXEL_PACK_BUFFER_BINDING,
+        gl::COPY_READ_BUFFER_BINDING,
+        gl::RASTERIZER_DISCARD,
+        gl::MAX_DRAW_BUFFERS,
+        gl::MAX_SAMPLES,
+        gl::VERTEX_ARRAY_BINDING,
+        gl::MAX_TEXTURE_LOD_BIAS,
+        gl::MAX_COLOR_ATTACHMENTS,
+    ];
+    let class = s.objc.class_address("EAGLContext").unwrap();
+    let out = STACK_BASE + 256;
+    for api in [2, 3] {
+        let obj = send!(class, "alloc");
+        let ctx = send!(obj, "initWithAPI:", api);
+        assert_ne!(ctx, 0);
+        assert_eq!(send!(class, "setCurrentContext:", ctx), 1);
+        for (i, key) in keys.into_iter().enumerate() {
+            s.mem.write_u32(out, u32::MAX).unwrap();
+            call!("_glGetIntegerv", key, out);
+            let n = s.mem.read_u32(out).unwrap() as i32;
+            let ei = call!("_glGetError");
+            s.mem.write_u32(out, (-1f32).to_bits()).unwrap();
+            call!("_glGetFloatv", key, out);
+            let f = f32::from_bits(s.mem.read_u32(out).unwrap());
+            let ef = call!("_glGetError");
+            s.mem.write_u8(out, 255).unwrap();
+            call!("_glGetBooleanv", key, out);
+            let b = s.mem.read_u8(out).unwrap();
+            let err = call!("_glGetError");
+            let fields = (ei << 16) | ef;
+            let single = api == 2 && key == gl::MAX_COLOR_ATTACHMENTS;
+            let n = if single {
+                n as u32
+            } else if n < 0 {
+                2
+            } else {
+                u32::from(n > 0)
+            };
+            let f = if single {
+                f as i32 as u32
+            } else if f < 0. {
+                2
+            } else {
+                u32::from(f > 0.)
+            };
+            println!("TRACE_IOS family=gles case=es3_queries_api{api}_{i:02} value={n},{f},{b},{fields},{err}");
+            if matches!(key, gl::MAX_COLOR_ATTACHMENTS | gl::MAX_TEXTURE_LOD_BIAS) {
+                s.mem.write_u64(out, u64::MAX).unwrap();
+                call!("_glGetInteger64v", key, out);
+                let wide = s.mem.read_u64(out).unwrap() as i64;
+                let negative = u32::from(wide < 0);
+                let value = if single {
+                    wide as u32
+                } else {
+                    u32::from(wide > 0)
+                };
+                let err = call!("_glGetError");
+                println!("TRACE_IOS family=gles case=es3_queries_wide{api}_{i:02} value={value},{negative},0,0,{err}");
+            }
+        }
+        send!(ctx, "release");
+    }
+    call!("_glGetIntegerv", gl::NUM_EXTENSIONS, out);
+    let count = s.mem.read_u32(out).unwrap();
+    let first = call!("_glGetStringi", gl::EXTENSIONS, 0);
+    let last = call!("_glGetStringi", gl::EXTENSIONS, count.wrapping_sub(1));
+    // SAFETY: Only pass non-null strings from glGetStringi on this live
+    // native context. Extension text is stable but pointer identity need not be.
+    unsafe fn same_extension(a: u64, b: u64) -> bool {
+        use std::ffi::CStr;
+        if a == 0 || b == 0 {
+            return false;
+        }
+        let a = unsafe { CStr::from_ptr(a as *const _) };
+        !a.is_empty() && a == unsafe { CStr::from_ptr(b as *const _) }
+    }
+    let again = call!("_glGetStringi", gl::EXTENSIONS, 0);
+    let same = unsafe { same_extension(first, again) };
+    let err = call!("_glGetError");
+    println!(
+        "TRACE_IOS family=gles case=es3_queries_indexed value={},{},{},{},{err}",
+        u32::from(count > 0),
+        u32::from(first != 0),
+        u32::from(last != 0),
+        u32::from(same)
+    );
+    for (name, key, index, valid) in [
+        ("index_end", gl::EXTENSIONS, count, false),
+        ("index_name", gl::VENDOR, 0, false),
+        ("recover", gl::EXTENSIONS, 0, true),
+    ] {
+        let ptr = call!("_glGetStringi", key, index);
+        let cmp = u32::from(if valid {
+            unsafe { same_extension(first, ptr) }
+        } else {
+            ptr == 0
+        });
+        let err = call!("_glGetError");
+        println!("TRACE_IOS family=gles case=es3_queries_{name} value={cmp},0,0,0,{err}");
+    }
+    assert_eq!(send!(class, "setCurrentContext:", 0), 1);
+    Ok(())
+}

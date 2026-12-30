@@ -8,6 +8,7 @@
 #import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES3/glext.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #pragma clang diagnostic push
@@ -22,6 +23,12 @@ static void gles3_result(const char *name, uint32_t a, uint32_t b, uint32_t c, u
 #include "es3_layers.inc"
 #include "es3_feedback.inc"
 #include "es3_threads.inc"
+#include "es3_sharing.inc"
+#include "es3_uniforms.inc"
+#include "es3_msaa.inc"
+#include "es3_queries.inc"
+#include "es3_values.inc"
+#include "es3_compressed.inc"
 
 static void probe_context(void) {
     EAGLContext *saved = [EAGLContext currentContext];
@@ -130,5 +137,11 @@ void probe_es3(void) {
     probe_es3_layers();
     probe_es3_feedback();
     probe_es3_threads();
+    probe_es3_sharing();
+    probe_es3_uniforms();
+    probe_es3_msaa();
+    probe_es3_queries();
+    probe_es3_values();
+    probe_es3_compressed();
 }
 #pragma clang diagnostic pop

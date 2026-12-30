@@ -1,13 +1,16 @@
 """Synthetic parser fixtures only. Actual comparisons require device logs."""
 import contextlib
 import io
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from compare import (
-    SCOPE_COUNTS, ES3_COUNTS, ES2_COUNTS, LEGACY_COUNTS, PASS_CASES, PREVIOUS_COUNTS, SAMPLE_COUNTS,
-    compare_runtime, feedback_layout, main, runtime_trace, trace,
+    THREAD_COUNTS, SCOPE_COUNTS, ES3_COUNTS, ES2_COUNTS, LEGACY_COUNTS, PASS_CASES, PREVIOUS_COUNTS, SAMPLE_COUNTS,
+    BINARY_SUPPORT, BINARY_RESTORE, compare_runtime, feedback_layout, main, runtime_trace, trace,
 )
 
 
@@ -121,8 +124,36 @@ class TestTrace(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(rows, rows)  # Both traces renamed the same row.
 
+    def test_binary_capabilities_must_match_the_actual_reload(self):
+        ref = Path(__file__).with_name("ios-27.3-a20-pro.txt")
+        args = [str(self.log), "--ios", str(ref), "--runtime", "--require-current"]
+        rows = runtime_trace(ref, ios=True, require_current=True) | feedback_layout()
+        supported = {BINARY_SUPPORT: "1,1,1,0,0", BINARY_RESTORE: "1,9,1,0,0"}
+        unsupported = {BINARY_SUPPORT: "0,0,1,0,0", BINARY_RESTORE: "0,0,0,4294967295,0"}
+
+        def run(changes, flags=("--feedback-spec", "--binary-spec")):
+            self.log.write_text("\n".join(f"TRACE_IOS family={f} case={k} value={v}"
+                                          for (f, k), v in (rows | changes).items()))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                result = main([*args, *flags])
+            return result, out.getvalue()
+
+        self.assertEqual(run(unsupported)[0], 0)
+        self.assertEqual(run(supported, ["--feedback-spec"])[0], 1)
+        result, reported = run(supported)
+        self.assertEqual(result, 0)
+        self.assertIn("gles/es3_uniforms_binary_restore:", reported)
+        self.assertIn("program binary iOS=unsupported, guest=reloaded", reported)
+        for bad in ("0,9,1,0,0", "1,8,1,0,0", "1,9,0,0,0", "1,9,1,7,0", "1,9,1,0,1282",
+                    unsupported[BINARY_RESTORE]):
+            with self.subTest(row=bad), self.assertRaises(ValueError):
+                run(supported | {BINARY_RESTORE: bad})
+        with self.assertRaises(ValueError):
+            run(unsupported | {BINARY_RESTORE: supported[BINARY_RESTORE]})
+        self.assertEqual(run(supported | {("gles", "es3_sharing_delete"): "0,0,1,0,0"})[0], 1)
+
     def test_historical_runtime_not_accepted_as_current(self):
-        for counts in (LEGACY_COUNTS, PREVIOUS_COUNTS, ES2_COUNTS, ES3_COUNTS, SCOPE_COUNTS):
+        for counts in (LEGACY_COUNTS, PREVIOUS_COUNTS, ES2_COUNTS, ES3_COUNTS, SCOPE_COUNTS, THREAD_COUNTS):
             with self.subTest(counts=counts):
                 rows = [f"TRACE_IOS family={family} case=case_{i} value=1"
                         for family, count in counts.items() for i in range(count)]
@@ -139,7 +170,8 @@ class TestTrace(unittest.TestCase):
         values = runtime_trace(ref, ios=True, require_current=True)
         text = ref.read_text()
         for group, count in (("context", 9), ("draw", 32), ("transfer", 42), ("layers", 32), ("scope", 12),
-                             ("feedback", 40), ("threads", 20)):
+                             ("feedback", 40), ("threads", 20), ("sharing", 16), ("uniforms", 22),
+                             ("msaa", 8), ("queries", 44), ("values", 10), ("compressed", 8)):
             prefix = f"TRACE_IOS family=gles case=es3_{group}_"
             rows = [row for row in text.splitlines() if row.startswith(prefix)]
             self.assertEqual(len(rows), count, group)
@@ -147,6 +179,50 @@ class TestTrace(unittest.TestCase):
                 with self.subTest(group=group, row=replacement), self.assertRaises(ValueError):
                     self.log.write_text(text.replace(rows[0] + "\n", replacement + "\n"))
                     compare_runtime(self.log, values)
+
+    def test_query_indices_identify_the_same_state_on_each_device(self):
+        here = Path(__file__).resolve().parent
+        ios = (here / "es3_queries.inc").read_text().split("const GLenum keys[] = {")[1].split("};")[0]
+        guest = (here.parents[1] / "src/arm64_session/fidelity_eagl.rs").read_text()
+        guest = guest.split("fn check_queries(")[1].split("let keys = [")[1].split("];")[0]
+        keys = re.findall(r"GL_(\w+),", ios)
+        self.assertEqual(keys, re.findall(r"gl::(\w+),", guest))
+        self.assertEqual(len(set(keys)), 18)
+
+    @unittest.skipUnless(shutil.which("xcrun"), "requires the iPhoneOS SDK headers")
+    def test_es3_core_entry_points_have_probes_on_both_sides(self):
+        # Static coverage only. An implementation may advertise no binary formats.
+        sdk = subprocess.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
+                             capture_output=True, text=True)
+        if sdk.returncode:
+            self.skipTest("iPhoneOS SDK unavailable")
+        headers = Path(sdk.stdout.strip()) / "System/Library/Frameworks/OpenGLES.framework/Headers"
+
+        def core(api):
+            text = (headers / api / "gl.h").read_text()
+            return set(re.findall(r"\b(gl[A-Z]\w+)\s*\(", text))
+
+        added = core("ES3") - core("ES2")
+        self.assertGreaterEqual(len(added), 104)
+        here = Path(__file__).resolve().parent
+        src = here.parents[1] / "src"
+        ios = [here / "es3.m", *here.glob("es3_*.inc")]
+        guest = [*src.glob("gles64/es3_*.rs"), src / "arm64_session/fidelity_eagl.rs",
+                 src / "arm64_session/fidelity_threads.rs",
+                 *src.glob("arm64_session/fidelity_threads/*.rs")]
+        for platform, paths in (("iOS", ios), ("guest", guest)):
+            code = "\n".join(path.read_text() for path in paths)
+            code = re.sub(r"//[^\n]*|/\*.*?\*/|imports!\s*\{[^}]*\}", "", code, flags=re.S)
+            with self.subTest(platform=platform):
+                self.assertEqual(added - set(re.findall(r"\b_?(gl[A-Z]\w+)\b", code)), set())
+
+    def test_instruction_labels_follow_every_store(self):
+        source = Path(__file__).with_name("instructions.s").read_text()
+        labels = source.split('.asciz "')[-1].split('"')[0].split(',')
+        stores = re.findall(r'str \w+, \[x0\], #8\s*// (\w+)', source)
+        self.assertEqual(stores, labels)
+        self.assertEqual(len(stores), len(set(labels)))
+        self.assertEqual(len(labels) * source.count(".quad "), SAMPLE_COUNTS["insn"])
 
     def test_instruction_rows_require_complete_unique_matching_cases(self):
         ref = Path(__file__).with_name("ios-27.3-a20-pro.txt")
