@@ -353,7 +353,12 @@ pub enum GLESImplementation {
 }
 impl GLESImplementation {
     /// List of OpenGL ES 1.1 implementations in order of preference.
-    pub const GLES1_IMPLEMENTATIONS: &'static [Self] = &[Self::GLES1Native, Self::GLES1OnGL2];
+    pub const GLES1_IMPLEMENTATIONS: &'static [Self] = &[
+        Self::GLES1Native,
+        #[cfg(target_os = "android")]
+        Self::GLES1OnGLES2,
+        Self::GLES1OnGL2,
+    ];
     /// Convert from short name used for command-line arguments. Returns [Err]
     /// if name is not recognized..
     pub fn from_short_name(name: &str) -> Result<Self, ()> {
@@ -567,7 +572,7 @@ pub fn create_gles3_ctx(env: &mut Environment) -> Box<dyn GLESContext> {
 /// functions not inside a coroutine that can't use [Environment].
 pub fn create_gles1_ctx_no_parent_stack(
     window: &mut crate::window::Window,
-    options: &crate::options::Options,
+    options: &mut crate::options::Options,
 ) -> Result<Box<dyn GLESContext>, String> {
     assert!(window.on_main_stack());
     log!("Creating an OpenGL ES 1.1 context:");
@@ -577,34 +582,31 @@ pub fn create_gles1_ctx_no_parent_stack(
     let forced = std::env::var("POMEHLE_FORCE_GLES1")
         .ok()
         .and_then(|name| GLESImplementation::from_short_name(&name).ok());
-    let forced_list: [GLESImplementation; 1] = match forced {
-        Some(impl_) => [impl_],
-        None => [GLESImplementation::GLES1OnGL2],
-    };
-    // When the host GLES stack is ANGLE (the bundled default on Android),
-    // ANGLE implements ES 1.1 natively (libGLESv1_CM_angle) so the native path
-    // is preferred; the ES 1.1-on-ES 2.0 translator stays as a fallback and
-    // the desktop-GL backend is last, since ANGLE has no desktop-GL support.
-    let using_angle = std::env::var("SDL_VIDEO_EGL_DRIVER")
-        .map(|driver| driver.contains("angle"))
-        .unwrap_or(false);
-    let list: &[GLESImplementation] = match forced {
-        Some(_) => &forced_list[..],
-        None => match options.gles1_implementation {
-            Some(ref preference) => std::slice::from_ref(preference),
-            None if using_angle => &[
-                GLESImplementation::GLES1Native,
-                GLESImplementation::GLES1OnGL2,
-            ],
-            None => GLESImplementation::GLES1_IMPLEMENTATIONS,
-        },
-    };
+    let preference = forced.or(options.gles1_implementation);
+    let list = preference.as_ref().map_or(
+        GLESImplementation::GLES1_IMPLEMENTATIONS,
+        std::slice::from_ref,
+    );
+    let auto_android = cfg!(target_os = "android") && preference.is_none();
     let mut failures = Vec::new();
-    for implementation in list {
+    for &implementation in list {
         let description = implementation.description();
         log!("Trying: {}", description);
-        match implementation.construct(window) {
+        let result = implementation.construct(window).and_then(|mut ctx| {
+            if auto_android && matches!(implementation, GLESImplementation::GLES1Native) {
+                // A successful EGL context can still expose nonfunctional OES
+                // entry points on Android emulators. Test before any guest GL.
+                gles1_native::probe_framebuffer(ctx.make_current(window).as_mut())?;
+            }
+            Ok(ctx)
+        });
+        match result {
             Ok(ctx) => {
+                if auto_android {
+                    // All later contexts (including sharegroups) must agree
+                    // with the backend selected for the window.
+                    options.gles1_implementation = Some(implementation);
+                }
                 log!("=> Success!");
                 return Ok(ctx);
             }

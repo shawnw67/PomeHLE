@@ -187,6 +187,18 @@ struct TranslatorState {
 }
 
 impl TranslatorState {
+    // These fixed-function limits have no corresponding ES 2.0 queries.
+    // Forwarding them to the host leaves the guest's output uninitialized.
+    fn fixed_function_limit(&self, pname: GLenum) -> Option<GLint> {
+        match pname {
+            es1::MAX_TEXTURE_UNITS => Some(MAX_TEXTURE_UNITS as GLint),
+            es1::MAX_LIGHTS => Some(self.lights.len() as GLint),
+            es1::MAX_CLIP_PLANES => Some(self.clip_planes.len() as GLint),
+            es1::MAX_PALETTE_MATRICES_OES => Some(MAX_PALETTE_MATRICES as GLint),
+            _ => None,
+        }
+    }
+
     fn new() -> Self {
         Self {
             modelview: MatrixState::new(),
@@ -1297,6 +1309,10 @@ impl GLES for GLES1OnGLES2<'_> {
         gl::GetString(name)
     }
     unsafe fn GetBooleanv(&mut self, pname: GLenum, params: *mut GLboolean) {
+        if let Some(limit) = self.state.fixed_function_limit(pname) {
+            *params = (limit != 0) as GLboolean;
+            return;
+        }
         match pname {
             es1::TEXTURE_2D => {
                 *params = if self.state.texture_enabled[self.state.active_texture] {
@@ -1360,6 +1376,10 @@ impl GLES for GLES1OnGLES2<'_> {
         }
     }
     unsafe fn GetFloatv(&mut self, pname: GLenum, params: *mut GLfloat) {
+        if let Some(limit) = self.state.fixed_function_limit(pname) {
+            *params = limit as GLfloat;
+            return;
+        }
         match pname {
             es1::MODELVIEW_MATRIX => params.copy_from(self.state.modelview.current.as_ptr(), 16),
             es1::PROJECTION_MATRIX => params.copy_from(self.state.projection.current.as_ptr(), 16),
@@ -1682,6 +1702,10 @@ impl GLES for GLES1OnGLES2<'_> {
     }
     unsafe fn GetFixedv(&mut self, pname: GLenum, params: *mut GLfixed) {
         if params.is_null() {
+            return;
+        }
+        if let Some(limit) = self.state.fixed_function_limit(pname) {
+            *params = float_to_fixed(limit as GLfloat);
             return;
         }
         let count = if matches!(
@@ -2944,6 +2968,10 @@ impl GLES for GLES1OnGLES2<'_> {
         if params.is_null() {
             return;
         }
+        if let Some(limit) = self.state.fixed_function_limit(pname) {
+            *params = limit;
+            return;
+        }
         match pname {
             es1::VIEWPORT => params.copy_from(self.state.viewport.as_ptr(), 4),
             es1::TEXTURE_CROP_RECT_OES => {
@@ -2967,7 +2995,6 @@ impl GLES for GLES1OnGLES2<'_> {
                     gl::FALSE as GLint
                 }
             }
-            es1::MAX_PALETTE_MATRICES_OES => *params = MAX_PALETTE_MATRICES as GLint,
             _ => gl::GetIntegerv(pname, params),
         }
     }
@@ -4319,6 +4346,40 @@ impl GLES1OnGLES2<'_> {
         }
         if index == ATTR_POSITION {
             log_once!("GLES1-on-GLES2: uploaded client-side vertex arrays to a host VBO for GLES2 compatibility");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_function_limits_do_not_require_a_host_query() {
+        let mut gl = GLES1OnGLES2 {
+            state: &mut TranslatorState::new(),
+            _gl_lifetime: PhantomData,
+        };
+        for (name, expected) in [
+            (es1::MAX_TEXTURE_UNITS, MAX_TEXTURE_UNITS),
+            (es1::MAX_LIGHTS, 8),
+            (es1::MAX_CLIP_PLANES, 6),
+            (es1::MAX_PALETTE_MATRICES_OES, MAX_PALETTE_MATRICES),
+        ] {
+            let mut integer = -1;
+            let mut float = -1.0;
+            let mut boolean = gl::FALSE;
+            let mut fixed = [-1; 4];
+            unsafe {
+                gl.GetIntegerv(name, &mut integer);
+                gl.GetFloatv(name, &mut float);
+                gl.GetBooleanv(name, &mut boolean);
+                gl.GetFixedv(name, fixed.as_mut_ptr());
+            }
+            assert_eq!(integer, expected as GLint);
+            assert_eq!(float, expected as GLfloat);
+            assert_eq!(boolean, gl::TRUE);
+            assert_eq!(fixed, [(expected as GLfixed) << 16, -1, -1, -1]);
         }
     }
 }

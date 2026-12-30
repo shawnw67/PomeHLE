@@ -86,6 +86,69 @@ const GL_RGB5_A1_OES: GLenum = 0x8057;
 const GL_RGB565_OES: GLenum = 0x8D62;
 const GL_MAX_RENDERBUFFER_SIZE_OES: GLenum = 0x84E8;
 
+/// Run only on a fresh, current Android ES 1.1 context. Exercise the same
+/// color/depth path as EAGL, including the existing format fallbacks.
+pub(super) fn probe_framebuffer(gl: &mut dyn GLES) -> Result<(), String> {
+    if !(gles11::GenFramebuffersOES::is_loaded()
+        && gles11::GenRenderbuffersOES::is_loaded()
+        && gles11::BindFramebufferOES::is_loaded()
+        && gles11::BindRenderbufferOES::is_loaded()
+        && gles11::RenderbufferStorageOES::is_loaded()
+        && gles11::FramebufferRenderbufferOES::is_loaded()
+        && gles11::CheckFramebufferStatusOES::is_loaded()
+        && gles11::GetFramebufferAttachmentParameterivOES::is_loaded()
+        && gles11::DeleteFramebuffersOES::is_loaded()
+        && gles11::DeleteRenderbuffersOES::is_loaded())
+    {
+        return Err("Missing OES framebuffer functions".into());
+    }
+
+    check_framebuffer_support(gl)
+}
+
+fn check_framebuffer_support(gl: &mut dyn GLES) -> Result<(), String> {
+    use gles11::{FRAMEBUFFER_OES as FBO, RENDERBUFFER_OES as RBO};
+    let mut framebuffer = 0;
+    let mut buffers = [0; 2];
+    // SAFETY: the context starts with both bindings zero. The arrays hold
+    // exactly the requested names, and deleting zero names is a no-op.
+    unsafe {
+        gl.GenFramebuffersOES(1, &mut framebuffer);
+        gl.GenRenderbuffersOES(2, buffers.as_mut_ptr());
+        let [color, depth] = buffers;
+        let status = if framebuffer == 0 || color == 0 || depth == 0 || color == depth {
+            0
+        } else {
+            gl.BindFramebufferOES(FBO, framebuffer);
+            for (rb, attachment, format) in [
+                (color, gles11::COLOR_ATTACHMENT0_OES, GL_RGBA8_OES),
+                (
+                    depth,
+                    gles11::DEPTH_ATTACHMENT_OES,
+                    GL_DEPTH_COMPONENT16_OES,
+                ),
+            ] {
+                gl.BindRenderbufferOES(RBO, rb);
+                gl.RenderbufferStorageOES(RBO, format, 16, 16);
+                gl.FramebufferRenderbufferOES(FBO, attachment, RBO, rb);
+            }
+            let status = gl.CheckFramebufferStatusOES(FBO);
+            gl.BindRenderbufferOES(RBO, 0);
+            gl.BindFramebufferOES(FBO, 0);
+            status
+        };
+        gl.DeleteFramebuffersOES(1, &framebuffer);
+        gl.DeleteRenderbuffersOES(2, buffers.as_ptr());
+        let error = gl.GetError();
+        if status != gles11::FRAMEBUFFER_COMPLETE_OES || error != gles11::NO_ERROR {
+            return Err(format!(
+                "OES framebuffer probe failed (fbo={framebuffer}, color={color}, depth={depth}, status={status:#x}, error={error:#x})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Ordered fallback internal formats within the same attachment class when a
 /// host OpenGL ES 1.1 driver rejects the requested `glRenderbufferStorageOES`
 /// format or reports an incompatible FBO attachment combination.
@@ -2858,6 +2921,91 @@ pub(crate) unsafe fn check_pixel_alignment() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framebuffer_probe_requires_names_and_complete_attachments() {
+        #[derive(Default)]
+        struct Driver {
+            name: GLuint,
+            status: GLenum,
+            bound: GLuint,
+            renderbuffer: GLuint,
+            attachments: Vec<(GLenum, GLuint)>,
+            deleted: Vec<GLuint>,
+        }
+        impl GLES for Driver {
+            unsafe fn GenFramebuffersOES(&mut self, _: GLsizei, names: *mut GLuint) {
+                *names = self.name;
+            }
+            unsafe fn GenRenderbuffersOES(&mut self, n: GLsizei, names: *mut GLuint) {
+                assert_eq!(n, 2);
+                names.copy_from_nonoverlapping([2, 3].as_ptr(), 2);
+            }
+            unsafe fn BindFramebufferOES(&mut self, _: GLenum, name: GLuint) {
+                self.bound = name;
+            }
+            unsafe fn BindRenderbufferOES(&mut self, _: GLenum, name: GLuint) {
+                self.renderbuffer = name;
+            }
+            unsafe fn RenderbufferStorageOES(
+                &mut self,
+                _: GLenum,
+                _: GLenum,
+                _: GLsizei,
+                _: GLsizei,
+            ) {
+            }
+            unsafe fn FramebufferRenderbufferOES(
+                &mut self,
+                _: GLenum,
+                attachment: GLenum,
+                _: GLenum,
+                name: GLuint,
+            ) {
+                assert_eq!(self.bound, 1);
+                assert_eq!(self.renderbuffer, name);
+                self.attachments.push((attachment, name));
+            }
+            unsafe fn CheckFramebufferStatusOES(&mut self, _: GLenum) -> GLenum {
+                assert_eq!(
+                    self.attachments,
+                    [
+                        (gles11::COLOR_ATTACHMENT0_OES, 2),
+                        (gles11::DEPTH_ATTACHMENT_OES, 3)
+                    ]
+                );
+                self.status
+            }
+            unsafe fn DeleteFramebuffersOES(&mut self, _: GLsizei, names: *const GLuint) {
+                self.deleted.push(*names);
+            }
+            unsafe fn DeleteRenderbuffersOES(&mut self, n: GLsizei, names: *const GLuint) {
+                self.deleted
+                    .extend_from_slice(std::slice::from_raw_parts(names, n as usize));
+            }
+            unsafe fn GetError(&mut self) -> GLenum {
+                gles11::NO_ERROR
+            }
+        }
+        for (name, status, ok) in [
+            (0, gles11::FRAMEBUFFER_COMPLETE_OES, false),
+            (
+                1,
+                gles11::FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT_OES,
+                false,
+            ),
+            (1, gles11::FRAMEBUFFER_COMPLETE_OES, true),
+        ] {
+            let mut driver = Driver {
+                name,
+                status,
+                ..Default::default()
+            };
+            assert_eq!(check_framebuffer_support(&mut driver).is_ok(), ok);
+            assert_eq!((driver.bound, driver.renderbuffer), (0, 0));
+            assert_eq!(driver.deleted, [name, 2, 3]);
+        }
+    }
 
     #[test]
     fn fogf_fog_mode_is_normalized_only_for_known_modes() {

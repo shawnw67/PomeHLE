@@ -310,9 +310,11 @@ Graphics driver options:
 
         --gles1=gles1_on_gl2 will use PomeHLE's GLES1-on-GL2 layer.
         --gles1=gles1_native will use native OpenGL ES 1.1.
+        --gles1=gles1_on_gles2 translates OpenGL ES 1.1 to OpenGL ES 2.0.
 
         When this option isn't in use, PomeHLE will try each in order and use
-        the first one that works.
+        the first one that works. On Android, if native OpenGL ES 1.1 cannot
+        create a complete framebuffer, PomeHLE tries the ES 2.0 translator.
 
 Debugging options:
     --disable-direct-memory-access
