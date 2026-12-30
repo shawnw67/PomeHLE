@@ -79,9 +79,9 @@ public final class PomeHleTextEdit extends DummyEdit {
         int minWidth = Math.round(200 * density);
 
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xE8161A20);
-        bg.setCornerRadius(12 * density);
-        bg.setStroke(Math.max(2, Math.round(1.5f * density)), 0x99FFFFFF);
+        bg.setColor(0xF01C1C22);
+        bg.setCornerRadius(16 * density);
+        bg.setStroke(Math.max(1, Math.round(density)), 0x2EFFFFFF);
 
         TextView preview = new TextView(context);
         preview.setBackground(bg);
@@ -156,7 +156,7 @@ public final class PomeHleTextEdit extends DummyEdit {
             sb.append(sComposingText);
             int end = sb.length();
             sb.setSpan(new UnderlineSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sb.setSpan(new ForegroundColorSpan(0xFF9CD6FF), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new ForegroundColorSpan(0xFF64B5FF), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         int cursorStart = sb.length();
         sb.append("|");

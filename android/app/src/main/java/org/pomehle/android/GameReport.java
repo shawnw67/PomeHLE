@@ -12,14 +12,15 @@ import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
-import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
-import android.widget.CheckBox;
+import android.view.Gravity;
 import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
@@ -142,22 +143,30 @@ final class GameReport {
         description.setBackground(GameDialog.shape(activity, GameDialog.FIELD_BG, 14, GameDialog.BORDER));
         panel.content(description);
 
-        CheckBox attach = new CheckBox(activity);
+        final GameDialog.IosSwitch attachSwitch = new GameDialog.IosSwitch(activity, false);
         if (screenshot != null) {
-            attach.setText(R.string.pause_attach_screenshot);
-            attach.setTextColor(GameDialog.TEXT);
-            attach.setButtonTintList(ColorStateList.valueOf(GameDialog.ACCENT));
-            panel.content(attach);
+            LinearLayout attachRow = new LinearLayout(activity);
+            attachRow.setOrientation(LinearLayout.HORIZONTAL);
+            attachRow.setGravity(Gravity.CENTER_VERTICAL);
+            attachRow.setMinimumHeight(GameDialog.dp(activity, 50));
+            attachRow.setPadding(GameDialog.dp(activity, 14), GameDialog.dp(activity, 8),
+                GameDialog.dp(activity, 14), GameDialog.dp(activity, 8));
+            attachRow.setBackground(GameDialog.shape(activity, GameDialog.CARD, 14, 0x18FFFFFF));
+            attachRow.setFocusable(true);
+            attachRow.setOnClickListener(v -> attachSwitch.toggle());
+            TextView attachLabel = GameDialog.text(
+                activity, activity.getText(R.string.pause_attach_screenshot), 14.5f, GameDialog.TEXT);
+            attachRow.addView(attachLabel, new LinearLayout.LayoutParams(0, -2, 1));
+            attachRow.addView(attachSwitch, new LinearLayout.LayoutParams(-2, -2));
+            panel.content(attachRow);
         }
 
-        android.widget.TextView preview = GameDialog.button(
+        TextView preview = GameDialog.button(
             activity, activity.getText(R.string.pause_preview_log), false);
+        GameDialog.addPressFeedback(preview);
         preview.setOnClickListener(v -> {
             GameDialog logPanel = new GameDialog(activity, R.string.pause_preview_log);
-            android.widget.TextView text = GameDialog.text(activity, log, 12, GameDialog.MUTED);
-            text.setTypeface(android.graphics.Typeface.MONOSPACE);
-            text.setTextIsSelectable(true);
-            logPanel.content(text);
+            logPanel.codeBlock(log);
             logPanel.action(android.R.string.ok, true, null);
             logPanel.show();
         });
@@ -165,7 +174,7 @@ final class GameReport {
         panel.action(android.R.string.cancel, false, null);
         panel.action(R.string.pause_open_email, true, () ->
             share(activity, gameName, description.getText().toString(), log,
-                attach.isChecked() ? screenshot : null));
+                attachSwitch.isChecked() ? screenshot : null));
         presenter.accept(panel);
     }
 

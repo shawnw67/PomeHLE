@@ -255,4 +255,11 @@
     <string name="pause_report_no_mail">找不到邮件应用。可以复制 %1$s 并分享附件。</string>
     <string name="pause_copy_email">复制地址并分享</string>
     <string name="pause_attach_screenshot">附上游戏截图</string>
+
+    <string name="copy">复制</string>
+    <string name="copied">已复制到剪贴板。</string>
+    <string name="crash_title">游戏出错退出</string>
+    <string name="crash_subtitle">运行过程中遇到意外错误，已保存运行日志。</string>
+    <string name="crash_open_directory">打开目录</string>
+    <string name="crash_copy_error">复制错误信息</string>
 </resources>

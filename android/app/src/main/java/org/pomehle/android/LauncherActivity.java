@@ -6,10 +6,10 @@
 package org.pomehle.android;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -204,7 +204,6 @@ public class LauncherActivity extends Activity {
     private static final int SETTINGS_CARD = GameDialog.CARD;
     private static final int INK = GameDialog.TEXT;
     private static final int INK_DIM = GameDialog.MUTED;
-    private static final int WARNING = 0xFFFFC766;
 
     private static class App {
         String path;
@@ -523,9 +522,10 @@ public class LauncherActivity extends Activity {
             return false;
         }
         String log = new String(tail, StandardCharsets.UTF_8);
-        // Written by the panic hook (see src/lib.rs and src/environment.rs).
+        // Written by the panic hook or error exit (see src/lib.rs and src/environment.rs).
         return log.contains("Panic at ") || log.contains("Panic: ")
-            || log.contains("Register state immediately after panic");
+            || log.contains("Register state immediately after panic")
+            || log.contains("PomeHLE errored:");
     }
 
     // ---- UI ----
@@ -540,13 +540,6 @@ public class LauncherActivity extends Activity {
             == Configuration.ORIENTATION_LANDSCAPE;
     }
 
-    private Drawable buttonBackground(int color, float radius) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(color);
-        shape.setCornerRadius(radius);
-        return new RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), shape, null);
-    }
-
     private TextView makeButton(String title, boolean primary, View.OnClickListener onClick) {
         TextView button = new TextView(this);
         button.setText(title);
@@ -557,9 +550,51 @@ public class LauncherActivity extends Activity {
         button.setSingleLine(true);
         button.setPadding(dp(18), 0, dp(18), 0);
         button.setMinHeight(dp(44));
-        button.setBackground(buttonBackground(primary ? ACCENT : 0x2EFFFFFF, dp(22)));
+        button.setFocusable(true);
+        button.setBackground(GameDialog.buttonBackground(this,
+            primary ? ACCENT : 0x22FFFFFF,
+            primary ? 0x33FFFFFF : GameDialog.BORDER,
+            22));
+        GameDialog.addPressFeedback(button);
         button.setOnClickListener(onClick);
         return button;
+    }
+
+    /** Dark-glass notification banner matching the launcher's card hierarchy. */
+    private LinearLayout makeBanner(Drawable icon, int badgeFill, int badgeBorder,
+                                    String label, int fill, int border, int textColor,
+                                    View.OnClickListener onClick) {
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setPadding(dp(12), dp(10), dp(14), dp(10));
+        banner.setBackground(GameDialog.buttonBackground(this, fill, border, 16));
+        banner.setFocusable(true);
+        banner.setOnClickListener(onClick);
+        GameDialog.addPressFeedback(banner);
+
+        ImageView badge = new ImageView(this);
+        badge.setImageDrawable(icon);
+        badge.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        badge.setPadding(dp(7), dp(7), dp(7), dp(7));
+        badge.setBackground(GameDialog.shape(this, badgeFill, 15, badgeBorder));
+        badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(dp(30), dp(30));
+        badgeParams.setMarginEnd(dp(12));
+        banner.addView(badge, badgeParams);
+
+        TextView text = makeText(label, 14, textColor, true);
+        text.setMaxLines(2);
+        text.setEllipsize(TextUtils.TruncateAt.END);
+        banner.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+
+        ImageView arrow = new ImageView(this);
+        arrow.setImageDrawable(new LibraryIcon(Icon.NEXT, textColor));
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(dp(16), dp(16));
+        arrowParams.setMarginStart(dp(8));
+        banner.addView(arrow, arrowParams);
+        return banner;
     }
 
     private TextView makeText(String text, float sizeSp, int color, boolean bold) {
@@ -730,11 +765,12 @@ public class LauncherActivity extends Activity {
         syncSearchBarVisibility();
 
         if (lastRunCrashed()) {
-            TextView banner = makeText(getString(R.string.last_run_crashed), 14, 0xFF3A2A00, true);
-            banner.setGravity(Gravity.CENTER);
-            banner.setPadding(dp(14), dp(10), dp(14), dp(10));
-            banner.setBackground(buttonBackground(WARNING, dp(14)));
-            banner.setOnClickListener(v -> showLog());
+            LinearLayout banner = makeBanner(
+                new GameDialog.AlertDrawable(GameDialog.DANGER_TEXT, dp(2)),
+                0x36FF453A, GameDialog.DANGER_BORDER,
+                getString(R.string.last_run_crashed),
+                GameDialog.DANGER_SOFT, GameDialog.DANGER_BORDER, 0xFFFFE5E3,
+                v -> showLog());
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
             params.topMargin = dp(12);
             content.addView(banner, params);
@@ -1764,55 +1800,45 @@ public class LauncherActivity extends Activity {
         String[] choices = {getString(R.string.perf_choice_a), getString(R.string.perf_choice_b),
             getString(R.string.perf_choice_c), getString(R.string.perf_choice_d),
             getString(R.string.perf_view_reports), getString(R.string.perf_clear_reports)};
-        LinearLayout title = new LinearLayout(this);
-        title.setOrientation(LinearLayout.VERTICAL);
-        title.setPadding(dp(24), dp(20), dp(24), dp(10));
-        title.addView(makeText(getString(R.string.perf_title), 20, TEXT, true));
-        title.addView(makeText(getString(R.string.perf_description), 13, TEXT_DIM, false));
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setCustomTitle(title)
-            .setItems(choices, (dialog, which) -> {
-                if (which < modes.length) {
-                    launch(app, modes[which]);
-                } else if (which == modes.length) {
-                    showPerformanceReport();
-                } else {
-                    new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                        .setTitle(R.string.perf_clear_title)
-                        .setMessage(R.string.perf_clear_message)
-                        .setPositiveButton(R.string.clear, (d, w) -> {
-                            File report = new File(getBaseDir(), PERFORMANCE_REPORT);
-                            boolean cleared = !report.exists() || report.delete();
-                            Toast.makeText(this, cleared ? R.string.reports_cleared : R.string.clear_failed,
-                                Toast.LENGTH_SHORT).show();
-                        })
-                        .setNegativeButton(R.string.cancel, null).show();
-                }
-            })
-            .setNegativeButton(R.string.close, null).show();
+        GameDialog dialog = new GameDialog(this, R.string.perf_title);
+        dialog.message(getText(R.string.perf_description));
+        dialog.actionList(choices, choices.length - 1, which -> {
+            if (which < modes.length) {
+                launch(app, modes[which]);
+            } else if (which == modes.length) {
+                showPerformanceReport();
+            } else {
+                GameDialog confirm = new GameDialog(this, R.string.perf_clear_title);
+                confirm.message(getText(R.string.perf_clear_message));
+                confirm.action(R.string.cancel, false, null);
+                confirm.destructiveAction(R.string.clear, () -> {
+                    File report = new File(getBaseDir(), PERFORMANCE_REPORT);
+                    boolean cleared = !report.exists() || report.delete();
+                    Toast.makeText(this, cleared ? R.string.reports_cleared : R.string.clear_failed,
+                        Toast.LENGTH_SHORT).show();
+                });
+                confirm.show();
+            }
+        });
+        dialog.action(R.string.close, false, null);
+        dialog.show();
     }
 
     private void showAudioTests(final App app) {
         final String[] modes = {"original", "smooth-edges", "lower-volume"};
         String[] choices = {getString(R.string.audio_original), getString(R.string.audio_smooth_edges),
             getString(R.string.audio_lower_volume), getString(R.string.audio_view_report)};
-        LinearLayout title = new LinearLayout(this);
-        title.setOrientation(LinearLayout.VERTICAL);
-        title.setPadding(dp(24), dp(20), dp(24), dp(10));
-        title.addView(makeText(getString(R.string.audio_title), 20, TEXT, true));
-        title.addView(makeText(
-            getString(R.string.audio_description, getString(R.string.mark_noise)),
-            13, TEXT_DIM, false));
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setCustomTitle(title)
-            .setItems(choices, (dialog, which) -> {
-                if (which < modes.length) {
-                    launch(app, null, modes[which]);
-                } else {
-                    showPerformanceReport();
-                }
-            })
-            .setNegativeButton(R.string.close, null).show();
+        GameDialog dialog = new GameDialog(this, R.string.audio_title);
+        dialog.message(getString(R.string.audio_description, getString(R.string.mark_noise)));
+        dialog.actionList(choices, -1, which -> {
+            if (which < modes.length) {
+                launch(app, null, modes[which]);
+            } else {
+                showPerformanceReport();
+            }
+        });
+        dialog.action(R.string.close, false, null);
+        dialog.show();
     }
 
     private void showPerformanceReport() {
@@ -1883,39 +1909,106 @@ public class LauncherActivity extends Activity {
             new String(nativeCopyrightText(getAssets()), StandardCharsets.UTF_8), null, null);
     }
 
-    /** A full-screen dialog showing a long monospace text. */
+    /** A full-screen dark-glass viewer for logs, test reports, and notices. */
+    @SuppressWarnings("deprecation")
     private void showTextDialog(String title, String text, String extraButton, Runnable extra) {
-        final Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        final Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setBackgroundColor(GameDialog.SURFACE_SOLID);
-        int pad = dp(16);
-        layout.setPadding(pad, pad, pad, pad);
+        layout.setBackgroundColor(GameDialog.BG);
 
         LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.addView(makeText(title, 18, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
-        if (extraButton != null) {
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(40));
-            params.rightMargin = dp(10);
-            bar.addView(makeButton(extraButton, false, v -> extra.run()), params);
-        }
-        bar.addView(makeButton(getString(R.string.close), true, v -> dialog.dismiss()),
-            new LinearLayout.LayoutParams(-2, dp(40)));
-        layout.addView(bar);
+        bar.setPadding(dp(20), dp(14), dp(16), dp(12));
+        TextView heading = makeText(title, 20, TEXT, true);
+        heading.setMaxLines(1);
+        heading.setEllipsize(TextUtils.TruncateAt.END);
+        heading.setAccessibilityHeading(true);
+        bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
 
+        TextView copyBtn = makeButton(getString(R.string.copy), false, v -> {
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText(title, text));
+                Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
+            }
+        });
+        copyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        copyBtn.setPadding(dp(14), 0, dp(14), 0);
+        copyBtn.setMinHeight(dp(36));
+        LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(-2, dp(36));
+        copyParams.setMarginStart(dp(10));
+        bar.addView(copyBtn, copyParams);
+
+        if (extraButton != null) {
+            TextView extraBtn = makeButton(extraButton, true, v -> extra.run());
+            extraBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            extraBtn.setPadding(dp(14), 0, dp(14), 0);
+            extraBtn.setMinHeight(dp(36));
+            LinearLayout.LayoutParams extraParams = new LinearLayout.LayoutParams(-2, dp(36));
+            extraParams.setMarginStart(dp(8));
+            bar.addView(extraBtn, extraParams);
+        }
+
+        ImageView close = iconButton(new LibraryIcon(Icon.CLOSE, TEXT_DIM), R.string.close,
+            Glass.NEUTRAL, v -> dialog.dismiss());
+        close.setPadding(dp(10), dp(10), dp(10), dp(10));
+        GameDialog.addPressFeedback(close);
+        LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(dp(36), dp(36));
+        closeParams.setMarginStart(dp(8));
+        bar.addView(close, closeParams);
+        layout.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+
+        FrameLayout cardWrap = new FrameLayout(this);
+        cardWrap.setPadding(dp(16), 0, dp(16), dp(16));
         ScrollView scroll = new ScrollView(this);
-        TextView body = makeText(text, 12, 0xE6FFFFFF, false);
+        scroll.setBackground(GameDialog.shape(this, GameDialog.CARD, 20, GameDialog.BORDER));
+        scroll.setClipToOutline(true);
+        scroll.setClipToPadding(false);
+        scroll.setPadding(dp(16), dp(14), dp(16), dp(14));
+        TextView body = makeText(text, 12.5f, 0xE6FFFFFF, false);
         body.setTypeface(Typeface.MONOSPACE);
-        body.setPadding(0, dp(12), 0, dp(12));
-        scroll.addView(body);
-        layout.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        body.setLineSpacing(dp(3), 1f);
+        body.setTextIsSelectable(true);
+        scroll.addView(body, new ViewGroup.LayoutParams(-1, -2));
+        cardWrap.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+        layout.addView(cardWrap, new LinearLayout.LayoutParams(-1, 0, 1));
         if (extra != null) {
             // Logs are most useful from the end.
             scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
         }
 
         dialog.setContentView(layout);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setLayout(-1, -1);
+            window.setStatusBarColor(Color.TRANSPARENT);
+            window.setNavigationBarColor(Color.TRANSPARENT);
+            window.setNavigationBarContrastEnforced(false);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false);
+                layout.setOnApplyWindowInsetsListener((view, insets) -> {
+                    Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout());
+                    view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+                    return insets;
+                });
+            } else {
+                window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+                layout.setOnApplyWindowInsetsListener((view, insets) -> {
+                    view.setPadding(
+                        insets.getSystemWindowInsetLeft(),
+                        insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),
+                        insets.getSystemWindowInsetBottom());
+                    return insets;
+                });
+            }
+        }
         dialog.show();
     }
 
@@ -2813,39 +2906,39 @@ public class LauncherActivity extends Activity {
     // ---- PSP saves (Monster Hunter Portable 2nd G, Freedom Unite) ----
 
     private void confirmImportPspSave(final App app) {
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle(getString(R.string.import_psp_save_title, app.name))
-            .setMessage(getString(R.string.import_psp_save_message, SAVE_BACKUPS_DIR))
-            .setPositiveButton(R.string.choose_folder, (dialog, which) -> {
-                saveBundleId = app.bundleId;
-                saveAppName = app.name;
-                try {
-                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),
-                        REQUEST_IMPORT_PSP_SAVE_FOLDER);
-                } catch (ActivityNotFoundException | SecurityException e) {
-                    Toast.makeText(this, R.string.no_file_picker, Toast.LENGTH_LONG).show();
-                }
-            })
-            .setNeutralButton(R.string.choose_files, (dialog, which) -> {
-                saveBundleId = app.bundleId;
-                saveAppName = app.name;
-                Intent[] attempts = {new Intent(Intent.ACTION_OPEN_DOCUMENT),
-                                     new Intent(Intent.ACTION_GET_CONTENT)};
-                for (Intent intent : attempts) {
-                    intent.addCategory(Intent.CATEGORY_OPENABLE);
-                    intent.setType("*/*");
-                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                    try {
-                        startActivityForResult(intent, REQUEST_IMPORT_PSP_SAVE_FILES);
-                        return;
-                    } catch (ActivityNotFoundException | SecurityException e) {
-                        // Try the next one.
-                    }
-                }
+        GameDialog dialog = new GameDialog(this, getString(R.string.import_psp_save_title, app.name));
+        dialog.message(getString(R.string.import_psp_save_message, SAVE_BACKUPS_DIR));
+        dialog.setStackedActions(true);
+        dialog.action(R.string.choose_folder, true, () -> {
+            saveBundleId = app.bundleId;
+            saveAppName = app.name;
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),
+                    REQUEST_IMPORT_PSP_SAVE_FOLDER);
+            } catch (ActivityNotFoundException | SecurityException e) {
                 Toast.makeText(this, R.string.no_file_picker, Toast.LENGTH_LONG).show();
-            })
-            .setNegativeButton(R.string.cancel, null)
-            .show();
+            }
+        });
+        dialog.action(R.string.choose_files, false, () -> {
+            saveBundleId = app.bundleId;
+            saveAppName = app.name;
+            Intent[] attempts = {new Intent(Intent.ACTION_OPEN_DOCUMENT),
+                                 new Intent(Intent.ACTION_GET_CONTENT)};
+            for (Intent intent : attempts) {
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                try {
+                    startActivityForResult(intent, REQUEST_IMPORT_PSP_SAVE_FILES);
+                    return;
+                } catch (ActivityNotFoundException | SecurityException e) {
+                    // Try the next one.
+                }
+            }
+            Toast.makeText(this, R.string.no_file_picker, Toast.LENGTH_LONG).show();
+        });
+        dialog.action(R.string.cancel, false, null);
+        dialog.show();
     }
 
     /// Finds MHP2NDG.BIN and PARAM.SFO in a chosen folder (or in one of its
@@ -3017,13 +3110,20 @@ public class LauncherActivity extends Activity {
                     deleteRecursively(staging);
                     Toast.makeText(this, failure, Toast.LENGTH_LONG).show();
                 } else if (fromId != null && !fromId.equals(bundleId)) {
-                    new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                        .setTitle(R.string.save_mismatch_title)
-                        .setMessage(getString(R.string.save_mismatch_message, fromId, name, bundleId))
-                        .setPositiveButton(R.string.import_anyway,
-                            (d, w) -> applySave(staging, bundleId, name))
-                        .setNegativeButton(R.string.cancel, (d, w) -> deleteRecursively(staging))
-                        .show();
+                    final boolean[] accepted = {false};
+                    GameDialog dialog = new GameDialog(this, getString(R.string.save_mismatch_title), true);
+                    dialog.message(getString(R.string.save_mismatch_message, fromId, name, bundleId));
+                    dialog.action(R.string.cancel, false, null);
+                    dialog.destructiveAction(R.string.import_anyway, () -> {
+                        accepted[0] = true;
+                        applySave(staging, bundleId, name);
+                    });
+                    dialog.dialog.setOnDismissListener(d -> {
+                        if (!accepted[0]) {
+                            deleteRecursively(staging);
+                        }
+                    });
+                    dialog.show();
                 } else {
                     applySave(staging, bundleId, name);
                 }
@@ -3307,13 +3407,14 @@ public class LauncherActivity extends Activity {
         if (update == null || update.version.equals(ignored)) {
             return;
         }
-        TextView banner = makeText(getString(R.string.update_banner, update.version), 14, TEXT, true);
-        banner.setGravity(Gravity.CENTER);
-        banner.setPadding(dp(14), dp(10), dp(14), dp(10));
-        banner.setBackground(buttonBackground(ACCENT, dp(12)));
-        banner.setOnClickListener(v -> showUpdateDialog());
+        LinearLayout banner = makeBanner(
+            new LibraryIcon(Icon.UPDATE, GameDialog.ACCENT_FOCUS),
+            0x300A84FF, 0x550A84FF,
+            getString(R.string.update_banner, update.version),
+            0x220A84FF, 0x4D0A84FF, TEXT,
+            v -> showUpdateDialog());
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, -2);
-        params.topMargin = dp(14);
+        params.topMargin = dp(12);
         updateSlot.addView(banner, params);
     }
 
@@ -3358,7 +3459,7 @@ public class LauncherActivity extends Activity {
         dialog.show();
     }
 
-    private enum Icon { ADD, CLOSE, SEARCH, FILTER, STAR, STAR_FILLED, PLAY, MORE, NEXT, GAME }
+    private enum Icon { ADD, CLOSE, SEARCH, FILTER, STAR, STAR_FILLED, PLAY, MORE, NEXT, GAME, UPDATE }
 
     private static class LibraryIcon extends Drawable {
         private final Icon icon;
@@ -3441,6 +3542,11 @@ public class LauncherActivity extends Activity {
                 case NEXT:
                     canvas.drawLine(9, 5, 16, 12, paint);
                     canvas.drawLine(16, 12, 9, 19, paint);
+                    break;
+                case UPDATE:
+                    canvas.drawLine(12, 18, 12, 6, paint);
+                    canvas.drawLine(7, 11, 12, 6, paint);
+                    canvas.drawLine(17, 11, 12, 6, paint);
                     break;
             }
             canvas.restore();

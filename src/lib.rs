@@ -487,7 +487,31 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
 
     #[cfg(any(target_os = "macos", target_os = "android"))]
     if arm64_session::Arm64Session::experimental_enabled() && bundle_has_arm64(&bundle_path) {
-        return arm64_window::run(&bundle_path, &mut options);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            arm64_window::run(&bundle_path, &mut options)
+        }));
+        return match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                if options.popup_errors {
+                    window::show_error_messagebox(None, e.as_str());
+                }
+                Err(e)
+            }
+            Err(e) => {
+                if options.popup_errors {
+                    let error_string = if let Some(s) = e.downcast_ref::<&str>() {
+                        s
+                    } else if let Some(s) = e.downcast_ref::<String>() {
+                        s
+                    } else {
+                        "(non-string payload)"
+                    };
+                    window::show_error_messagebox(None, error_string);
+                }
+                std::panic::resume_unwind(e)
+            }
+        };
     }
 
     if required_device_capabilities.contains(&"opengles-2")

@@ -8,24 +8,27 @@
  */
 package org.pomehle.android;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.util.SparseArray;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Toast;
 import android.widget.TextView;
 import android.widget.RelativeLayout;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 
 import java.io.File;
 import java.util.HashSet;
@@ -162,18 +165,17 @@ public class MainActivity extends SDLActivity {
         final float density = getResources().getDisplayMetrics().density;
         TextView marker = new TextView(this);
         marker.setText(R.string.mark_noise);
-        marker.setTextColor(Color.WHITE);
+        marker.setTextColor(GameDialog.TEXT);
         marker.setTextSize(12);
         marker.setTypeface(Typeface.DEFAULT_BOLD);
-        marker.setPadding((int) (12 * density), (int) (7 * density),
-            (int) (12 * density), (int) (7 * density));
+        marker.setPadding((int) (14 * density), (int) (7 * density),
+            (int) (14 * density), (int) (7 * density));
         marker.setFocusable(false);
         marker.setSoundEffectsEnabled(false);
         marker.setHapticFeedbackEnabled(false);
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(0xAA20252B);
-        background.setCornerRadius(16 * density);
-        marker.setBackground(background);
+        marker.setBackground(GameDialog.shape(this, 0xCC16161A, 16, GameDialog.BORDER));
+        marker.setElevation(4 * density);
+        GameDialog.addPressFeedback(marker);
         marker.setOnClickListener(v -> {
             nativeMarkAudioNoise();
             Toast.makeText(this, R.string.noise_marked, Toast.LENGTH_LONG).show();
@@ -181,8 +183,151 @@ public class MainActivity extends SDLActivity {
         RelativeLayout.LayoutParams params = new RelativeLayout.LayoutParams(-2, -2);
         params.addRule(RelativeLayout.ALIGN_PARENT_TOP);
         params.addRule(RelativeLayout.CENTER_HORIZONTAL);
-        params.topMargin = (int) (8 * density);
+        int topMargin = (int) (10 * density);
+        WindowInsets insets = mLayout.getRootWindowInsets();
+        if (insets != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                && insets.getDisplayCutout() != null) {
+            topMargin = Math.max(topMargin, insets.getDisplayCutout().getSafeInsetTop());
+        }
+        params.topMargin = topMargin;
         mLayout.addView(marker, params);
+    }
+
+    /**
+     * Replaces SDL's stock system AlertDialog for crash/error popups and
+     * in-game alert boxes with PomeHLE's unified dark-glass {@link GameDialog}.
+     */
+    @Override
+    protected void messageboxCreateAndShow(Bundle args) {
+        if (isFinishing() || isDestroyed()) {
+            synchronized (messageboxSelection) {
+                messageboxSelection.notify();
+            }
+            return;
+        }
+        final int flags = args.getInt("flags", 0);
+        final boolean isError = (flags & 0x00000010) != 0; // SDL_MESSAGEBOX_ERROR
+        final String rawTitle = args.getString("title", "");
+        final String rawMessage = args.getString("message", "");
+        final int[] buttonFlags = args.getIntArray("buttonFlags");
+        final int[] buttonIds = args.getIntArray("buttonIds");
+        final String[] buttonTexts = args.getStringArray("buttonTexts");
+
+        final String crashPrefix = "PomeHLE crashed with the following error: ";
+        final boolean isCrashDialog = isError
+            && ("PomeHLE crashed!".equals(rawTitle) || rawMessage.startsWith(crashPrefix));
+        final String displayTitle = isCrashDialog
+            ? getString(R.string.crash_title)
+            : (rawTitle.isEmpty() ? BuildConfig.APP_NAME : rawTitle);
+        final String detailText = rawMessage.startsWith(crashPrefix)
+            ? rawMessage.substring(crashPrefix.length()).trim()
+            : rawMessage;
+
+        final GameDialog panel = new GameDialog(this, displayTitle, isError);
+        if (isError) {
+            if (isCrashDialog) {
+                panel.message(getString(R.string.crash_subtitle));
+            }
+            if (!detailText.isEmpty()) {
+                panel.codeBlock(detailText);
+                TextView copyBtn = GameDialog.button(
+                    this, getString(R.string.crash_copy_error), false);
+                GameDialog.addPressFeedback(copyBtn);
+                copyBtn.setOnClickListener(v -> {
+                    ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+                    if (clipboard != null) {
+                        clipboard.setPrimaryClip(ClipData.newPlainText("PomeHLE error", detailText));
+                        Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
+                    }
+                });
+                panel.content(copyBtn);
+            }
+        } else if (!rawMessage.isEmpty()) {
+            panel.message(rawMessage);
+        }
+
+        final int count = buttonTexts != null && buttonIds != null
+            ? Math.min(buttonTexts.length, buttonIds.length)
+            : 0;
+        if (count > 2) {
+            panel.setStackedActions(true);
+        }
+
+        final SparseArray<View> keyMapping = new SparseArray<>();
+        int defaultPrimary = -1;
+        for (int i = 0; i < count; i++) {
+            int bFlag = (buttonFlags != null && i < buttonFlags.length) ? buttonFlags[i] : 0;
+            if ((bFlag & 0x00000001) != 0) {
+                defaultPrimary = i;
+                break;
+            }
+        }
+        if (defaultPrimary < 0 && count > 0) {
+            defaultPrimary = count - 1;
+        }
+
+        for (int i = 0; i < count; i++) {
+            final int id = buttonIds[i];
+            final int bFlag = (buttonFlags != null && i < buttonFlags.length) ? buttonFlags[i] : 0;
+            String label = buttonTexts[i];
+            if (isCrashDialog) {
+                if ("Open PomeHLE directory".equals(label)) {
+                    label = getString(R.string.crash_open_directory);
+                } else if ("Close".equals(label)) {
+                    label = getString(R.string.close);
+                }
+            }
+            boolean primary = i == defaultPrimary;
+            TextView button = panel.actionText(label, primary, () -> messageboxSelection[0] = id);
+            if ((bFlag & 0x00000001) != 0) {
+                keyMapping.put(KeyEvent.KEYCODE_ENTER, button);
+            }
+            if ((bFlag & 0x00000002) != 0) {
+                keyMapping.put(KeyEvent.KEYCODE_ESCAPE, button);
+            }
+        }
+
+        panel.dialog.setCancelable(false);
+        panel.dialog.setCanceledOnTouchOutside(false);
+        panel.dialog.setOnDismissListener(unused -> {
+            synchronized (messageboxSelection) {
+                messageboxSelection.notify();
+            }
+            hideSystemBars();
+        });
+        panel.dialog.setOnKeyListener((d, keyCode, event) -> {
+            View mapped = keyMapping.get(keyCode);
+            if (mapped != null) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    mapped.performClick();
+                }
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    d.dismiss();
+                }
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_BUTTON_A) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    View focus = panel.dialog.getCurrentFocus();
+                    if (focus != null && focus.isClickable() && !focus.onCheckIsTextEditor()) {
+                        focus.performClick();
+                    }
+                }
+                return true;
+            }
+            return false;
+        });
+
+        try {
+            panel.show();
+        } catch (Throwable e) {
+            synchronized (messageboxSelection) {
+                messageboxSelection.notify();
+            }
+        }
     }
 
     @Override

@@ -275,4 +275,11 @@
     <string name="pause_report_no_mail">No email app is available. Copy %1$s and share the attachments.</string>
     <string name="pause_copy_email">Copy address and share</string>
     <string name="pause_attach_screenshot">Attach game screenshot</string>
+
+    <string name="copy">Copy</string>
+    <string name="copied">Copied to clipboard.</string>
+    <string name="crash_title">Game exited unexpectedly</string>
+    <string name="crash_subtitle">PomeHLE encountered an unexpected error and saved a log.</string>
+    <string name="crash_open_directory">Open directory</string>
+    <string name="crash_copy_error">Copy error details</string>
 </resources>

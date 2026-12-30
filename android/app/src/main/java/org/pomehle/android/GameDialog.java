@@ -67,14 +67,22 @@ final class GameDialog {
 
     final Dialog dialog;
     private final Activity activity;
+    private final LinearLayout header;
+    private final ImageView closeButton;
+    private final ScrollView scroll;
     private final LinearLayout body;
     private final LinearLayout actions;
+    private boolean stackedActions;
 
     GameDialog(Activity activity, int title) {
-        this(activity, activity.getText(title));
+        this(activity, activity.getText(title), false);
     }
 
     GameDialog(Activity activity, CharSequence title) {
+        this(activity, title, false);
+    }
+
+    GameDialog(Activity activity, CharSequence title, boolean dangerHeader) {
         this.activity = activity;
         dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -85,12 +93,24 @@ final class GameDialog {
             GradientDrawable.Orientation.TOP_BOTTOM,
             new int[]{0xF7202026, 0xF716161A});
         panelBg.setCornerRadius(dp(activity, 26));
-        panelBg.setStroke(dp(activity, 1), BORDER);
+        panelBg.setStroke(dp(activity, 1), dangerHeader ? DANGER_BORDER : BORDER);
         panel.setBackground(panelBg);
 
-        LinearLayout header = new LinearLayout(activity);
+        header = new LinearLayout(activity);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        if (dangerHeader) {
+            ImageView badge = new ImageView(activity);
+            badge.setImageDrawable(new AlertDrawable(DANGER_TEXT, dp(activity, 2.1f)));
+            badge.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            badge.setPadding(dp(activity, 8), dp(activity, 8), dp(activity, 8), dp(activity, 8));
+            badge.setBackground(shape(activity, DANGER_SOFT, 18, DANGER_BORDER));
+            badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams badgeParams =
+                new LinearLayout.LayoutParams(dp(activity, 36), dp(activity, 36));
+            badgeParams.setMarginEnd(dp(activity, 12));
+            header.addView(badge, badgeParams);
+        }
         TextView heading = text(activity, title, 19, TEXT);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         heading.setAccessibilityHeading(true);
@@ -109,9 +129,10 @@ final class GameDialog {
             new LinearLayout.LayoutParams(dp(activity, 32), dp(activity, 32));
         closeParams.setMarginStart(dp(activity, 12));
         header.addView(close, closeParams);
+        closeButton = close;
         panel.addView(header);
 
-        ScrollView scroll = new ScrollView(activity);
+        scroll = new ScrollView(activity);
         scroll.setClipToPadding(false);
         scroll.setVerticalScrollBarEnabled(false);
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, -2, 1);
@@ -122,6 +143,7 @@ final class GameDialog {
         scroll.addView(body);
 
         actions = new LinearLayout(activity);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.END);
         LinearLayout.LayoutParams footer = new LinearLayout.LayoutParams(-1, -2);
         footer.topMargin = dp(activity, 16);
@@ -146,6 +168,30 @@ final class GameDialog {
             }
             return false;
         });
+    }
+
+    void setCloseVisible(boolean visible) {
+        closeButton.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
+    void setStackedActions(boolean stacked) {
+        stackedActions = stacked;
+        actions.setOrientation(stacked ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+    }
+
+    /** Renders a dark monospace selectable card for crash details or log snippets. */
+    void codeBlock(CharSequence value) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12));
+        box.setBackground(shape(activity, 0xFF131317, 16, BORDER));
+
+        TextView view = text(activity, value, 12.5f, 0xE6FFFFFF);
+        view.setTypeface(Typeface.MONOSPACE);
+        view.setLineSpacing(dp(activity, 3), 1f);
+        view.setTextIsSelectable(true);
+        box.addView(view, new LinearLayout.LayoutParams(-1, -2));
+        content(box);
     }
 
     void message(CharSequence message) {
@@ -210,21 +256,81 @@ final class GameDialog {
         content(list);
     }
 
+    /** Renders an iOS inset-grouped action list with trailing chevrons. */
+    void actionList(CharSequence[] items, int destructiveIndex, IntConsumer onPick) {
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setBackground(shape(activity, CARD, 18, 0x14FFFFFF));
+        list.setClipToOutline(true);
+        for (int i = 0; i < items.length; i++) {
+            if (i > 0) {
+                View divider = new View(activity);
+                divider.setBackgroundColor(DIVIDER);
+                LinearLayout.LayoutParams divParams = new LinearLayout.LayoutParams(-1, 1);
+                divParams.setMarginStart(dp(activity, 16));
+                divParams.setMarginEnd(dp(activity, 16));
+                list.addView(divider, divParams);
+            }
+            final int index = i;
+            boolean destructive = i == destructiveIndex;
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(activity, 50));
+            row.setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10));
+            row.setFocusable(true);
+            row.setBackground(choiceRowBackground(activity, false));
+            row.setOnClickListener(v -> {
+                dialog.dismiss();
+                onPick.accept(index);
+            });
+
+            TextView label = text(activity, items[i], 15, destructive ? DANGER_TEXT : TEXT);
+            if (destructive) {
+                label.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            }
+            label.setMaxLines(2);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+
+            ImageView chevron = new ImageView(activity);
+            chevron.setImageDrawable(new ChevronDrawable(
+                destructive ? DANGER_TEXT : SUBTLE, dp(activity, 1.9f)));
+            LinearLayout.LayoutParams chevronParams =
+                new LinearLayout.LayoutParams(dp(activity, 16), dp(activity, 16));
+            chevronParams.setMarginStart(dp(activity, 12));
+            row.addView(chevron, chevronParams);
+            list.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        }
+        content(list);
+    }
+
     void action(int label, boolean primary, Runnable callback) {
-        addActionButton(label, primary ? ACCENT : 0x22FFFFFF, primary ? 0x33FFFFFF : BORDER,
+        actionText(activity.getText(label), primary, callback);
+    }
+
+    TextView actionText(CharSequence label, boolean primary, Runnable callback) {
+        return addActionButton(label, primary ? ACCENT : 0x22FFFFFF, primary ? 0x33FFFFFF : BORDER,
             TEXT, callback);
     }
 
     void destructiveAction(int label, Runnable callback) {
-        addActionButton(label, DANGER, 0x33FFFFFF, TEXT, callback);
+        addActionButton(activity.getText(label), DANGER, 0x33FFFFFF, TEXT, callback);
     }
 
-    private void addActionButton(int label, int fill, int border, int textColor, Runnable callback) {
-        TextView button = styledButton(activity, activity.getText(label), fill, border, textColor);
+    private TextView addActionButton(CharSequence label, int fill, int border, int textColor,
+                                     Runnable callback) {
+        TextView button = styledButton(activity, label, fill, border, textColor);
         addPressFeedback(button);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+        LinearLayout.LayoutParams params = stackedActions
+            ? new LinearLayout.LayoutParams(-1, -2)
+            : new LinearLayout.LayoutParams(0, -2, 1);
         if (actions.getChildCount() > 0) {
-            params.setMarginStart(dp(activity, 10));
+            if (stackedActions) {
+                params.topMargin = dp(activity, 8);
+            } else {
+                params.setMarginStart(dp(activity, 10));
+            }
         }
         actions.addView(button, params);
         button.setOnClickListener(v -> {
@@ -233,6 +339,7 @@ final class GameDialog {
                 callback.run();
             }
         });
+        return button;
     }
 
     void show() {
@@ -244,11 +351,24 @@ final class GameDialog {
         if (window != null) {
             window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            window.setDimAmount(0.60f);
+            window.setDimAmount(0.62f);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
             int width = activity.getResources().getDisplayMetrics().widthPixels;
-            window.setLayout(Math.min(dp(activity, 404), width - dp(activity, 36)), -2);
+            int height = activity.getResources().getDisplayMetrics().heightPixels;
+            int maxWidth = Math.min(dp(activity, 432), width - dp(activity, 36));
+            window.setLayout(maxWidth, -2);
+            // Keep scroll area bounded on short landscape screens so footer
+            // actions always stay reachable.
+            scroll.post(() -> {
+                int maxScrollHeight = Math.max(dp(activity, 100), (int) (height * 0.52f));
+                if (scroll.getHeight() > maxScrollHeight) {
+                    LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) scroll.getLayoutParams();
+                    lp.height = maxScrollHeight;
+                    lp.weight = 0;
+                    scroll.setLayoutParams(lp);
+                }
+            });
         }
     }
 
@@ -357,6 +477,75 @@ final class GameDialog {
             path.moveTo(cx - 7.5f * u, cy + 0.5f * u);
             path.lineTo(cx - 2.2f * u, cy + 5.8f * u);
             path.lineTo(cx + 8.0f * u, cy - 5.2f * u);
+            canvas.drawPath(path, paint);
+        }
+
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter cf) { paint.setColorFilter(cf); }
+        @Override @SuppressWarnings("deprecation") public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    /** Crisp vector warning (!) icon for crash dialogs and error banners. */
+    static final class AlertDrawable extends Drawable {
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        AlertDrawable(int color, float strokeWidth) {
+            stroke.setColor(color);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(strokeWidth);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            fill.setColor(color);
+            fill.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float s = Math.min(b.width(), b.height());
+            if (s <= 0) {
+                return;
+            }
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float u = s / 24f;
+            canvas.drawCircle(cx, cy, 9.5f * u, stroke);
+            canvas.drawLine(cx, cy - 4.8f * u, cx, cy + 1.2f * u, stroke);
+            canvas.drawCircle(cx, cy + 5.0f * u, 1.35f * u, fill);
+        }
+
+        @Override public void setAlpha(int alpha) { stroke.setAlpha(alpha); fill.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter cf) { stroke.setColorFilter(cf); fill.setColorFilter(cf); }
+        @Override @SuppressWarnings("deprecation") public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    /** Crisp vector chevron (>) icon for inset-grouped action lists. */
+    private static final class ChevronDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        ChevronDrawable(int color, float strokeWidth) {
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(strokeWidth);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float s = Math.min(b.width(), b.height());
+            if (s <= 0) {
+                return;
+            }
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float u = s / 24f;
+            path.reset();
+            path.moveTo(cx - 3.5f * u, cy - 6.5f * u);
+            path.lineTo(cx + 3.5f * u, cy);
+            path.lineTo(cx - 3.5f * u, cy + 6.5f * u);
             canvas.drawPath(path, paint);
         }
 

@@ -255,4 +255,11 @@
     <string name="pause_report_no_mail">メールアプリがありません。%1$s をコピーして添付を共有できます。</string>
     <string name="pause_copy_email">アドレスをコピーして共有</string>
     <string name="pause_attach_screenshot">ゲームのスクリーンショットを添付</string>
+
+    <string name="copy">コピー</string>
+    <string name="copied">クリップボードにコピーしました。</string>
+    <string name="crash_title">ゲームがエラーで終了しました</string>
+    <string name="crash_subtitle">実行中に予期しないエラーが発生し、ログを保存しました。</string>
+    <string name="crash_open_directory">フォルダを開く</string>
+    <string name="crash_copy_error">エラー内容をコピー</string>
 </resources>
