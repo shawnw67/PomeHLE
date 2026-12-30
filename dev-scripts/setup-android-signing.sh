@@ -15,7 +15,7 @@ set -e
 
 REPO="${1:-shawnw67/PomeHLE}"
 KEYSTORE_DIR="$HOME/Documents/PomeHLE-signing"
-KEYSTORE="$KEYSTORE_DIR/PomeHLE_UF.keystore"
+KEYSTORE="$KEYSTORE_DIR/PomeHLE.keystore"
 KEYTOOL="${KEYTOOL:-/opt/homebrew/opt/openjdk@17/bin/keytool}"
 
 if [ -e "$KEYSTORE" ]; then

@@ -15,25 +15,19 @@
 set -e
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-KEYSTORE="${1:-$HOME/Documents/PomeHLE-signing/PomeHLE_UF.keystore}"
+KEYSTORE="${1:-$HOME/Documents/PomeHLE-signing/PomeHLE.keystore}"
 KEY_ALIAS="${POMEHLE_KEY_ALIAS:-pomehle}"
-LEGACY_KEYSTORE="$HOME/Documents/touchHLE-signing/Podroid_UF.keystore"
 GRADLE="${GRADLE:-gradle}"
-
-if [ "$#" -eq 0 ] && [ ! -f "$KEYSTORE" ] && [ -f "$LEGACY_KEYSTORE" ]; then
-    KEYSTORE="$LEGACY_KEYSTORE"
-fi
-if [ "$KEYSTORE" = "$LEGACY_KEYSTORE" ]; then
-    KEY_ALIAS="${POMEHLE_KEY_ALIAS:-touchhle-uf}"
-fi
 
 if [ ! -f "$KEYSTORE" ]; then
     echo "No keystore at $KEYSTORE" >&2
     exit 1
 fi
 
-read -r -s -p "Keystore password (input is hidden): " POMEHLE_KEYSTORE_PASSWORD
-echo
+if [ -z "${POMEHLE_KEYSTORE_PASSWORD:-}" ]; then
+    read -r -s -p "Keystore password (input is hidden): " POMEHLE_KEYSTORE_PASSWORD
+    echo
+fi
 export POMEHLE_KEYSTORE_PASSWORD
 export POMEHLE_KEYSTORE_FILE="$KEYSTORE"
 export POMEHLE_KEY_ALIAS="$KEY_ALIAS"
